@@ -11,11 +11,15 @@
   * Root fallback searches the web with **Tavily** and streams a cited Markdown answer right inside a full-width Siri-style `<Detail>` panel via Vicinae AI (**Antigravity**, **Groq**, **OpenAI**, **Ollama**, etc.) or a direct Groq key.
   * Multi-turn follow-up conversations, 3-column `<Grid>` image gallery (`Ctrl + I`), source snippets (`Ctrl + S`), and persistent local chat history (`AI Search History` / `Ctrl + H`).
 * **On-Demand Screen Context (`SUPER + ALT + A` → `Ask Screen`):**
-  * Captures active Hyprland window info, primary selection / clipboard, and in-memory window OCR (`grim` → `tesseract`) *only* when triggered — zero background recording and no temp screenshots saved to disk.
+  * Captures active Hyprland window info, terminal `cwd`/process, active browser tab, primary selection / clipboard, and dark-mode in-memory window OCR (`grim` → `magick` → `tesseract`) *only* when triggered — zero background recording and no temp screenshots saved to disk.
   * **Privacy gates:** Automatically blocks capture on password managers (`1password`, `bitwarden`, `keepassxc`), polkit/pinentry prompts, and private/incognito browsers, and redacts API keys/tokens before any prompt leaves the machine.
+* **Local Knowledge Daemon & `agy` MCP Bridge (`omafind-d` + `omafind mcp`):**
+  * Native Rust `systemd --user` daemon (`omafind-d`) continuously indexes Markdown notes, PDFs (`pdftotext`), text, and code files across `~/Desktop` and `~/Documents` into a `0600` SQLite WAL FTS5 index via kernel `inotify`.
+  * **`Search Personal Context`** Vicinae command delivers sub-25ms full-text recall over a same-UID Unix socket, plus **`Continue in Antigravity (agy)` (`Ctrl + Shift + G`)** to escalate screen or document context into a floating terminal agent session.
+  * **`omafind mcp`** + **`vicinae mcp`** (wired automatically via `omafind mcp-setup` / `--with-mcp`) give Antigravity CLI and compatible agents full screen awareness + personal document recall with hard secret-path blocking.
 * **Dynamic Omarchy Sync & CLI (`omafind`):**
   * Automatically re-themes Vicinae on `omarchy theme set` and updates fonts on `omarchy font set`.
-  * `omafind doctor` verifies `vicinae.service`, extension commands, AI models, hooks, context tools, and Hyprland bindings.
+  * `omafind doctor` verifies `vicinae.service`, `omafind-d.service`, extension commands, AI models, MCP wiring, hooks, context tools, and Hyprland bindings.
 
 ---
 
@@ -36,8 +40,10 @@ Or run the CLI directly:
 ### Options
 
 * `--dry-run` — Preview every action without modifying files or packages.
-* `--keep-shortcuts` — Keep existing `SUPER + SPACE`, `SUPER + ALT + SPACE`, and `SUPER + CTRL + A` Hyprland bindings untouched.
+* `--keep-shortcuts` — Keep existing `SUPER + SPACE`, `SUPER + ALT + SPACE`, and `SUPER + ALT + A` Hyprland bindings untouched.
 * `--skip-extension` — Skip building `extension/` locally (e.g. if installing **AI Web Search** from the Vicinae Store).
+* `--skip-engine` — Skip compiling/installing the native Rust `omafind-engine` daemon/MCP binary.
+* `--with-mcp` — Register `vicinae` and `omafind` MCP servers in `~/.gemini/config/mcp_config.json` (also runs automatically when `~/.gemini/config` already exists).
 
 ---
 
@@ -59,17 +65,21 @@ Or run the CLI directly:
 | `SUPER + SPACE` | Launch Vicinae / Spotlight & AI Web Search fallback |
 | `SUPER + ALT + A` | **Ask Screen** (captures active window, terminal/browser context, selection, clipboard & OCR) |
 | `SUPER + ALT + SPACE` | Open the Omarchy system menu |
-| `omafind doctor` | Verify service, extension, AI models, hooks, and tools |
-| `omafind update` | Rebuild extension, re-render theme, restart Vicinae |
+| `omafind doctor` | Verify services (`vicinae`, `omafind-d`), extension, AI models, MCP, hooks, and tools |
+| `omafind status [--json]` | Inspect `omafind-d` socket health and indexed document/chunk counts |
+| `omafind search <query>` | Query the local SQLite FTS5 knowledge index from the terminal |
+| `omafind mcp-setup` | Register `vicinae` + `omafind` MCP servers for Antigravity CLI (`agy`) |
+| `omafind update` | Rebuild Rust engine + extension, re-render theme, restart services |
 | `omafind context --json` | Inspect captured on-demand context payload |
-| `omafind uninstall` | Cleanly remove hooks, template, bindings, and reset theme |
+| `omafind uninstall` | Cleanly remove hooks, `omafind-d` service, binaries, bindings, and reset theme |
 
-Inside `AI Web Search` / `Ask Screen`:
-* `Enter` — Ask a follow-up question
+Inside `AI Web Search` / `Ask Screen` / `Search Personal Context`:
+* `Enter` — Ask a follow-up question (or open selected document)
+* `Ctrl + Shift + G` — **Continue in Antigravity (`agy`)** with captured context
 * `Ctrl + I` — Browse images (`<Grid>`)
 * `Ctrl + S` — Browse full source snippets
 * `Ctrl + H` — Browse/resume/delete saved chat history
-* `Ctrl + R` — Regenerate answer
+* `Ctrl + R` — Regenerate answer / Reindex local files
 * `Ctrl + N` — Start a new search
 
 ---
@@ -78,9 +88,12 @@ Inside `AI Web Search` / `Ask Screen`:
 
 ```text
 omafind/
-├── bin/omafind              # CLI: install, update, doctor, context, ask-screen, uninstall
-├── extension/               # Vicinae TypeScript extension (ask, history, screen)
-├── integration/             # Hyprland bindings, themed/vicinae.toml.tpl, theme/font hooks
+├── Cargo.toml               # Rust workspace (omafind-core, omafind-daemon, omafind-cli -> omafind-engine)
+├── crates/                  # SQLite FTS5 + inotify indexer, IPC Unix socket, stdio MCP server, handoff
+├── bin/omafind              # Unified CLI dispatcher & Omarchy installer/hooks
+├── extension/               # Vicinae TypeScript extension (ask, history, screen, personal)
+├── integration/             # Hyprland bindings, themed/vicinae.toml.tpl, systemd unit, theme/font hooks
+├── docs/                    # TECHNICAL_ARCHITECTURE.md & IMPLEMENTATION_PLAN.md
 ├── scripts/export-store.sh  # Exports extension/ cleanly to vicinaehq/extensions
 └── PKGBUILD                 # Arch/AUR packaging definition
 ```

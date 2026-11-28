@@ -28,10 +28,14 @@ jobs:
           npx tsc --noEmit
           npx vici build --out ../dist/ai-web-search
 
+      - name: Build Rust engine binary
+        run: cargo build --release --locked
+
       - name: Package release archive
         run: |
           mkdir -p artifacts stage
-          cp -a README.md LICENSE PKGBUILD bin install.sh uninstall.sh integration extension scripts stage/
+          cp -a README.md LICENSE PKGBUILD Cargo.toml Cargo.lock crates docs bin install.sh uninstall.sh integration extension scripts stage/
+          cp -f target/release/omafind-engine stage/bin/omafind-engine
           rm -rf stage/extension/node_modules stage/extension/dist stage/extension/vicinae-env.d.ts
           tar -C stage -czf "artifacts/omafind-${GITHUB_REF_NAME}.tar.gz" .
           tar -C dist -czf "artifacts/ai-web-search-${GITHUB_REF_NAME}.tar.gz" ai-web-search

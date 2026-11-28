@@ -1,0 +1,14 @@
+[Unit]
+Description=omafind local context & FTS5 indexing daemon
+Documentation=https://github.com/deecube/omafind
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omafind-engine daemon
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=default.target

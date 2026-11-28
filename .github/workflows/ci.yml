@@ -37,3 +37,6 @@ jobs:
           npm run lint
           npx tsc --noEmit
           npx vici build --out ../dist/ai-web-search
+
+      - name: Test Rust workspace
+        run: cargo test --workspace --locked

@@ -1,0 +1,15 @@
+[package]
+name = "omafind-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+notify.workspace = true
+omafind-core = { path = "../omafind-core" }
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3.15"

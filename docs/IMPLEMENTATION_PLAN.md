@@ -56,13 +56,14 @@
 
 ## 3. Future Phases (Tracked Roadmap)
 
-### Phase 2 — `omafind-d` Local Knowledge Daemon (Rust + SQLite FTS5 + MCP)
-- [ ] Single-binary Rust `systemd --user` daemon indexing Markdown/Obsidian notes, local files, and command/clipboard metadata into `0600` SQLite FTS5 + local embeddings.
-- [ ] Expose local Unix socket RPC (`<20ms` retrieval) and `omafind mcp` stdio server for Vicinae and CLI agents (`agy`, `claude`, `codex`).
+### Phase 2 (`v0.4.0`) — `omafind-d` Rust Knowledge Daemon & MCP Bridge (Shipped)
+- [x] Rust Cargo workspace (`omafind-core`, `omafind-daemon`, `omafind-cli` → `omafind-engine`) + `systemd --user` `omafind-d.service` indexing Markdown/PDF/text/code into `0600` SQLite WAL FTS5 via `inotify`.
+- [x] Expose `0600` same-UID Unix socket RPC (`<25ms` retrieval) and `omafind mcp` stdio server (`omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document`) + `omafind mcp-setup`.
+- [x] Vicinae **`Search Personal Context`** command & **`Continue in agy` (`Ctrl + Shift + G`)** handoff.
 
-### Phase 3 — Personal Comms Connectors & Privacy Inference Router
-- [ ] Opt-in, read-only connectors for email (IMAP/Maildir/Gmail readonly) and messages, with OAuth/credentials stored in Linux Secret Service (`libsecret` / `qtkeychain`).
-- [ ] Privacy router: default private context (emails, messages, screen OCR) to local models (Ollama / `llama.cpp`) unless explicitly opted in per source.
+### Phase 3–4 (`v0.5.0+`) — Email (IMAP/SMTP), WhatsApp & Ollama Privacy Router
+- [ ] Standard IMAP IDLE + SMTP (`lettre`) + Out-of-Band Vicinae **`Review Drafts`** gate + `libsecret` vault.
+- [ ] Opt-in read-only **WhatsApp** Multi-Device connector + **Ollama** local hybrid vector embeddings & `private_local` routing.
 
 ---
 

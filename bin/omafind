@@ -15,18 +15,48 @@ Usage: omafind <command> [options]
 Spotlight + AI Context & Search layer for Omarchy Linux.
 
 Commands:
-  install [--dry-run] [--keep-shortcuts] [--skip-extension]
-                   Install and configure Vicinae, Omarchy theme/font sync,
-                   Hyprland shortcuts, and the omafind Vicinae extension.
-  update           Rebuild/reinstall the extension and restart Vicinae.
-  doctor           Run health checks on Vicinae, AI backends, hooks, and tools.
+  install [--dry-run] [--keep-shortcuts] [--skip-extension] [--skip-engine] [--with-mcp]
+                   Install Vicinae, Omarchy theme/font sync, Hyprland shortcuts,
+                   omafind-engine daemon (systemd --user), and Vicinae extension.
+  update           Rebuild/reinstall the extension + engine and restart services.
+  doctor           Run health checks on Vicinae, omafind-d, AI backends, MCP, and tools.
   context [--behind-vicinae] [--no-ocr] [--json]
                    Capture on-demand active window, selection, clipboard, terminal,
                    and OCR context (with sensitive-window blocking and redaction).
   ask-screen       Snapshot screen context before focus changes, then open Ask Screen.
+  search <query>   Full-text BM25 search across indexed ~/Desktop and ~/Documents files.
+  read <path>      Safely inspect bounded text/PDF contents respecting secret exclusions.
+  status [--json]  Show omafind-d status, socket path, and indexed document/chunk counts.
+  reindex [--json] Scan configured roots and refresh the local FTS5 database.
+  mcp              Run stdio MCP server (complementing 'vicinae mcp') for agy/agents.
+  mcp-setup        Configure vicinae + omafind MCP servers in ~/.gemini/config/mcp_config.json.
+  handoff          Hand off captured desktop/search context to a floating agy session.
   uninstall [--dry-run]
-                   Remove omafind hooks, templates, CLI symlink, and Hyprland bindings.
+                   Remove omafind hooks, systemd service, CLI symlinks, and Hyprland bindings.
 USAGE
+}
+
+find_engine_bin() {
+  for cand in \
+    "$HOME/.local/bin/omafind-engine" \
+    "$ROOT_DIR/bin/omafind-engine" \
+    "$ROOT_DIR/target/release/omafind-engine" \
+    "$(command -v omafind-engine 2>/dev/null || true)"; do
+    if [[ -n $cand && -x $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+exec_engine() {
+  local bin
+  if ! bin="$(find_engine_bin)"; then
+    echo "omafind-engine binary not found. Run 'omafind install' or 'cargo build --release --locked'." >&2
+    exit 1
+  fi
+  exec "$bin" "$@"
 }
 
 jsonc_merge_settings() {
@@ -183,12 +213,16 @@ cmd_install() {
   local dry_run=false
   local keep_shortcuts=false
   local skip_extension=false
+  local skip_engine=false
+  local with_mcp=false
 
   for arg in "$@"; do
     case "$arg" in
       --dry-run) dry_run=true ;;
       --keep-shortcuts) keep_shortcuts=true ;;
       --skip-extension) skip_extension=true ;;
+      --skip-engine) skip_engine=true ;;
+      --with-mcp) with_mcp=true ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -214,10 +248,42 @@ cmd_install() {
     run omarchy pkg aur add vicinae-bin
   fi
 
-  # 2. Install omafind CLI symlink in ~/.local/bin
+  # 2. Install omafind CLI symlink and native Rust omafind-engine into ~/.local/bin
   log "Linking omafind CLI -> ~/.local/bin/omafind"
   run mkdir -p "$HOME/.local/bin"
   run ln -sf "$SCRIPT_PATH" "$HOME/.local/bin/omafind"
+
+  if ! $skip_engine; then
+    local built_engine=""
+    if [[ -x "$ROOT_DIR/bin/omafind-engine" ]]; then
+      built_engine="$ROOT_DIR/bin/omafind-engine"
+    elif [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+      log "Building native Rust engine (omafind-engine)..."
+      if $dry_run; then
+        printf '[dry-run] (cd %s && cargo build --release --locked)\n' "$ROOT_DIR"
+      else
+        (
+          cd "$ROOT_DIR"
+          if [[ -f Cargo.lock ]]; then
+            cargo build --release --locked
+          else
+            cargo build --release
+          fi
+        )
+        built_engine="$ROOT_DIR/target/release/omafind-engine"
+      fi
+    elif command -v omafind-engine >/dev/null 2>&1; then
+      built_engine="$(command -v omafind-engine)"
+    else
+      log "Note: cargo/prebuilt omafind-engine not found; skipping native daemon build."
+    fi
+
+    if [[ -n $built_engine && -x $built_engine && $built_engine != "$HOME/.local/bin/omafind-engine" ]]; then
+      log "Installing omafind-engine -> ~/.local/bin/omafind-engine"
+      run cp -f "$built_engine" "$HOME/.local/bin/omafind-engine"
+      run chmod 755 "$HOME/.local/bin/omafind-engine"
+    fi
+  fi
 
   # 3. Install Omarchy theme template and theme-set / font-set hooks
   local themed_dir="$HOME/.config/omarchy/themed"
@@ -271,7 +337,7 @@ cmd_install() {
     fi
   fi
 
-  # 7. Enable/restart Vicinae daemon and apply theme
+  # 7. Enable/restart Vicinae daemon and omafind-d user service
   log "Enabling and starting vicinae.service..."
   run systemctl --user daemon-reload
   run systemctl --user enable --now vicinae.service
@@ -279,6 +345,33 @@ cmd_install() {
     systemctl --user restart vicinae.service
     sleep 1
     vicinae theme set omarchy >/dev/null 2>&1 || true
+  fi
+
+  local systemd_user_dir="$HOME/.config/systemd/user"
+  if [[ -f "$INT_DIR/systemd/omafind-d.service" ]] && find_engine_bin >/dev/null 2>&1; then
+    local engine_resolved
+    engine_resolved="$(find_engine_bin)"
+    log "Installing systemd user service -> $systemd_user_dir/omafind-d.service"
+    if $dry_run; then
+      printf '[dry-run] install %s and enable omafind-d.service\n' "$systemd_user_dir/omafind-d.service"
+    else
+      mkdir -p "$systemd_user_dir"
+      sed "s|%h/.local/bin/omafind-engine|$engine_resolved|g" "$INT_DIR/systemd/omafind-d.service" > "$systemd_user_dir/omafind-d.service"
+      chmod 644 "$systemd_user_dir/omafind-d.service"
+      systemctl --user daemon-reload
+      systemctl --user enable --now omafind-d.service
+      systemctl --user restart omafind-d.service
+    fi
+  fi
+
+  if $with_mcp || [[ -d "$HOME/.gemini/config" ]]; then
+    if find_engine_bin >/dev/null 2>&1; then
+      if $dry_run; then
+        printf '[dry-run] omafind mcp-setup\n'
+      else
+        "$(find_engine_bin)" mcp-setup || true
+      fi
+    fi
   fi
 
   # 8. Update Hyprland bindings (using explicit ~/.local/bin/omafind path & conflict-free SUPER+ALT+A)
@@ -344,15 +437,25 @@ PY
 }
 
 cmd_update() {
+  if [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    log "Rebuilding omafind-engine (Rust)..."
+    (cd "$ROOT_DIR" && (cargo build --release --locked 2>/dev/null || cargo build --release))
+    if [[ -x "$ROOT_DIR/target/release/omafind-engine" ]]; then
+      mkdir -p "$HOME/.local/bin"
+      cp -f "$ROOT_DIR/target/release/omafind-engine" "$HOME/.local/bin/omafind-engine"
+      chmod 755 "$HOME/.local/bin/omafind-engine"
+    fi
+  fi
   if [[ -f "$EXT_DIR/package.json" ]]; then
     log "Rebuilding omafind extension..."
     (cd "$EXT_DIR" && npm run lint && npm run build)
   fi
   render_active_theme
   systemctl --user restart vicinae.service
+  systemctl --user try-restart omafind-d.service >/dev/null 2>&1 || true
   sleep 1
   vicinae theme set omarchy >/dev/null 2>&1 || true
-  log "Updated and restarted Vicinae."
+  log "Updated and restarted Vicinae & omafind-d."
 }
 
 cmd_uninstall() {
@@ -377,11 +480,17 @@ cmd_uninstall() {
     fi
   }
 
+  if ! $dry_run && systemctl --user is-enabled omafind-d.service >/dev/null 2>&1; then
+    systemctl --user disable --now omafind-d.service >/dev/null 2>&1 || true
+    log "Stopped and disabled omafind-d.service"
+  fi
+  remove_path "$HOME/.config/systemd/user/omafind-d.service"
   remove_path "$HOME/.config/omarchy/themed/vicinae.toml.tpl"
   remove_path "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync"
   remove_path "$HOME/.config/omarchy/hooks/font-set.d/20-vicinae-font"
   remove_path "$HOME/.local/share/vicinae/themes/omarchy.toml"
   remove_path "$HOME/.local/bin/omafind"
+  remove_path "$HOME/.local/bin/omafind-engine"
 
   local vic_settings="$HOME/.config/vicinae/settings.json"
   if [[ -f $vic_settings ]]; then
@@ -741,13 +850,41 @@ cmd_doctor() {
 
   local cmds
   cmds="$(vicinae cmd ls 2>/dev/null || true)"
-  for ep in "@deecube/ai-web-search:ask" "@deecube/ai-web-search:history" "@deecube/ai-web-search:screen"; do
+  for ep in "@deecube/ai-web-search:ask" "@deecube/ai-web-search:history" "@deecube/ai-web-search:screen" "@deecube/ai-web-search:personal"; do
     if grep -Fq "$ep" <<<"$cmds"; then
       ok "Extension command registered: $ep"
     else
       fail "Missing extension command: $ep (run: omafind update)"
     fi
   done
+
+  local eng_bin=""
+  if eng_bin="$(find_engine_bin)"; then
+    ok "Native Rust engine present ($eng_bin)"
+    if systemctl --user is-active omafind-d.service >/dev/null 2>&1; then
+      local st_json
+      st_json="$("$eng_bin" status --json 2>/dev/null || true)"
+      if grep -Fq '"daemonRunning":true' <<<"$st_json"; then
+        local docs_cnt chunks_cnt
+        docs_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["document_count"])' "$st_json" 2>/dev/null || echo "?")"
+        chunks_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["chunk_count"])' "$st_json" 2>/dev/null || echo "?")"
+        ok "omafind-d active & indexing ($docs_cnt docs, $chunks_cnt chunks)"
+      else
+        warn "omafind-d.service active, but IPC socket not responding yet"
+      fi
+    else
+      warn "omafind-d.service inactive (run: systemctl --user enable --now omafind-d.service)"
+    fi
+  else
+    warn "omafind-engine binary not installed (run: omafind install)"
+  fi
+
+  local mcp_cfg="$HOME/.gemini/config/mcp_config.json"
+  if [[ -f $mcp_cfg ]] && grep -Fq '"omafind"' "$mcp_cfg"; then
+    ok "MCP integration configured ($mcp_cfg)"
+  else
+    warn "MCP integration not configured for agy (run: omafind mcp-setup)"
+  fi
 
   if [[ -x "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync" ]] && [[ -f "$HOME/.local/share/vicinae/themes/omarchy.toml" ]]; then
     ok "Omarchy theme sync hook & omarchy.toml installed"
@@ -795,7 +932,7 @@ PY
     warn "No AI model configured (set Antigravity/Groq in Settings -> AI or Groq key in Extension Preferences)"
   fi
 
-  for tool in hyprctl grim magick tesseract wl-paste fd rg; do
+  for tool in hyprctl grim magick tesseract wl-paste pdftotext fd rg; do
     if command -v "$tool" >/dev/null 2>&1; then
       ok "Context tool available: $tool"
     else
@@ -822,6 +959,8 @@ case "$subcmd" in
   doctor)     cmd_doctor "$@" ;;
   context)    cmd_context "$@" ;;
   ask-screen) cmd_ask_screen "$@" ;;
+  daemon|search|read|status|reindex|mcp|mcp-setup|handoff)
+              exec_engine "$subcmd" "$@" ;;
   -h|--help|"") usage ;;
   *) echo "Unknown command: $subcmd" >&2; usage >&2; exit 2 ;;
 esac
