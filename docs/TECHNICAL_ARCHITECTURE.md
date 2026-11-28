@@ -343,20 +343,39 @@ CREATE TABLE IF NOT EXISTS drafts (
 
 ---
 
-### 4.5 Hybrid Search + Ollama Privacy Pipeline
+### 4.5 Graceful Orchestration, Split-Synthesis & Privacy Router UX
+
+Users should never have to think about which command to open or which LLM backend is safe for the data in front of them, nor should they suffer jarring window jumps between launcher, terminal, and mail dialogs.
+
+#### A. Unified Surface Principle (`1 Daily Launcher + 1 Ambient Trigger`)
+* **Unified `SUPER + SPACE` Launcher (`omafind`):** Typing in one bar simultaneously surfaces `<25ms` local matches (`Pending Drafts` when present, `Documents`, `Emails`, `WhatsApp`, `Recent Chats`) alongside the top **`Ask AI`** row. Separate views (`personal`, `drafts`, `history`) remain available for direct deep links/notifications without fragmenting daily flow.
+* **Calm `SUPER + ALT + A` (`Ask Screen`):** Captures active window context quietly and shows one compact context pill (`foot · ~/Work` or `Chromium · page title`) rather than cluttering the main canvas with raw OCR dumps.
+* **In-Place Personal Workflows & Inline Draft Approval:** Multi-step personal queries (*local docs + screen diff + web verify + email draft*) run inline inside the same Vicinae `<Detail>` stream via `omafind-d` and render an **inline Draft Action Card** (`Enter` = Send Now with same-UID out-of-band confirmation nonce, `Ctrl+E` = Open in Mail Client, `Ctrl+X` = Discard) — zero forced terminal popup. `Continue in agy` (`Ctrl+Shift+G`) stays an optional escape hatch for heavy coding/shell automation.
+
+#### B. Automatic Sensitivity-Tiered Cloud/Local Routing
 
 ```text
-Query q
-  ├──► FTS5 BM25 Top-40 (chunks_fts / messages_fts)          [~2–5 ms]
-  ├──► Ollama /api/embed (nomic-embed-text) + SIMD Cosine    [~15–35 ms when warm]
-  └──► Reciprocal Rank Fusion (score = 1/(60+rank_fts) + 1/(60+rank_vec))
-          │
-          ▼
-   Apply Sensitivity Policy:
-     • Any hit with sensitivity="private_local"?
-         ├── In Vicinae UI: force Ollama /api/chat (zero cloud / Tavily)
-         └── In Cloud MCP: redact/block unless cloud_mcp_allow_private = true
+User Query q + Retrieved Context C (documents, emails, WhatsApp, screen)
+  │
+  ├──► Classify effective sensitivity S = max(item.sensitivity in C)
+  │      ├── S = public / workspace (cloud allowed)
+  │      │     └──► Route: Cloud AI + Web Search (Tavily)
+  │      ├── S = private_local & no external web facts needed
+  │      │     └──► Route: Local Ollama (127.0.0.1:11434/v1/chat/completions), zero egress
+  │      └── S = private_local & public verification needed (Hybrid Split-Synthesis)
+  │            ├── 1. Local Ollama extracts de-identified public lookup terms (zero PII/IDs)
+  │            ├── 2. Tavily queries web ONLY with scrubbed public query
+  │            └── 3. Local Ollama combines private context + verified public facts locally
+  │
+  └──► Fail-Closed Graceful Fallback (if Ollama offline on private_local):
+         • Attempt on-demand wake if local ollama service is installed
+         • Else render calm inline Choice Card (no raw ECONNREFUSED error):
+           [Show Local Excerpts Only] | [Setup Ollama Guide] | [Consent Cloud Once]
 ```
+
+#### C. Clean Metadata Indicator & MCP Private Distillation
+* Vicinae `<Detail.Metadata>` shows one quiet status label: **`Private · Local Ollama`**, **`Hybrid (Local + Anon Web)`**, or **`Cloud + Web`**.
+* For external cloud MCP clients (`agy`, Claude Code), raw `private_local` bodies stay blocked (`cloud_mcp_allow_private = false`); instead, `omafind_query_private(question)` delegates locally to Ollama inside `omafind-d` and returns only a redacted, minimized answer.
 
 ---
 
@@ -452,10 +471,12 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 - [x] Build Vicinae **`Review Drafts`** command (`@deecube/ai-web-search:drafts`) with `Send Email Now`, `Open in Mail Client`, and `Discard Draft` wired to out-of-band nonce approval.
 - **Milestone Status:** Local vault/sync/SMTP crates compiled, security attachment blocks and draft lifecycle verified via MCP + unit tests; live external provider login/send ready for `omafind auth add-email`.
 
-### Phase 4 (`v0.6.0`) — Ollama Hybrid AI & WhatsApp Connector
-- [ ] Ollama health check, async `nomic-embed-text` indexer, RRF hybrid ranking, and strict `private_local` fail-closed local routing (`/api/chat`).
-- [ ] Opt-in read-only **WhatsApp** Multi-Device connector (`omafind auth add whatsapp` QR pairing + encrypted session + `messages` indexing).
-- [ ] Unified **`Search Personal Context`** filters (`All`, `Files`, `Email`, `WhatsApp`) + `omafind doctor` diagnostics for `omafind-d`, Ollama, IMAP, and WhatsApp sync health.
+### Phase 4 (`v0.6.0`) — Graceful Hybrid UX, Ollama Router & WhatsApp Connector
+- [ ] **Unified Vicinae HUD Polish:** Fuse live local results (`Pending Drafts`, `Documents`, `Emails`, `Recent Chats`) directly into the primary `SUPER + SPACE` `ask` view and add inline Draft Action Cards (`Enter` = confirm send in-place without switching windows).
+- [ ] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, OpenAI-compatible local SSE streaming (`127.0.0.1:11434/v1/chat/completions`), automatic 3-stage split-synthesis (`Local De-identify → Anon Web Check → Local Final Answer`), `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
+- [ ] **Hybrid Vector Recall:** Async `nomic-embed-text` indexer + RRF ranking alongside SQLite FTS5 BM25.
+- [ ] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` QR pairing + encrypted session store + selective sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
+- [ ] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, and WhatsApp sync health.
 
 ---
 
