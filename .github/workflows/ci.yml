@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n hooks/20-vicinae-sync
+
+      - name: Validate JSON config
+        run: python3 -m json.tool config/settings.omarchy.json >/dev/null

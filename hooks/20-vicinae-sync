@@ -1,0 +1,14 @@
+#!/bin/bash
+# Sync Omarchy's rendered vicinae.toml theme to Vicinae and apply it.
+set -u
+
+SRC="$HOME/.local/state/omarchy/current/theme/vicinae.toml"
+DST="$HOME/.local/share/vicinae/themes/omarchy.toml"
+
+if [[ -f $SRC ]]; then
+  mkdir -p "$(dirname "$DST")"
+  cp -f "$SRC" "$DST"
+  if command -v vicinae >/dev/null 2>&1 && vicinae ping >/dev/null 2>&1; then
+    vicinae theme set omarchy >/dev/null 2>&1 || true
+  fi
+fi
