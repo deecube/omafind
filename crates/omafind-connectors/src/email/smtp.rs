@@ -94,7 +94,9 @@ pub async fn send_draft_via_smtp(
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("<{}.omafind@localhost>", draft.draft_id));
 
-    let smtp_user = if cfg.username.trim().is_empty() {
+    let smtp_user = if !cfg.smtp_username.trim().is_empty() {
+        cfg.smtp_username.trim().to_string()
+    } else if !cfg.email_address.trim().is_empty() {
         cfg.email_address.trim().to_string()
     } else {
         cfg.username.trim().to_string()

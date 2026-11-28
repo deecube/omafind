@@ -75,7 +75,7 @@ fn prompt_password() -> Result<String, String> {
             .status();
         let _ = writeln!(tty);
         res.map_err(|e| format!("Failed reading password from /dev/tty: {e}"))?;
-        let trimmed = pw.trim_end_matches(&['\r', '\n'][..]).to_string();
+        let trimmed = pw.trim().to_string();
         if !trimmed.is_empty() {
             return Ok(trimmed);
         }
@@ -158,7 +158,7 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
                     .lock()
                     .read_line(&mut buf)
                     .map_err(|e| format!("Failed reading stdin password: {e}"))?;
-                buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+                buf.trim().to_string()
             } else {
                 prompt_password()?
             };
@@ -166,13 +166,44 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
                 return Err("Password cannot be empty".into());
             }
 
+            if email_cfg.smtp_username.trim().is_empty() {
+                email_cfg.smtp_username = email_cfg.email_address.clone();
+            }
+
             let creds = EmailCredentials {
                 imap_password: password.clone(),
                 smtp_password: password,
             };
 
-            println!("[omafind] Verifying IMAP TLS login to {}:{}...", email_cfg.imap_host, email_cfg.imap_port);
-            let folders = verify_imap_login(&email_cfg, &creds).await?;
+            println!("[omafind] Verifying IMAP TLS login to {}:{} (user: {})...", email_cfg.imap_host, email_cfg.imap_port, email_cfg.username);
+            let folders = match verify_imap_login(&email_cfg, &creds).await {
+                Ok(f) => f,
+                Err(first_err) => {
+                    // iCloud IMAP sometimes expects local-part username (before '@') while SMTP requires full address
+                    if email_cfg.imap_host == "imap.mail.me.com" {
+                        if let Some(local) = email_cfg.username.split('@').next().filter(|l| !l.is_empty() && *l != email_cfg.username) {
+                            println!("[omafind] Retrying iCloud IMAP login with local-part username '{local}'...");
+                            email_cfg.username = local.to_string();
+                            match verify_imap_login(&email_cfg, &creds).await {
+                                Ok(f) => f,
+                                Err(_) => {
+                                    return Err(format!(
+                                        "{first_err}\n  Hint for iCloud: (1) use an App-Specific Password from account.apple.com (including hyphens), (2) if your Apple ID is a non-Apple email, pass your @icloud.com/@me.com address via '--username user@icloud.com', and (3) ensure Mail is enabled at icloud.com/mail."
+                                    ));
+                                }
+                            }
+                        } else {
+                            return Err(format!(
+                                "{first_err}\n  Hint for iCloud: verify your App-Specific Password at account.apple.com and ensure Mail is enabled at icloud.com/mail."
+                            ));
+                        }
+                    } else {
+                        return Err(format!(
+                            "{first_err}\n  Hint: if 2FA is enabled, generate an App-Specific Password (do not use your normal account password)."
+                        ));
+                    }
+                }
+            };
             println!("[omafind] IMAP authenticated cleanly (visible folders: {}).", folders.join(", "));
 
             let vault = SecretVault::Keyring;
