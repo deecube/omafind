@@ -14,11 +14,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Build extension bundle
+        working-directory: extension
+        run: |
+          npm ci --legacy-peer-deps
+          npm run lint
+          npx tsc --noEmit
+          npx vici build --out ../dist/ai-web-search
+
       - name: Package release archive
         run: |
-          mkdir -p dist artifacts
-          cp -a README.md LICENSE install.sh uninstall.sh themed hooks config dist/
-          tar -C dist -czf "artifacts/omafind-${GITHUB_REF_NAME}.tar.gz" .
+          mkdir -p artifacts stage
+          cp -a README.md LICENSE PKGBUILD bin install.sh uninstall.sh integration extension scripts stage/
+          rm -rf stage/extension/node_modules stage/extension/dist stage/extension/vicinae-env.d.ts
+          tar -C stage -czf "artifacts/omafind-${GITHUB_REF_NAME}.tar.gz" .
+          tar -C dist -czf "artifacts/ai-web-search-${GITHUB_REF_NAME}.tar.gz" ai-web-search
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

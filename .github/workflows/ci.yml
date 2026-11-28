@@ -11,11 +11,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check shell script syntax
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Check shell scripts & JSON
         run: |
+          bash -n bin/omafind
           bash -n install.sh
           bash -n uninstall.sh
-          bash -n hooks/20-vicinae-sync
+          bash -n scripts/export-store.sh
+          bash -n integration/hooks/20-vicinae-sync
+          bash -n integration/hooks/20-vicinae-font
+          python3 -m json.tool integration/config/settings.omarchy.json >/dev/null
 
-      - name: Validate JSON config
-        run: python3 -m json.tool config/settings.omarchy.json >/dev/null
+      - name: Install extension dependencies
+        working-directory: extension
+        run: npm ci --legacy-peer-deps
+
+      - name: Lint, typecheck, and build extension
+        working-directory: extension
+        run: |
+          npm run lint
+          npx tsc --noEmit
+          npx vici build --out ../dist/ai-web-search

@@ -1,0 +1,656 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+EXT_DIR="$ROOT_DIR/extension"
+INT_DIR="$ROOT_DIR/integration"
+
+log() { printf '[omafind] %s\n' "$*"; }
+
+usage() {
+  cat <<USAGE
+Usage: omafind <command> [options]
+
+Spotlight + AI Context & Search layer for Omarchy Linux.
+
+Commands:
+  install [--dry-run] [--keep-shortcuts] [--skip-extension]
+                   Install and configure Vicinae, Omarchy theme/font sync,
+                   Hyprland shortcuts, and the omafind Vicinae extension.
+  update           Rebuild/reinstall the extension and restart Vicinae.
+  doctor           Run health checks on Vicinae, AI backends, hooks, and tools.
+  context [--behind-vicinae] [--no-ocr] [--json]
+                   Capture on-demand active window, selection, and OCR context
+                   (with sensitive-window blocking and secret redaction).
+  ask-screen       Snapshot screen context before focus changes, then open Ask Screen.
+  uninstall [--dry-run]
+                   Remove omafind hooks, templates, CLI symlink, and Hyprland bindings.
+USAGE
+}
+
+jsonc_merge_settings() {
+  local target="$1"
+  local overlay="$2"
+  local font_family="$3"
+
+  python3 - "$target" "$overlay" "$font_family" <<'PY'
+import json, pathlib, sys
+
+target_path = pathlib.Path(sys.argv[1])
+overlay_path = pathlib.Path(sys.argv[2])
+font_family = sys.argv[3].strip() or "JetBrainsMono Nerd Font"
+
+def strip_jsonc(raw: str) -> str:
+    out = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and nxt == "/":
+                i += 2
+                while i < n and raw[i] != "\n":
+                    i += 1
+            elif ch == "/" and nxt == "*":
+                i += 2
+                while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+
+    # Remove trailing commas outside strings before } or ]
+    cleaned = []
+    s = "".join(out)
+    i = 0
+    n = len(s)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = s[i]
+        if in_str:
+            cleaned.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                cleaned.append(ch)
+                i += 1
+            elif ch == ",":
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if j < n and s[j] in "}]":
+                    i += 1
+                    continue
+                cleaned.append(ch)
+                i += 1
+            else:
+                cleaned.append(ch)
+                i += 1
+    return "".join(cleaned).strip()
+
+def load_jsonc(path: pathlib.Path) -> dict:
+    if not path.exists():
+        return {}
+    raw = strip_jsonc(path.read_text())
+    return json.loads(raw) if raw else {}
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+current = load_jsonc(target_path)
+overlay = json.loads(overlay_path.read_text())
+overlay.setdefault("font", {}).setdefault("normal", {})["family"] = font_family
+
+existing_fallbacks = current.get("fallbacks")
+if isinstance(existing_fallbacks, list) and existing_fallbacks:
+    merged_fallbacks = list(existing_fallbacks)
+    if "@deecube/ai-web-search:ask" not in merged_fallbacks:
+        merged_fallbacks.insert(0, "@deecube/ai-web-search:ask")
+    overlay["fallbacks"] = merged_fallbacks
+
+merged = deep_merge(current, overlay)
+merged.setdefault("$schema", "https://vicinae.com/schemas/config.json")
+target_path.write_text(json.dumps(merged, indent=3) + "\n")
+PY
+}
+
+render_active_theme() {
+  local tpl="$INT_DIR/themed/vicinae.toml.tpl"
+  local colors_toml="$HOME/.local/state/omarchy/current/theme/colors.toml"
+  local state_out="$HOME/.local/state/omarchy/current/theme/vicinae.toml"
+  local vic_out="$HOME/.local/share/vicinae/themes/omarchy.toml"
+
+  [[ -f $colors_toml ]] || return 0
+
+  python3 - "$tpl" "$colors_toml" "$state_out" "$vic_out" <<'PY'
+import pathlib, re, subprocess, sys
+
+tpl_path, colors_path, state_out, vic_out = map(pathlib.Path, sys.argv[1:5])
+out = subprocess.check_output(
+    ["omarchy-theme-color", "--file", str(colors_path), "--all"], text=True
+)
+colors = {}
+for line in out.splitlines():
+    if "\t" in line:
+        k, v = line.split("\t", 1)
+        colors[k.strip()] = v.strip()
+
+rendered = re.sub(
+    r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}",
+    lambda m: colors.get(m.group(1), m.group(0)),
+    tpl_path.read_text(),
+)
+
+state_out.parent.mkdir(parents=True, exist_ok=True)
+vic_out.parent.mkdir(parents=True, exist_ok=True)
+state_out.write_text(rendered)
+vic_out.write_text(rendered)
+PY
+}
+
+cmd_install() {
+  local dry_run=false
+  local keep_shortcuts=false
+  local skip_extension=false
+
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=true ;;
+      --keep-shortcuts) keep_shortcuts=true ;;
+      --skip-extension) skip_extension=true ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+  done
+
+  for cmd in omarchy python3 systemctl; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Missing required command: $cmd" >&2; exit 1; }
+  done
+
+  run() {
+    if $dry_run; then
+      printf '[dry-run] %s\n' "$*"
+    else
+      "$@"
+    fi
+  }
+
+  # 1. Install Vicinae from AUR if missing
+  if pacman -Q vicinae >/dev/null 2>&1 || pacman -Q vicinae-bin >/dev/null 2>&1; then
+    log "Vicinae is already installed."
+  else
+    log "Installing vicinae-bin via omarchy pkg aur add..."
+    run omarchy pkg aur add vicinae-bin
+  fi
+
+  # 2. Install omafind CLI symlink in ~/.local/bin
+  log "Linking omafind CLI -> ~/.local/bin/omafind"
+  run mkdir -p "$HOME/.local/bin"
+  run ln -sf "$SCRIPT_PATH" "$HOME/.local/bin/omafind"
+
+  # 3. Install Omarchy theme template and theme-set / font-set hooks
+  local themed_dir="$HOME/.config/omarchy/themed"
+  log "Installing theme template -> $themed_dir/vicinae.toml.tpl"
+  run mkdir -p "$themed_dir"
+  run cp -f "$INT_DIR/themed/vicinae.toml.tpl" "$themed_dir/vicinae.toml.tpl"
+
+  log "Installing theme-set and font-set hooks..."
+  run omarchy hook install theme-set "$INT_DIR/hooks/20-vicinae-sync"
+  run omarchy hook install font-set "$INT_DIR/hooks/20-vicinae-font"
+
+  # 4. Render active Omarchy theme
+  if [[ -f "$HOME/.local/state/omarchy/current/theme/colors.toml" ]]; then
+    log "Rendering active Omarchy theme..."
+    if $dry_run; then
+      printf '[dry-run] render active Omarchy theme to vicinae.toml\n'
+    else
+      render_active_theme
+    fi
+  fi
+
+  # 5. Merge Omarchy UI settings into ~/.config/vicinae/settings.json
+  local vic_settings="$HOME/.config/vicinae/settings.json"
+  local active_font
+  active_font="$(omarchy font current 2>/dev/null || echo 'JetBrainsMono Nerd Font')"
+  log "Merging Omarchy UI settings into $vic_settings (font: $active_font)..."
+  if $dry_run; then
+    printf '[dry-run] backup and merge %s into %s\n' "$INT_DIR/config/settings.omarchy.json" "$vic_settings"
+  else
+    mkdir -p "$(dirname "$vic_settings")"
+    [[ -f $vic_settings ]] && cp -f "$vic_settings" "${vic_settings}.bak.$(date +%s)"
+    jsonc_merge_settings "$vic_settings" "$INT_DIR/config/settings.omarchy.json" "$active_font"
+  fi
+
+  # 6. Build and install Vicinae extension
+  if ! $skip_extension && [[ -f "$EXT_DIR/package.json" ]]; then
+    log "Building Vicinae extension..."
+    if $dry_run; then
+      printf '[dry-run] (cd %s && npm install && npm run lint && npm run build)\n' "$EXT_DIR"
+    else
+      (
+        cd "$EXT_DIR"
+        if [[ -f package-lock.json ]]; then
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+        else
+          npm install --legacy-peer-deps
+        fi
+        npm run lint
+        npm run build
+      )
+    fi
+  fi
+
+  # 7. Enable/restart Vicinae daemon and apply theme
+  log "Enabling and starting vicinae.service..."
+  run systemctl --user daemon-reload
+  run systemctl --user enable --now vicinae.service
+  if ! $dry_run; then
+    systemctl --user restart vicinae.service
+    sleep 1
+    vicinae theme set omarchy >/dev/null 2>&1 || true
+  fi
+
+  # 8. Update Hyprland bindings
+  local bindings_file="$HOME/.config/hypr/bindings.lua"
+  local start_mark="-- >>> omafind >>>"
+  local end_mark="-- <<< omafind <<<"
+
+  if ! $keep_shortcuts && [[ -f $bindings_file ]]; then
+    if $dry_run; then
+      printf '[dry-run] update managed block in %s\n' "$bindings_file"
+    else
+      cp -f "$bindings_file" "${bindings_file}.bak.$(date +%s)"
+      python3 - "$bindings_file" "$start_mark" "$end_mark" <<'PY'
+import pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+start_mark, end_mark = sys.argv[2], sys.argv[3]
+lines = path.read_text().splitlines()
+
+# Remove existing managed block or legacy standalone lines added earlier
+out = []
+skip = False
+for line in lines:
+    s = line.strip()
+    if s == start_mark:
+        skip = True
+        continue
+    if skip and s == end_mark:
+        skip = False
+        continue
+    if skip:
+        continue
+    if s in {
+        '-- Replace SUPER+SPACE (was: Omarchy menu) with Vicinae launcher.',
+        'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
+        '-- Replace SUPER+ALT+SPACE (was: Apps dock grid) with Omarchy menu.',
+        'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
+    }:
+        continue
+    out.append(line)
+
+while out and out[-1] == "":
+    out.pop()
+
+block = [
+    "",
+    start_mark,
+    'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
+    'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
+    'o.bind("SUPER + CTRL + A", "Ask Screen (omafind)", "omafind ask-screen")',
+    end_mark,
+]
+path.write_text("\n".join(out + block) + "\n")
+PY
+      if command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null
+        hyprctl configerrors || true
+      fi
+    fi
+  fi
+
+  log "Done! Press SUPER+SPACE for Spotlight/AI search, SUPER+CTRL+A for Ask Screen."
+}
+
+cmd_update() {
+  if [[ -f "$EXT_DIR/package.json" ]]; then
+    log "Rebuilding omafind extension..."
+    (cd "$EXT_DIR" && npm run lint && npm run build)
+  fi
+  render_active_theme
+  systemctl --user restart vicinae.service
+  sleep 1
+  vicinae theme set omarchy >/dev/null 2>&1 || true
+  log "Updated and restarted Vicinae."
+}
+
+cmd_uninstall() {
+  local dry_run=false
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=true ;;
+      -h|--help) echo "Usage: omafind uninstall [--dry-run]"; exit 0 ;;
+      *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+  done
+
+  remove_path() {
+    local p="$1"
+    if [[ -e $p || -L $p ]]; then
+      if $dry_run; then
+        printf '[dry-run] rm -f %s\n' "$p"
+      else
+        rm -f "$p"
+        log "Removed $p"
+      fi
+    fi
+  }
+
+  remove_path "$HOME/.config/omarchy/themed/vicinae.toml.tpl"
+  remove_path "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync"
+  remove_path "$HOME/.config/omarchy/hooks/font-set.d/20-vicinae-font"
+  remove_path "$HOME/.local/share/vicinae/themes/omarchy.toml"
+  remove_path "$HOME/.local/bin/omafind"
+
+  local vic_settings="$HOME/.config/vicinae/settings.json"
+  if [[ -f $vic_settings ]]; then
+    if $dry_run; then
+      printf '[dry-run] reset omarchy theme in %s to vicinae-dark/vicinae-light\n' "$vic_settings"
+    else
+      python3 - "$vic_settings" <<'PY'
+import json, pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+lines = [l for l in p.read_text().splitlines() if not re.match(r"^\s*//", l)]
+try:
+    data = json.loads("\n".join(lines) or "{}")
+except Exception:
+    sys.exit(0)
+theme = data.get("theme")
+if isinstance(theme, dict):
+    if isinstance(theme.get("dark"), dict) and theme["dark"].get("name") == "omarchy":
+        theme["dark"]["name"] = "vicinae-dark"
+    if isinstance(theme.get("light"), dict) and theme["light"].get("name") == "omarchy":
+        theme["light"]["name"] = "vicinae-light"
+p.write_text(json.dumps(data, indent=3) + "\n")
+PY
+      log "Reset Vicinae theme in $vic_settings"
+    fi
+  fi
+
+  local bindings_file="$HOME/.config/hypr/bindings.lua"
+  local start_mark="-- >>> omafind >>>"
+  local end_mark="-- <<< omafind <<<"
+  if [[ -f $bindings_file ]] && grep -Fq -e "$start_mark" "$bindings_file"; then
+    if $dry_run; then
+      printf '[dry-run] remove managed block from %s\n' "$bindings_file"
+    else
+      cp -f "$bindings_file" "${bindings_file}.bak.$(date +%s)"
+      python3 - "$bindings_file" "$start_mark" "$end_mark" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s_mark, e_mark = sys.argv[2], sys.argv[3]
+lines = p.read_text().splitlines()
+out, skip = [], False
+for l in lines:
+    if l.strip() == s_mark:
+        skip = True
+        continue
+    if skip and l.strip() == e_mark:
+        skip = False
+        continue
+    if not skip:
+        out.append(l)
+while out and out[-1] == "":
+    out.pop()
+p.write_text("\n".join(out) + "\n")
+PY
+      log "Removed Hyprland bindings block from $bindings_file"
+      command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null || true
+    fi
+  fi
+
+  log "Uninstall complete. Personal Vicinae settings and chat history were preserved."
+}
+
+cmd_context() {
+  local behind_vicinae=false
+  local do_ocr=true
+  for arg in "$@"; do
+    case "$arg" in
+      --behind-vicinae) behind_vicinae=true ;;
+      --no-ocr) do_ocr=false ;;
+      --json) ;;
+      *) ;;
+    esac
+  done
+
+  python3 - "$behind_vicinae" "$do_ocr" <<'PY'
+import json, os, re, subprocess, sys, time
+
+behind_vicinae = sys.argv[1] == "true"
+do_ocr = sys.argv[2] == "true"
+
+SENSITIVE_RE = re.compile(
+    r"(1password|bitwarden|keepassxc|polkit|pinentry|seahorse|private browsing|incognito|inprivate)",
+    re.I,
+)
+SECRET_PATTERNS = [
+    re.compile(r"\btvly-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*\b", re.I),
+]
+
+def redact(text: str) -> str:
+    for pat in SECRET_PATTERNS:
+        text = pat.sub("[REDACTED]", text)
+    return text
+
+def run_cmd(cmd: list[str], timeout: float = 3.0) -> str:
+    try:
+        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
+    except Exception:
+        return ""
+
+win = None
+if behind_vicinae:
+    clients_raw = run_cmd(["hyprctl", "clients", "-j"])
+    if clients_raw:
+        try:
+            clients = json.loads(clients_raw)
+            clients = [c for c in clients if c.get("mapped") and "vicinae" not in str(c.get("class", "")).lower()]
+            clients.sort(key=lambda c: c.get("focusHistoryID", 9999))
+            if clients:
+                win = clients[0]
+        except Exception:
+            win = None
+else:
+    raw = run_cmd(["hyprctl", "activewindow", "-j"])
+    if raw:
+        try:
+            win = json.loads(raw)
+        except Exception:
+            win = None
+
+cls = str((win or {}).get("class") or (win or {}).get("initialClass") or "")
+title = str((win or {}).get("title") or (win or {}).get("initialTitle") or "")
+
+if SENSITIVE_RE.search(cls) or SENSITIVE_RE.search(title):
+    print(json.dumps({
+        "blocked": True,
+        "reason": f"Sensitive window protected ({cls or title})",
+        "window": {"className": cls, "title": title},
+        "capturedAt": int(time.time() * 1000),
+    }))
+    sys.exit(0)
+
+selection = run_cmd(["wl-paste", "-p", "--no-newline"], timeout=1.0).strip()
+if not selection:
+    selection = run_cmd(["wl-paste", "--no-newline"], timeout=1.0).strip()
+if selection:
+    selection = redact(selection)[:2000]
+
+ocr_text = ""
+if do_ocr and win and isinstance(win.get("at"), list) and isinstance(win.get("size"), list):
+    x, y = win["at"]
+    w, h = win["size"]
+    if w > 10 and h > 10:
+        geom = f"{int(x)},{int(y)} {int(w)}x{int(h)}"
+        lang = os.environ.get("OMARCHY_OCR_LANGS", "eng")
+        try:
+            grim_p = subprocess.Popen(["grim", "-g", geom, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            tess_out = subprocess.check_output(
+                ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l", lang],
+                stdin=grim_p.stdout,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=4.0,
+            )
+            if grim_p.stdout:
+                grim_p.stdout.close()
+            grim_p.wait(timeout=1.0)
+            ocr_text = redact(tess_out.strip())[:4000]
+        except Exception:
+            ocr_text = ""
+
+payload = {
+    "blocked": False,
+    "capturedAt": int(time.time() * 1000),
+}
+if cls or title:
+    payload["window"] = {
+        "className": cls,
+        "title": title,
+        "workspace": str((win or {}).get("workspace", {}).get("name", "")),
+    }
+if selection:
+    payload["selection"] = selection
+if ocr_text:
+    payload["ocrText"] = ocr_text
+
+print(json.dumps(payload))
+PY
+}
+
+cmd_ask_screen() {
+  local runtime_file="${XDG_RUNTIME_DIR:-/tmp}/omafind-screen-context.json"
+  local tmp_file="${runtime_file}.$$"
+  umask 077
+  cmd_context --json >"$tmp_file" && mv -f "$tmp_file" "$runtime_file"
+  exec vicinae cmd launch @deecube/ai-web-search:screen
+}
+
+cmd_doctor() {
+  local fails=0
+  ok()   { printf '  [OK]   %s\n' "$*"; }
+  warn() { printf '  [WARN] %s\n' "$*"; }
+  fail() { printf '  [FAIL] %s\n' "$*"; fails=$((fails + 1)); }
+
+  echo "omafind doctor"
+  echo "--------------"
+
+  if command -v vicinae >/dev/null 2>&1; then
+    ok "vicinae CLI present ($(command -v vicinae))"
+  else
+    fail "vicinae not installed (run: omafind install)"
+  fi
+
+  if systemctl --user is-active vicinae.service >/dev/null 2>&1 && vicinae ping >/dev/null 2>&1; then
+    ok "vicinae.service active & responding"
+  else
+    fail "vicinae.service not active (run: systemctl --user enable --now vicinae.service)"
+  fi
+
+  local cmds
+  cmds="$(vicinae cmd ls 2>/dev/null || true)"
+  for ep in "@deecube/ai-web-search:ask" "@deecube/ai-web-search:history" "@deecube/ai-web-search:screen"; do
+    if grep -Fq "$ep" <<<"$cmds"; then
+      ok "Extension command registered: $ep"
+    else
+      fail "Missing extension command: $ep (run: omafind update)"
+    fi
+  done
+
+  if [[ -x "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync" ]] && [[ -f "$HOME/.local/share/vicinae/themes/omarchy.toml" ]]; then
+    ok "Omarchy theme sync hook & omarchy.toml installed"
+  else
+    warn "Omarchy theme sync incomplete (run: omafind install)"
+  fi
+
+  if [[ -x "$HOME/.config/omarchy/hooks/font-set.d/20-vicinae-font" ]]; then
+    ok "Omarchy font sync hook installed"
+  else
+    warn "Omarchy font sync hook missing (run: omafind install)"
+  fi
+
+  if [[ -n "$(vicinae ai models 2>/dev/null || true)" ]]; then
+    ok "Vicinae AI model(s) configured"
+  else
+    warn "No Vicinae AI models reported by 'vicinae ai models' (ensure Antigravity/Groq is set in Settings -> AI or Groq key in Extension Preferences)"
+  fi
+
+  for tool in hyprctl grim tesseract wl-paste fd rg; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      ok "Context tool available: $tool"
+    else
+      warn "Optional context tool missing: $tool"
+    fi
+  done
+
+  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
+    ok "Hyprland bindings configured"
+  else
+    warn "Hyprland bindings missing managed omafind block"
+  fi
+
+  return $((fails > 0 ? 1 : 0))
+}
+
+subcmd="${1:-}"
+shift || true
+
+case "$subcmd" in
+  install)    cmd_install "$@" ;;
+  update)     cmd_update "$@" ;;
+  uninstall)  cmd_uninstall "$@" ;;
+  doctor)     cmd_doctor "$@" ;;
+  context)    cmd_context "$@" ;;
+  ask-screen) cmd_ask_screen "$@" ;;
+  -h|--help|"") usage ;;
+  *) echo "Unknown command: $subcmd" >&2; usage >&2; exit 2 ;;
+esac
