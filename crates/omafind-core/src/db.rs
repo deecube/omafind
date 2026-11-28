@@ -1,8 +1,10 @@
 use crate::chunker::ChunkInput;
 use crate::config::{ensure_secure_file, Sensitivity};
 use crate::redact::redact_secrets;
+use rand::RngCore;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,22 +26,117 @@ pub struct IndexStats {
     pub document_count: usize,
     pub chunk_count: usize,
     pub message_count: usize,
+    pub pending_drafts_count: usize,
     pub db_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageInput {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: Sensitivity,
+    pub body_text: String,
+    pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: String,
+    pub body_text: String,
+    pub attachments: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageHit {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: String,
+    pub snippet: String,
+    pub attachments: Vec<String>,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftInput {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub reply_to_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftRecord {
+    pub draft_id: String,
+    pub connector: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub reply_to_message_id: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub sent_message_id: Option<String>,
 }
 
 pub struct IndexDb {
     conn: Connection,
 }
 
-fn unix_secs() -> i64 {
+pub fn unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
 
-/// Converts arbitrary user search text into safe quoted FTS5 tokens so characters
-/// like `-`, `.`, `:`, or `/` never trigger FTS5 syntax errors.
+pub fn sha256_hex(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn generate_random_hex(byte_len: usize) -> String {
+    let mut bytes = vec![0u8; byte_len];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(byte_len * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Converts arbitrary user search text into safe quoted FTS5 tokens so punctuation
+/// like `-`, `.`, `:`, or `/` never triggers FTS5 syntax errors.
 fn build_fts_match(raw_query: &str, use_or: bool) -> Option<String> {
     let tokens: Vec<String> = raw_query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -134,13 +231,16 @@ impl IndexDb {
                 thread_id TEXT NOT NULL,
                 sender TEXT NOT NULL,
                 recipients_json TEXT NOT NULL,
-                subject TEXT,
+                subject TEXT NOT NULL DEFAULT '',
                 sent_at INTEGER NOT NULL,
                 sensitivity TEXT NOT NULL,
                 body_text TEXT NOT NULL,
-                attachments_json TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 embedding BLOB
             );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_sent ON messages(thread_id, sent_at);
+            CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at DESC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 subject,
@@ -152,14 +252,39 @@ impl IndexDb {
                 tokenize='porter unicode61'
             );
 
+            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+                VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+                VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+                VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+                INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+                VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+            END;
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                folder_key TEXT PRIMARY KEY,
+                uid_validity INTEGER NOT NULL,
+                last_uid INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS drafts (
                 draft_id TEXT PRIMARY KEY,
                 connector TEXT NOT NULL,
                 to_json TEXT NOT NULL,
-                cc_json TEXT,
+                cc_json TEXT NOT NULL DEFAULT '[]',
                 subject TEXT NOT NULL,
                 body TEXT NOT NULL,
-                attachments_json TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                reply_to_message_id TEXT,
                 status TEXT NOT NULL,
                 approval_nonce_hash TEXT,
                 created_at INTEGER NOT NULL,
@@ -170,8 +295,23 @@ impl IndexDb {
         )
         .map_err(|e| format!("Failed initializing schema: {e}"))?;
 
+        // Ensure forward schema compatibility if upgrading from v0.4.0 DB
+        let has_reply_col: bool = conn
+            .prepare("SELECT COUNT(*) FROM pragma_table_info('drafts') WHERE name = 'reply_to_message_id'")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+            .map(|c| c > 0)
+            .unwrap_or(true);
+        if !has_reply_col {
+            conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT", [])
+                .map_err(|e| format!("Failed migrating drafts schema: {e}"))?;
+        }
+
         Ok(Self { conn })
     }
+
+    // -------------------------------------------------------------------------
+    // Documents & Chunks
+    // -------------------------------------------------------------------------
 
     pub fn get_doc_signature(&self, path: &str) -> Result<Option<(i64, String, String)>, String> {
         self.conn
@@ -208,7 +348,6 @@ impl IndexDb {
             .map_err(|e| e.to_string())?;
 
         let doc_id = if let Some(id) = existing_id {
-            // Delete existing chunks before updating title/path so triggers purge stale FTS rows
             tx.execute("DELETE FROM chunks WHERE doc_id = ?1", params![id])
                 .map_err(|e| e.to_string())?;
             tx.execute(
@@ -307,7 +446,7 @@ impl IndexDb {
             return self.recent_documents(path_prefix, file_types, allow_private, clamped_limit);
         };
 
-        let mut hits = self.run_fts_query(
+        let mut hits = self.run_doc_fts_query(
             &strict_match,
             path_prefix,
             file_types,
@@ -318,7 +457,7 @@ impl IndexDb {
         if hits.is_empty() {
             if let Some(broad_match) = build_fts_match(query, true) {
                 if broad_match != strict_match {
-                    hits = self.run_fts_query(
+                    hits = self.run_doc_fts_query(
                         &broad_match,
                         path_prefix,
                         file_types,
@@ -346,7 +485,7 @@ impl IndexDb {
              WHERE 1=1",
         );
         let mut bind: Vec<Value> = Vec::new();
-        append_filters(&mut sql, &mut bind, path_prefix, file_types, allow_private);
+        append_doc_filters(&mut sql, &mut bind, path_prefix, file_types, allow_private);
         sql.push_str(" ORDER BY d.mtime_ns DESC LIMIT ?");
         bind.push(Value::Integer(limit as i64));
 
@@ -369,7 +508,7 @@ impl IndexDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    fn run_fts_query(
+    fn run_doc_fts_query(
         &self,
         fts_expr: &str,
         path_prefix: Option<&str>,
@@ -380,7 +519,6 @@ impl IndexDb {
         let mut seen_paths = HashSet::new();
         let mut deduped = Vec::new();
 
-        // 1. Search full-text chunk content
         let mut chunk_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line,
                     snippet(chunks_fts, 0, '[', ']', ' ... ', 36) AS snip,
@@ -392,7 +530,7 @@ impl IndexDb {
              WHERE chunks_fts MATCH ?",
         );
         let mut bind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
-        append_filters(&mut chunk_sql, &mut bind, path_prefix, file_types, allow_private);
+        append_doc_filters(&mut chunk_sql, &mut bind, path_prefix, file_types, allow_private);
         chunk_sql.push_str(" ORDER BY rank ASC LIMIT ?");
         bind.push(Value::Integer((limit * 3) as i64));
 
@@ -402,11 +540,7 @@ impl IndexDb {
                 let snip: String = row.get(6)?;
                 let full_chunk: String = row.get(7)?;
                 let bm25_rank: f64 = row.get(8)?;
-                let best_text = if !snip.trim().is_empty() {
-                    snip
-                } else {
-                    full_chunk
-                };
+                let best_text = if !snip.trim().is_empty() { snip } else { full_chunk };
                 Ok(DocumentHit {
                     path: row.get(0)?,
                     title: row.get(1)?,
@@ -430,7 +564,6 @@ impl IndexDb {
             }
         }
 
-        // 2. Also match document title or filename/path via documents_fts
         let mut title_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity,
                     COALESCE(c.start_line, 1), COALESCE(c.end_line, 1),
@@ -441,7 +574,7 @@ impl IndexDb {
              WHERE documents_fts MATCH ?",
         );
         let mut tbind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
-        append_filters(&mut title_sql, &mut tbind, path_prefix, file_types, allow_private);
+        append_doc_filters(&mut title_sql, &mut tbind, path_prefix, file_types, allow_private);
         title_sql.push_str(" ORDER BY rank ASC LIMIT ?");
         tbind.push(Value::Integer(limit as i64));
 
@@ -476,6 +609,414 @@ impl IndexDb {
         Ok(deduped)
     }
 
+    // -------------------------------------------------------------------------
+    // Messages & Sync Cursors (Email / Messaging)
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_messages_batch(&mut self, messages: &[MessageInput]) -> Result<usize, String> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(id) DO UPDATE SET
+                        chat_or_folder = excluded.chat_or_folder,
+                        thread_id = excluded.thread_id,
+                        sender = excluded.sender,
+                        recipients_json = excluded.recipients_json,
+                        subject = excluded.subject,
+                        sent_at = excluded.sent_at,
+                        sensitivity = excluded.sensitivity,
+                        body_text = excluded.body_text,
+                        attachments_json = excluded.attachments_json",
+                )
+                .map_err(|e| e.to_string())?;
+
+            for m in messages {
+                let recipients_json =
+                    serde_json::to_string(&m.recipients).unwrap_or_else(|_| "[]".into());
+                let attachments_json =
+                    serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
+                stmt.execute(params![
+                    &m.id,
+                    &m.connector,
+                    &m.chat_or_folder,
+                    &m.thread_id,
+                    &redact_secrets(&m.sender),
+                    &recipients_json,
+                    &redact_secrets(&m.subject),
+                    m.sent_at,
+                    m.sensitivity.as_str(),
+                    &redact_secrets(&m.body_text),
+                    &attachments_json,
+                ])
+                .map_err(|e| e.to_string())?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        let clamped_limit = limit.clamp(1, 50);
+
+        if query.trim().is_empty() {
+            return self.recent_messages(connector, sender, since_ts, allow_private, clamped_limit);
+        }
+
+        let Some(strict_match) = build_fts_match(query, false) else {
+            return self.recent_messages(connector, sender, since_ts, allow_private, clamped_limit);
+        };
+
+        let mut hits = self.run_msg_fts_query(
+            &strict_match,
+            connector,
+            sender,
+            since_ts,
+            allow_private,
+            clamped_limit,
+        )?;
+        if hits.is_empty() {
+            if let Some(broad_match) = build_fts_match(query, true) {
+                if broad_match != strict_match {
+                    hits = self.run_msg_fts_query(
+                        &broad_match,
+                        connector,
+                        sender,
+                        since_ts,
+                        allow_private,
+                        clamped_limit,
+                    )?;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    fn recent_messages(
+        &self,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        let mut sql = String::from(
+            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json
+             FROM messages m
+             WHERE 1=1",
+        );
+        let mut bind: Vec<Value> = Vec::new();
+        append_msg_filters(&mut sql, &mut bind, connector, sender, since_ts, allow_private);
+        sql.push_str(" ORDER BY m.sent_at DESC LIMIT ?");
+        bind.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |row| {
+                let body: String = row.get(8)?;
+                let att_raw: String = row.get(9)?;
+                let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+                Ok(MessageHit {
+                    id: row.get(0)?,
+                    connector: row.get(1)?,
+                    chat_or_folder: row.get(2)?,
+                    thread_id: row.get(3)?,
+                    sender: row.get(4)?,
+                    subject: row.get(5)?,
+                    sent_at: row.get(6)?,
+                    sensitivity: row.get(7)?,
+                    snippet: trim_snippet(&redact_secrets(&body), 500),
+                    attachments,
+                    score: 1.0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    fn run_msg_fts_query(
+        &self,
+        fts_expr: &str,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        let mut sql = String::from(
+            "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                    m.sent_at, m.sensitivity,
+                    snippet(messages_fts, 3, '[', ']', ' ... ', 36) AS snip,
+                    m.body_text, m.attachments_json, bm25(messages_fts, 4.0, 3.0, 1.5, 2.0) AS rank
+             FROM messages_fts
+             JOIN messages m ON messages_fts.rowid = m.rowid
+             WHERE messages_fts MATCH ?",
+        );
+        let mut bind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
+        append_msg_filters(&mut sql, &mut bind, connector, sender, since_ts, allow_private);
+        sql.push_str(" ORDER BY rank ASC LIMIT ?");
+        bind.push(Value::Integer(limit as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |row| {
+                let snip: String = row.get(8)?;
+                let body: String = row.get(9)?;
+                let att_raw: String = row.get(10)?;
+                let rank: f64 = row.get(11)?;
+                let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+                let best = if !snip.trim().is_empty() { snip } else { body };
+                Ok(MessageHit {
+                    id: row.get(0)?,
+                    connector: row.get(1)?,
+                    chat_or_folder: row.get(2)?,
+                    thread_id: row.get(3)?,
+                    sender: row.get(4)?,
+                    subject: row.get(5)?,
+                    sent_at: row.get(6)?,
+                    sensitivity: row.get(7)?,
+                    snippet: trim_snippet(&redact_secrets(&best), 900),
+                    attachments,
+                    score: (-rank).max(0.01),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_thread(
+        &self,
+        thread_id: &str,
+        allow_private: bool,
+        max_messages: usize,
+    ) -> Result<Vec<MessageRecord>, String> {
+        let clamped = max_messages.clamp(1, 50);
+        let mut sql = String::from(
+            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json
+             FROM messages
+             WHERE thread_id = ?1",
+        );
+        if !allow_private {
+            sql.push_str(" AND sensitivity != 'private_local'");
+        }
+        sql.push_str(" ORDER BY sent_at ASC LIMIT ?2");
+
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id, clamped as i64], |row| {
+                let rec_raw: String = row.get(5)?;
+                let att_raw: String = row.get(10)?;
+                Ok(MessageRecord {
+                    id: row.get(0)?,
+                    connector: row.get(1)?,
+                    chat_or_folder: row.get(2)?,
+                    thread_id: row.get(3)?,
+                    sender: row.get(4)?,
+                    recipients: serde_json::from_str(&rec_raw).unwrap_or_default(),
+                    subject: row.get(6)?,
+                    sent_at: row.get(7)?,
+                    sensitivity: row.get(8)?,
+                    body_text: redact_secrets(&row.get::<_, String>(9)?),
+                    attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn get_message_header_for_reply(
+        &self,
+        msg_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT thread_id, subject FROM messages WHERE id = ?1",
+                params![msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_sync_state(&self, folder_key: &str) -> Result<Option<(u32, u32)>, String> {
+        self.conn
+            .query_row(
+                "SELECT uid_validity, last_uid FROM sync_state WHERE folder_key = ?1",
+                params![folder_key],
+                |row| Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u32)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_sync_state(
+        &self,
+        folder_key: &str,
+        uid_validity: u32,
+        last_uid: u32,
+    ) -> Result<(), String> {
+        let now = unix_secs();
+        self.conn
+            .execute(
+                "INSERT INTO sync_state (folder_key, uid_validity, last_uid, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(folder_key) DO UPDATE SET uid_validity = excluded.uid_validity, last_uid = excluded.last_uid, updated_at = excluded.updated_at",
+                params![folder_key, uid_validity as i64, last_uid as i64, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Two-Phase Email Drafts
+    // -------------------------------------------------------------------------
+
+    pub fn create_draft(&self, input: &DraftInput, ttl_secs: i64) -> Result<DraftRecord, String> {
+        let now = unix_secs();
+        let expires_at = now + ttl_secs.max(60);
+        let draft_id = format!("dr_{}", &generate_random_hex(6));
+        let to_json = serde_json::to_string(&input.to).map_err(|e| e.to_string())?;
+        let cc_json = serde_json::to_string(&input.cc).map_err(|e| e.to_string())?;
+        let att_json = serde_json::to_string(&input.attachments).map_err(|e| e.to_string())?;
+
+        self.conn
+            .execute(
+                "INSERT INTO drafts (draft_id, connector, to_json, cc_json, subject, body, attachments_json, reply_to_message_id, status, created_at, expires_at)
+                 VALUES (?1, 'email', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+                params![
+                    &draft_id,
+                    &to_json,
+                    &cc_json,
+                    &input.subject,
+                    &input.body,
+                    &att_json,
+                    &input.reply_to_message_id,
+                    now,
+                    expires_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(DraftRecord {
+            draft_id,
+            connector: "email".into(),
+            to: input.to.clone(),
+            cc: input.cc.clone(),
+            subject: input.subject.clone(),
+            body: input.body.clone(),
+            attachments: input.attachments.clone(),
+            reply_to_message_id: input.reply_to_message_id.clone(),
+            status: "pending".into(),
+            created_at: now,
+            expires_at,
+            sent_message_id: None,
+        })
+    }
+
+    pub fn expire_stale_drafts(&self) -> Result<(), String> {
+        let now = unix_secs();
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'expired', approval_nonce_hash = NULL
+                 WHERE status IN ('pending', 'awaiting_ui') AND expires_at < ?1",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, String> {
+        self.expire_stale_drafts()?;
+        self.conn
+            .query_row(
+                "SELECT draft_id, connector, to_json, cc_json, subject, body, attachments_json, reply_to_message_id, status, created_at, expires_at, sent_message_id
+                 FROM drafts WHERE draft_id = ?1",
+                params![draft_id],
+                row_to_draft,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_drafts(&self, include_closed: bool) -> Result<Vec<DraftRecord>, String> {
+        self.expire_stale_drafts()?;
+        let sql = if include_closed {
+            "SELECT draft_id, connector, to_json, cc_json, subject, body, attachments_json, reply_to_message_id, status, created_at, expires_at, sent_message_id
+             FROM drafts ORDER BY created_at DESC LIMIT 30"
+        } else {
+            "SELECT draft_id, connector, to_json, cc_json, subject, body, attachments_json, reply_to_message_id, status, created_at, expires_at, sent_message_id
+             FROM drafts WHERE status IN ('pending', 'awaiting_ui') ORDER BY created_at DESC LIMIT 30"
+        };
+
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_draft)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn set_draft_awaiting_ui(
+        &self,
+        draft_id: &str,
+        nonce_hash: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'awaiting_ui', approval_nonce_hash = ?1 WHERE draft_id = ?2",
+                params![nonce_hash, draft_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn verify_draft_nonce(&self, draft_id: &str, raw_challenge: &str) -> Result<bool, String> {
+        let expected_hash = sha256_hex(raw_challenge);
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT approval_nonce_hash FROM drafts WHERE draft_id = ?1",
+                params![draft_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
+        Ok(stored.as_deref() == Some(expected_hash.as_str()))
+    }
+
+    pub fn mark_draft_sent(&self, draft_id: &str, message_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'sent', approval_nonce_hash = NULL, sent_message_id = ?1 WHERE draft_id = ?2",
+                params![message_id, draft_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn mark_draft_discarded(&self, draft_id: &str) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'discarded', approval_nonce_hash = NULL WHERE draft_id = ?1 AND status IN ('pending', 'awaiting_ui')",
+                params![draft_id],
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn stats(&self, db_file: Option<&Path>) -> Result<IndexStats, String> {
         let document_count: i64 = self
             .conn
@@ -489,6 +1030,14 @@ impl IndexDb {
             .conn
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
+        let pending_drafts_count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM drafts WHERE status IN ('pending', 'awaiting_ui')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         let db_size_bytes = db_file
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len())
@@ -498,12 +1047,33 @@ impl IndexDb {
             document_count: document_count as usize,
             chunk_count: chunk_count as usize,
             message_count: message_count as usize,
+            pending_drafts_count: pending_drafts_count as usize,
             db_size_bytes,
         })
     }
 }
 
-fn append_filters(
+fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRecord> {
+    let to_raw: String = row.get(2)?;
+    let cc_raw: String = row.get(3)?;
+    let att_raw: String = row.get(6)?;
+    Ok(DraftRecord {
+        draft_id: row.get(0)?,
+        connector: row.get(1)?,
+        to: serde_json::from_str(&to_raw).unwrap_or_default(),
+        cc: serde_json::from_str(&cc_raw).unwrap_or_default(),
+        subject: row.get(4)?,
+        body: row.get(5)?,
+        attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
+        reply_to_message_id: row.get(7)?,
+        status: row.get(8)?,
+        created_at: row.get(9)?,
+        expires_at: row.get(10)?,
+        sent_message_id: row.get(11)?,
+    })
+}
+
+fn append_doc_filters(
     sql: &mut String,
     bind: &mut Vec<Value>,
     path_prefix: Option<&str>,
@@ -527,7 +1097,11 @@ fn append_filters(
         }
     }
     if let Some(types) = file_types {
-        let non_empty: Vec<&str> = types.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let non_empty: Vec<&str> = types
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         if !non_empty.is_empty() {
             let placeholders = vec!["?"; non_empty.len()].join(", ");
             sql.push_str(&format!(" AND d.source_type IN ({placeholders})"));
@@ -535,6 +1109,37 @@ fn append_filters(
                 bind.push(Value::Text(ft.to_string()));
             }
         }
+    }
+}
+
+fn append_msg_filters(
+    sql: &mut String,
+    bind: &mut Vec<Value>,
+    connector: Option<&str>,
+    sender: Option<&str>,
+    since_ts: Option<i64>,
+    allow_private: bool,
+) {
+    if !allow_private {
+        sql.push_str(" AND m.sensitivity != 'private_local'");
+    }
+    if let Some(conn) = connector {
+        let c = conn.trim();
+        if !c.is_empty() && c != "all" {
+            sql.push_str(" AND m.connector = ?");
+            bind.push(Value::Text(c.to_string()));
+        }
+    }
+    if let Some(s) = sender {
+        let clean = s.trim();
+        if !clean.is_empty() {
+            sql.push_str(" AND LOWER(m.sender) LIKE ?");
+            bind.push(Value::Text(format!("%{}%", clean.to_ascii_lowercase())));
+        }
+    }
+    if let Some(ts) = since_ts {
+        sql.push_str(" AND m.sent_at >= ?");
+        bind.push(Value::Integer(ts));
     }
 }
 
@@ -599,8 +1204,82 @@ mod tests {
         let all_hits = db.search_documents("Enterprise", None, None, true, 10).unwrap();
         assert_eq!(all_hits.len(), 2);
 
-        // Punctuation-heavy query should never throw an FTS5 syntax error
-        let punct = db.search_documents("rate: $42/month --v2!", None, None, false, 10).unwrap();
+        let punct = db
+            .search_documents("rate: $42/month --v2!", None, None, false, 10)
+            .unwrap();
         assert_eq!(punct.len(), 1);
+    }
+
+    #[test]
+    fn messages_fts_threading_and_draft_nonce_gate() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let mut db = IndexDb::open(&db_file).unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "email:INBOX:1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "thr-cloudone".into(),
+                sender: "Alex Rivera <alex.rivera@example.com>".into(),
+                recipients: vec!["me@example.com".into()],
+                subject: "Q4 Pricing Update".into(),
+                sent_at: 1_700_000_000,
+                sensitivity: Sensitivity::Workspace,
+                body_text: "Updated pro-api rate is $68/month starting December.".into(),
+                attachments: vec!["proposal.pdf".into()],
+            },
+            MessageInput {
+                id: "email:Sent:2".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent".into(),
+                thread_id: "thr-cloudone".into(),
+                sender: "me@example.com".into(),
+                recipients: vec!["alex.rivera@example.com".into()],
+                subject: "Re: Q4 Pricing Update".into(),
+                sent_at: 1_700_000_500,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Private internal approval note with secret Bearer supersecrettoken999.".into(),
+                attachments: vec![],
+            },
+        ])
+        .unwrap();
+
+        let hits = db
+            .search_messages("pro-api", Some("email"), Some("alex"), None, false, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, "thr-cloudone");
+
+        let thread = db.get_thread("thr-cloudone", true, 10).unwrap();
+        assert_eq!(thread.len(), 2);
+        assert!(!thread[1].body_text.contains("supersecrettoken999"));
+
+        let draft = db
+            .create_draft(
+                &DraftInput {
+                    to: vec!["finance@example.com".into()],
+                    cc: vec![],
+                    subject: "CloudOne Rate Update".into(),
+                    body: "Please update pro-api to $68.".into(),
+                    attachments: vec![],
+                    reply_to_message_id: None,
+                },
+                900,
+            )
+            .unwrap();
+        assert_eq!(draft.status, "pending");
+
+        let nonce = generate_random_hex(32);
+        db.set_draft_awaiting_ui(&draft.draft_id, Some(&sha256_hex(&nonce)))
+            .unwrap();
+        assert!(db.verify_draft_nonce(&draft.draft_id, &nonce).unwrap());
+        assert!(!db.verify_draft_nonce(&draft.draft_id, "wrong-nonce").unwrap());
+
+        db.mark_draft_sent(&draft.draft_id, "<msg-1@example.com>")
+            .unwrap();
+        let saved = db.get_draft(&draft.draft_id).unwrap().unwrap();
+        assert_eq!(saved.status, "sent");
     }
 }

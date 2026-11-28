@@ -61,9 +61,12 @@
 - [x] Expose `0600` same-UID Unix socket RPC (`<25ms` retrieval) and `omafind mcp` stdio server (`omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document`) + `omafind mcp-setup`.
 - [x] Vicinae **`Search Personal Context`** command & **`Continue in agy` (`Ctrl + Shift + G`)** handoff.
 
-### Phase 3–4 (`v0.5.0+`) — Email (IMAP/SMTP), WhatsApp & Ollama Privacy Router
-- [ ] Standard IMAP IDLE + SMTP (`lettre`) + Out-of-Band Vicinae **`Review Drafts`** gate + `libsecret` vault.
-- [ ] Opt-in read-only **WhatsApp** Multi-Device connector + **Ollama** local hybrid vector embeddings & `private_local` routing.
+### Phase 3 (`v0.5.0`) — Standard IMAP/SMTP Email & Out-of-Band Send Gate (Shipped)
+- [x] Linux Secret Service (`org.freedesktop.secrets`) vault (`omafind auth add-email` / `status` / `remove-email`), incremental IMAP `BODY.PEEK[]` sync (`messages_fts`), HTML sanitizer, and `lettre` TLS/STARTTLS SMTP dispatch.
+- [x] MCP tools (`omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`), `audit.log`, and Vicinae **`Review Drafts`** view with cryptographic out-of-band confirmation nonce.
+
+### Phase 4 (`v0.6.0`) — WhatsApp Connector & Ollama Privacy Inference Router
+- [ ] Opt-in read-only **WhatsApp** Multi-Device connector + **Ollama** local hybrid vector embeddings & fail-closed `private_local` routing.
 
 ---
 

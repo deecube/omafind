@@ -1,5 +1,7 @@
-use crate::config::{ensure_secure_dir, ensure_secure_file, home_dir, state_dir, PolicyMatcher, Sensitivity};
-use crate::db::{DocumentHit, IndexStats};
+use crate::config::{
+    ensure_secure_dir, ensure_secure_file, home_dir, state_dir, PolicyMatcher, Sensitivity,
+};
+use crate::db::{DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord};
 use crate::extract::extract_document_text;
 use crate::redact::{redact_secrets, wrap_untrusted};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ pub enum DaemonRequest {
     Ping,
     Status,
     Reindex,
+    SyncEmail,
     SearchDocuments {
         query: String,
         path_prefix: Option<String>,
@@ -30,6 +33,42 @@ pub enum DaemonRequest {
         allow_private: bool,
         wrap_untrusted: bool,
     },
+    SearchMessages {
+        query: String,
+        connector: Option<String>,
+        sender: Option<String>,
+        since_ts: Option<i64>,
+        allow_private: bool,
+        limit: usize,
+    },
+    GetThread {
+        thread_id: String,
+        allow_private: bool,
+        max_messages: usize,
+    },
+    CreateDraft {
+        to: Vec<String>,
+        cc: Vec<String>,
+        subject: String,
+        body: String,
+        attachments: Vec<String>,
+        reply_to_message_id: Option<String>,
+    },
+    ListDrafts {
+        include_closed: bool,
+    },
+    /// Reserved for same-UID Vicinae UI / TTY confirmation flow; NEVER exposed over MCP.
+    ListPendingApprovals,
+    /// Suspends until the out-of-band UI gate approves (via nonce) or discards/times out.
+    RequestSendApproval {
+        draft_id: String,
+    },
+    /// Called by the Vicinae Draft Review UI or CLI TTY confirmation prompt to authorize dispatch.
+    ResolveDraft {
+        draft_id: String,
+        approve: bool,
+        challenge: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +76,13 @@ pub struct ReindexSummary {
     pub indexed: usize,
     pub skipped: usize,
     pub removed: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailSyncSummary {
+    pub folders_synced: usize,
+    pub messages_upserted: usize,
     pub duration_ms: u64,
 }
 
@@ -52,6 +98,19 @@ pub struct ReadDocumentPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalEntry {
+    pub draft: DraftRecord,
+    pub challenge: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendOutcomePayload {
+    pub draft_id: String,
+    pub outcome: String,
+    pub sent_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok,
@@ -59,12 +118,31 @@ pub enum DaemonResponse {
         pid: u32,
         stats: IndexStats,
         roots: Vec<String>,
+        email_enabled: bool,
+        email_address: Option<String>,
     },
     Reindexed(ReindexSummary),
+    EmailSynced(EmailSyncSummary),
     SearchResults {
         hits: Vec<DocumentHit>,
     },
     DocumentContent(ReadDocumentPayload),
+    MessageResults {
+        hits: Vec<MessageHit>,
+    },
+    ThreadMessages {
+        messages: Vec<MessageRecord>,
+    },
+    DraftCreated {
+        draft: DraftRecord,
+    },
+    DraftsList {
+        drafts: Vec<DraftRecord>,
+    },
+    PendingApprovals {
+        entries: Vec<PendingApprovalEntry>,
+    },
+    SendOutcome(SendOutcomePayload),
     Error {
         message: String,
     },
@@ -96,7 +174,7 @@ pub fn append_audit(tool: &str, detail: &str) {
         "detail": redact_secrets(detail),
     });
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{}", record);
+        let _ = writeln!(f, "{record}");
         let _ = ensure_secure_file(&path);
     }
 }
@@ -136,6 +214,43 @@ pub async fn send_ipc_request(req: &DaemonRequest) -> Result<DaemonResponse, Str
     serde_json::from_str(&resp_line).map_err(|e| format!("Invalid IPC response: {e}"))
 }
 
+/// Validates email attachment paths at both draft-creation time and send time
+/// so protected keys, dotfiles, or oversized blobs can never be attached.
+pub fn validate_attachment_paths(
+    policy: &PolicyMatcher,
+    raw_paths: &[String],
+    max_file_size_mb: u64,
+) -> Result<Vec<String>, String> {
+    let max_bytes = max_file_size_mb.min(25).saturating_mul(1024 * 1024);
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+
+    for raw in raw_paths {
+        let expanded = crate::config::expand_home(raw.trim());
+        let canon = fs::canonicalize(&expanded)
+            .map_err(|_| format!("Attachment does not exist: {}", raw.trim()))?;
+        if !canon.is_file() {
+            return Err(format!("Attachment is not a regular file: {}", canon.display()));
+        }
+        if policy.is_excluded(&canon) {
+            return Err(format!(
+                "Security block: '{}' is protected by exclusion rules and cannot be attached.",
+                canon.display()
+            ));
+        }
+        let meta = fs::metadata(&canon).map_err(|e| format!("Attachment stat failed: {e}"))?;
+        if max_bytes > 0 && meta.len() > max_bytes {
+            return Err(format!(
+                "Attachment '{}' exceeds {} MB limit.",
+                canon.display(),
+                max_file_size_mb.min(25)
+            ));
+        }
+        resolved.push(canon.to_string_lossy().into_owned());
+    }
+
+    Ok(resolved)
+}
+
 /// Safe bounded document reader shared between `omafind read` and MCP `omafind_read_document`.
 pub fn read_document_safe(
     policy: &PolicyMatcher,
@@ -150,7 +265,10 @@ pub fn read_document_safe(
     let path = fs::canonicalize(&expanded).unwrap_or(expanded);
 
     if policy.is_excluded(&path) {
-        return Err(format!("Access denied: '{}' is protected by security exclusion rules.", path.display()));
+        return Err(format!(
+            "Access denied: '{}' is protected by security exclusion rules.",
+            path.display()
+        ));
     }
 
     let sensitivity = policy.sensitivity_for_path(&path);
@@ -173,7 +291,9 @@ pub fn read_document_safe(
     let mut cur_line = start;
     while cur_line <= total_lines {
         let line_text = lines[cur_line - 1];
-        if !slice_buf.is_empty() && slice_buf.chars().count() + line_text.chars().count() + 1 > char_budget {
+        if !slice_buf.is_empty()
+            && slice_buf.chars().count() + line_text.chars().count() + 1 > char_budget
+        {
             break;
         }
         if !slice_buf.is_empty() {

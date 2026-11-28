@@ -15,8 +15,12 @@
   * **Privacy gates:** Automatically blocks capture on password managers (`1password`, `bitwarden`, `keepassxc`), polkit/pinentry prompts, and private/incognito browsers, and redacts API keys/tokens before any prompt leaves the machine.
 * **Local Knowledge Daemon & `agy` MCP Bridge (`omafind-d` + `omafind mcp`):**
   * Native Rust `systemd --user` daemon (`omafind-d`) continuously indexes Markdown notes, PDFs (`pdftotext`), text, and code files across `~/Desktop` and `~/Documents` into a `0600` SQLite WAL FTS5 index via kernel `inotify`.
-  * **`Search Personal Context`** Vicinae command delivers sub-25ms full-text recall over a same-UID Unix socket, plus **`Continue in Antigravity (agy)` (`Ctrl + Shift + G`)** to escalate screen or document context into a floating terminal agent session.
-  * **`omafind mcp`** + **`vicinae mcp`** (wired automatically via `omafind mcp-setup` / `--with-mcp`) give Antigravity CLI and compatible agents full screen awareness + personal document recall with hard secret-path blocking.
+  * **`Search Personal Context`** Vicinae command delivers sub-25ms full-text recall across documents and synced emails over a same-UID Unix socket, plus **`Continue in Antigravity (agy)` (`Ctrl + Shift + G`)** to escalate context into a floating terminal agent session.
+  * **`omafind mcp`** + **`vicinae mcp`** (wired automatically via `omafind mcp-setup` / `--with-mcp`) give Antigravity CLI and compatible agents screen context, document recall, email search/threading, and two-phase email drafting with hard secret-path blocking.
+* **Standard IMAP/SMTP Email Connector & Two-Phase Send Gate (`Review Drafts`):**
+  * Configure Gmail, Fastmail, iCloud, Outlook, Proton Bridge, or custom IMAP/SMTP cleanly via `omafind auth add-email` — passwords are stored in Linux Secret Service (`org.freedesktop.secrets`), never in plain text config files.
+  * Incremental `BODY.PEEK[]` sync (never marks unread emails read) indexes sanitized email bodies into SQLite FTS5.
+  * Calling `omafind_send_email_draft` opens Vicinae's **`Review Drafts`** view with a cryptographic out-of-band confirmation challenge before dispatching over TLS/STARTTLS SMTP (`lettre`) and logging to `audit.log`.
 * **Dynamic Omarchy Sync & CLI (`omafind`):**
   * Automatically re-themes Vicinae on `omarchy theme set` and updates fonts on `omarchy font set`.
   * `omafind doctor` verifies `vicinae.service`, `omafind-d.service`, extension commands, AI models, MCP wiring, hooks, context tools, and Hyprland bindings.
@@ -66,8 +70,11 @@ Or run the CLI directly:
 | `SUPER + ALT + A` | **Ask Screen** (captures active window, terminal/browser context, selection, clipboard & OCR) |
 | `SUPER + ALT + SPACE` | Open the Omarchy system menu |
 | `omafind doctor` | Verify services (`vicinae`, `omafind-d`), extension, AI models, MCP, hooks, and tools |
-| `omafind status [--json]` | Inspect `omafind-d` socket health and indexed document/chunk counts |
+| `omafind status [--json]` | Inspect `omafind-d` socket health and indexed file/message & draft counts |
 | `omafind search <query>` | Query the local SQLite FTS5 knowledge index from the terminal |
+| `omafind auth add-email` | Configure & verify IMAP/SMTP credentials in Linux Secret Service |
+| `omafind sync [--json]` | Trigger incremental IMAP email sync now |
+| `omafind drafts list` | Inspect pending email drafts from terminal (or use Vicinae **Review Drafts**) |
 | `omafind mcp-setup` | Register `vicinae` + `omafind` MCP servers for Antigravity CLI (`agy`) |
 | `omafind update` | Rebuild Rust engine + extension, re-render theme, restart services |
 | `omafind context --json` | Inspect captured on-demand context payload |
@@ -88,10 +95,10 @@ Inside `AI Web Search` / `Ask Screen` / `Search Personal Context`:
 
 ```text
 omafind/
-├── Cargo.toml               # Rust workspace (omafind-core, omafind-daemon, omafind-cli -> omafind-engine)
-├── crates/                  # SQLite FTS5 + inotify indexer, IPC Unix socket, stdio MCP server, handoff
+├── Cargo.toml               # Rust workspace (omafind-core, omafind-connectors, omafind-daemon, omafind-cli)
+├── crates/                  # Keyring vault, SQLite FTS5, IMAP/SMTP connectors, IPC daemon, stdio MCP server
 ├── bin/omafind              # Unified CLI dispatcher & Omarchy installer/hooks
-├── extension/               # Vicinae TypeScript extension (ask, history, screen, personal)
+├── extension/               # Vicinae TypeScript extension (ask, history, screen, personal, drafts)
 ├── integration/             # Hyprland bindings, themed/vicinae.toml.tpl, systemd unit, theme/font hooks
 ├── docs/                    # TECHNICAL_ARCHITECTURE.md & IMPLEMENTATION_PLAN.md
 ├── scripts/export-store.sh  # Exports extension/ cleanly to vicinaehq/extensions

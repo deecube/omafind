@@ -10,8 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+omafind-connectors = { path = "../omafind-connectors" }
 omafind-core = { path = "../omafind-core" }
 omafind-daemon = { path = "../omafind-daemon" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

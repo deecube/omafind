@@ -446,11 +446,11 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 - [x] Update GitHub Release workflow + `PKGBUILD` for prebuilt `x86_64` tarballs + source Arch builds.
 
 ### Phase 3 (`v0.5.0`) — Standard IMAP/SMTP + Vicinae Draft Review Gate
-- [ ] `secret-service` (`zbus`) vault commands (`omafind auth add email`, `omafind auth list`, `omafind auth remove`).
-- [ ] `async-imap` + `mail-parser` incremental IDLE sync into `messages` / `messages_fts` + HTML sanitization.
-- [ ] `lettre` SMTP dispatch + `omafind_create_email_draft` / `omafind_send_email_draft` + append-only `audit.log`.
-- [ ] Build Vicinae **`Review Drafts`** command (`@deecube/ai-web-search:drafts`) with `Send`, `Open in Mail App`, and `Discard` wired to out-of-band nonce approval.
-- **Milestone Check:** User's full example (*Desktop file X → screen diff → web verify → IMAP/SMTP draft & approved send*) runs end-to-end seamlessly.
+- [x] `secret-service` (`org.freedesktop.secrets`) vault commands (`omafind auth add-email`, `omafind auth status`, `omafind auth remove-email`).
+- [x] `async-imap` + `mail-parser` incremental UID sync (`BODY.PEEK[]`) into `messages` / `messages_fts` + HTML sanitization.
+- [x] `lettre` SMTP dispatch + `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft` + append-only `audit.log`.
+- [x] Build Vicinae **`Review Drafts`** command (`@deecube/ai-web-search:drafts`) with `Send Email Now`, `Open in Mail Client`, and `Discard Draft` wired to out-of-band nonce approval.
+- **Milestone Status:** Local vault/sync/SMTP crates compiled, security attachment blocks and draft lifecycle verified via MCP + unit tests; live external provider login/send ready for `omafind auth add-email`.
 
 ### Phase 4 (`v0.6.0`) — Ollama Hybrid AI & WhatsApp Connector
 - [ ] Ollama health check, async `nomic-embed-text` indexer, RRF hybrid ranking, and strict `private_local` fail-closed local routing (`/api/chat`).

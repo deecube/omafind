@@ -125,12 +125,134 @@ impl Default for IndexerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpSecurity {
+    Starttls,
+    Tls,
+}
+
+impl Default for SmtpSecurity {
+    fn default() -> Self {
+        Self::Starttls
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailConnectorConfig {
+    pub enabled: bool,
+    pub account_name: String,
+    pub email_address: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: SmtpSecurity,
+    pub sync_folders: Vec<String>,
+    pub sync_days: u32,
+    pub sync_interval_secs: u64,
+    pub sensitivity: Sensitivity,
+    pub allow_send: bool,
+}
+
+impl Default for EmailConnectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            account_name: "primary".into(),
+            email_address: String::new(),
+            username: String::new(),
+            imap_host: String::new(),
+            imap_port: 993,
+            smtp_host: String::new(),
+            smtp_port: 587,
+            smtp_security: SmtpSecurity::Starttls,
+            sync_folders: vec!["INBOX".into(), "Sent".into()],
+            sync_days: 90,
+            sync_interval_secs: 120,
+            sensitivity: Sensitivity::PrivateLocal,
+            allow_send: true,
+        }
+    }
+}
+
+impl EmailConnectorConfig {
+    pub fn apply_provider_preset(&mut self, provider: &str) {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "gmail" => {
+                self.imap_host = "imap.gmail.com".into();
+                self.imap_port = 993;
+                self.smtp_host = "smtp.gmail.com".into();
+                self.smtp_port = 465;
+                self.smtp_security = SmtpSecurity::Tls;
+                self.sync_folders = vec!["INBOX".into(), "[Gmail]/Sent Mail".into()];
+            }
+            "fastmail" => {
+                self.imap_host = "imap.fastmail.com".into();
+                self.imap_port = 993;
+                self.smtp_host = "smtp.fastmail.com".into();
+                self.smtp_port = 465;
+                self.smtp_security = SmtpSecurity::Tls;
+                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+            }
+            "icloud" => {
+                self.imap_host = "imap.mail.me.com".into();
+                self.imap_port = 993;
+                self.smtp_host = "smtp.mail.me.com".into();
+                self.smtp_port = 587;
+                self.smtp_security = SmtpSecurity::Starttls;
+                self.sync_folders = vec!["INBOX".into(), "Sent Messages".into()];
+            }
+            "outlook" | "office365" => {
+                self.imap_host = "outlook.office365.com".into();
+                self.imap_port = 993;
+                self.smtp_host = "smtp.office365.com".into();
+                self.smtp_port = 587;
+                self.smtp_security = SmtpSecurity::Starttls;
+                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+            }
+            "proton-bridge" | "proton" => {
+                self.imap_host = "127.0.0.1".into();
+                self.imap_port = 1143;
+                self.smtp_host = "127.0.0.1".into();
+                self.smtp_port = 1025;
+                self.smtp_security = SmtpSecurity::Starttls;
+                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectorsConfig {
+    pub email: EmailConnectorConfig,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmafindConfig {
     pub privacy: PrivacyConfig,
     pub ollama: OllamaConfig,
     pub indexer: IndexerConfig,
+    pub connectors: ConnectorsConfig,
+}
+
+pub fn save_config(cfg: &OmafindConfig) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        ensure_secure_dir(parent).map_err(|e| format!("Failed preparing config dir: {e}"))?;
+    }
+    let body = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
+    let _ = ensure_secure_file(&path);
+    Ok(())
 }
 
 pub fn home_dir() -> PathBuf {
