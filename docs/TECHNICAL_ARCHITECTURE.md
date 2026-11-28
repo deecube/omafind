@@ -473,19 +473,35 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 
 ### Phase 4 (`v0.6.0`) — Graceful Hybrid UX, Ollama Router & WhatsApp Connector
 - [x] **Unified Vicinae HUD Polish:** Fuse live local results (`Pending Drafts`, `Documents`, `Emails`, `Recent Chats`) directly into the primary `SUPER + SPACE` `ask` view and add inline Draft Action Cards (`Enter` = confirm send in-place without switching windows).
-- [x] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, OpenAI-compatible local SSE streaming (`127.0.0.1:11434/v1/chat/completions`), automatic 3-stage split-synthesis (`Local De-identify → Anon Web Check → Local Final Answer`), `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
-- [x] **Hybrid Vector Recall:** Async `nomic-embed-text` indexer + RRF ranking alongside SQLite FTS5 BM25.
+- [x] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, local `/api/chat` NDJSON streaming (`127.0.0.1:11434/api/chat`, `qwen2.5:3b` default with KV-prefix pinning & `keep_alive: "15m"`), automatic 3-stage split-synthesis (`Local De-identify → Anon Web Check → Local Final Answer`), `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
+- [x] **Hybrid Vector Recall:** Async `nomic-embed-text` batch indexer + RRF ranking alongside stopword-free prefix FTS5 BM25 and calibrated cosine gates (`>= 0.62` / `>= 0.44`).
 - [x] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` QR pairing + encrypted session store + selective sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
 - [x] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, and WhatsApp sync health.
 
 ---
 
-## 6. Performance Targets & SLAs
+## 6. Performance Targets, Edge Optimizations & Retrieval Calibration
 
-| Metric | Target | Notes |
+### 6.1 Local CPU Inference & Latency Optimizations
+On CPU-only laptops (e.g., Intel `i5-1038NG7` with `AVX-512 VNNI`, zero discrete NPU/GPU offload), local LLM latency is memory-bandwidth bound. `omafind` applies five techniques to keep `private_local` queries snappy:
+1. **Zero-LLM Lookup Fast-Path (`tryZeroLlmLookupAnswer`):** Pure retrieval queries (`"do i have any recent emails from X?"`) format Markdown summaries directly from matched SQLite FTS5 / hybrid RRF records in `< 20 ms` (`0 ms` LLM time); `Ctrl + R` triggers full Ollama synthesis on demand.
+2. **Compact `qwen2.5:3b` Default + HUD Pre-Warming:** `qwen2.5:3b` (`~1.9 GB`) replaces `7b` as default local chat model (`~2.3×` lower RAM bandwidth per token), and opening `SUPER + SPACE` (`ask.tsx`) triggers `warmOllamaModel` (`keep_alive: "15m"`) while typing.
+3. **Static KV-Prefix Pinning & Uniform Context Size:** Local `/api/chat` requests send a byte-identical `STATIC_SYSTEM_PROMPT` (`system` role) with `keep_alive: "15m"` and uniform `num_ctx: 2048` across all callers (`api.ts` and `ollama.rs`), allowing `llama.cpp` to reuse evaluated prefix KV slots without `+5s` context reallocation stalls.
+4. **Deterministic `deidentify_for_web` Fast-Path (`0.22 ms`):** `fast_deidentify_query` scrubs benign/clean web-verification queries directly in Rust before invoking Ollama (`chat_once`), avoiding a second slow prefill pass whenever unnecessary.
+5. **Query-Focused Context Budgeting & Preheader Stripping:** Both HTML ingestion (`sanitize.rs`) and runtime readers (`redact.rs`, `api.ts`) strip invisible zero-width Unicode fillers (`\u034f`, `\u200b`–`\u200d`, `\ufeff`, `\u00ad`), bound local snippets around query terms (`center_snippet`), and auto-skip redundant Tavily web calls on personal-only intents (`prefersLocalOnly`).
+
+### 6.2 Search Precision & Prompt Grounding
+- **Stopword-Free Prefix FTS5 (`extract_search_terms`):** Strips conversational stopwords before building FTS5 expressions (`"term"*` prefix matching for tokens ≥ 3 chars) so natural questions never fall back to `OR`-matching unrelated emails; pure-stopword queries fall back cleanly to chronological recency (`ORDER BY sent_at DESC`).
+- **Empirically Calibrated Hybrid Vector Gates:** Unrelated inbox emails scored up to `0.589` cosine similarity on `nomic-embed-text`; `search_documents_hybrid` and `search_messages_hybrid` require cosine `>= 0.62` when FTS5 finds zero lexical matches (`>= 0.44` when corroborating FTS), and embed only extracted search keywords rather than conversational wrappers.
+- **Temporal & Factual Prompt Grounding:** Prompts inject current date + per-message UTC timestamps (`YYYY-MM-DD HH:MM`) into the user payload and instruct the model never to substitute unrelated hits when no match exists.
+
+| Metric | Target / Observed (`i5-1038NG7` CPU) | Notes |
 |---|---|---|
 | `omafind` CLI / MCP startup | `< 8 ms` | Compiled native Rust binary |
 | Hybrid search (`FTS5` + warm vector RRF, 50k chunks) | `< 25 ms` | SQLite mmap/WAL + in-memory cosine sweep |
+| Zero-LLM personal lookup (`tryZeroLlmLookupAnswer`) | `< 20 ms` | Direct structured FTS5/vector summary card |
+| Deterministic `deidentify_for_web` IPC (`fast_deidentify_query`) | `0.22 ms` | Skips Ollama when no PII markers present |
+| Local `qwen2.5:3b` synthesis (`216` prompt tokens, KV-cached) | `0.51 s` TTFT / `1.54 s` total | `20.4 tok/s` decode (`4.67 s` TTFT on cold start) |
 | `omafind context --behind-vicinae` (no OCR / dark OCR) | `< 60 ms` / `< 600 ms` | Direct IPC / parallelized pipeline, `0` temp PNGs |
-| `omafind-d` idle memory footprint | `< 20 MB` RSS | Single Tokio runtime |
+| `omafind-d` idle memory footprint | `< 20 MB` RSS | Single Tokio runtime + `/api/embed` batching |
 | File save → searchable in Vicinae & `agy` | `< 1.5 s` | Kernel `inotify` + incremental chunk hash diff |
