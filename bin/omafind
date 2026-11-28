@@ -24,6 +24,7 @@ Commands:
                    Capture on-demand active window, selection, clipboard, terminal,
                    and OCR context (with sensitive-window blocking and redaction).
   ask-screen       Snapshot screen context before focus changes, then open Ask Screen.
+  hud              Toggle the Unified omafind HUD (Drafts, Docs, Emails, WhatsApp & Ask AI).
   search <query>   Full-text BM25 search across indexed ~/Desktop and ~/Documents files.
   read <path>      Safely inspect bounded text/PDF contents respecting secret exclusions.
   status [--json]  Show omafind-d status, socket path, indexed files/messages & draft counts.
@@ -422,7 +423,8 @@ while out and out[-1] == "":
 block = [
     "",
     start_mark,
-    'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
+    'o.rebind("SUPER + SPACE", "omafind Unified HUD", os.getenv("HOME") .. "/.local/bin/omafind hud")',
+    'o.bind("SUPER + ALT + Q", "Vicinae Launcher", "vicinae toggle")',
     'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
     'o.bind("SUPER + ALT + A", "Ask Screen (omafind)", os.getenv("HOME") .. "/.local/bin/omafind ask-screen")',
     end_mark,
@@ -436,7 +438,7 @@ PY
     fi
   fi
 
-  log "Done! Press SUPER+SPACE for Spotlight/AI search, SUPER+ALT+A for Ask Screen."
+  log "Done! Press SUPER+SPACE for Unified HUD, SUPER+ALT+Q for Vicinae Launcher, SUPER+ALT+A for Ask Screen."
 }
 
 cmd_update() {
@@ -822,6 +824,13 @@ print(json.dumps(payload))
 PY
 }
 
+cmd_hud() {
+  if vicinae state open >/dev/null 2>&1; then
+    exec vicinae close
+  fi
+  exec vicinae cmd launch @deecube/ai-web-search:ask
+}
+
 cmd_ask_screen() {
   local runtime_file="${XDG_RUNTIME_DIR:-/tmp}/omafind-screen-context.json"
   local tmp_file="${runtime_file}.$$"
@@ -949,8 +958,8 @@ PY
     fi
   done
 
-  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "SUPER + ALT + A" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
-    ok "Hyprland bindings configured (SUPER+SPACE, SUPER+ALT+SPACE, SUPER+ALT+A)"
+  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "SUPER + ALT + A" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind hud" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
+    ok "Hyprland bindings configured (SUPER+SPACE Unified HUD, SUPER+ALT+Q Launcher, SUPER+ALT+SPACE Menu, SUPER+ALT+A Ask Screen)"
   else
     warn "Hyprland bindings out of date (run: omafind install)"
   fi
@@ -967,6 +976,7 @@ case "$subcmd" in
   uninstall)  cmd_uninstall "$@" ;;
   doctor)     cmd_doctor "$@" ;;
   context)    cmd_context "$@" ;;
+  hud)        cmd_hud "$@" ;;
   ask-screen) cmd_ask_screen "$@" ;;
   daemon|search|read|status|reindex|sync|auth|drafts|mcp|mcp-setup|handoff)
               exec_engine "$subcmd" "$@" ;;

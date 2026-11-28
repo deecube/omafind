@@ -69,7 +69,8 @@ Or run the CLI directly:
 
 | Shortcut / Command | Action |
 | :--- | :--- |
-| `SUPER + SPACE` | Launch unified Spotlight, live personal recall (`Documents`, `Emails`, `WhatsApp`, `Drafts`) & AI HUD |
+| `SUPER + SPACE` | Toggle unified **omafind HUD** (`Pending Drafts`, `Documents`, `Emails`, `WhatsApp`, `Recent Chats` & `Ask AI`) |
+| `SUPER + ALT + Q` | Toggle **Vicinae App/Command Launcher** (`vicinae toggle`, with unified-context fallback) |
 | `SUPER + ALT + A` | **Ask Screen** (captures active window, terminal/browser context, selection, clipboard & OCR) |
 | `SUPER + ALT + SPACE` | Open the Omarchy system menu |
 | `omafind doctor` | Verify services (`vicinae`, `omafind-d`), local Ollama, extension, AI models, MCP, hooks, and tools |
