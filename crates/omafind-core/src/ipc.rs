@@ -3,6 +3,7 @@ use crate::config::{
 };
 use crate::db::{DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord};
 use crate::extract::extract_document_text;
+use crate::ollama::OllamaHealth;
 use crate::redact::{redact_secrets, wrap_untrusted};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -17,8 +18,21 @@ use tokio::net::UnixStream;
 pub enum DaemonRequest {
     Ping,
     Status,
+    OllamaStatus,
     Reindex,
     SyncEmail,
+    UnifiedQuery {
+        query: String,
+        limit: usize,
+    },
+    DistillPrivate {
+        question: String,
+        max_sources: usize,
+    },
+    DeidentifyForWeb {
+        query: String,
+        snippets: Vec<String>,
+    },
     SearchDocuments {
         query: String,
         path_prefix: Option<String>,
@@ -111,6 +125,22 @@ pub struct SendOutcomePayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnifiedQueryPayload {
+    pub docs: Vec<DocumentHit>,
+    pub messages: Vec<MessageHit>,
+    pub drafts: Vec<DraftRecord>,
+    pub max_sensitivity: String,
+    pub ollama: OllamaHealth,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistilledAnswerPayload {
+    pub answer: String,
+    pub source_count: usize,
+    pub model_used: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
     Ok,
@@ -120,9 +150,17 @@ pub enum DaemonResponse {
         roots: Vec<String>,
         email_enabled: bool,
         email_address: Option<String>,
+        whatsapp_enabled: bool,
+        ollama: OllamaHealth,
     },
+    OllamaStatus(OllamaHealth),
     Reindexed(ReindexSummary),
     EmailSynced(EmailSyncSummary),
+    UnifiedResults(UnifiedQueryPayload),
+    DistilledAnswer(DistilledAnswerPayload),
+    DeidentifiedQuery {
+        public_query: String,
+    },
     SearchResults {
         hits: Vec<DocumentHit>,
     },

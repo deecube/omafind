@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 
@@ -21,8 +21,10 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 libc = "0.2"
 mail-parser = "0.9"
 notify = "7.0"
+qr2term = "0.3"
 rand = "0.8"
-rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 secret-service = { version = "4.0", features = ["rt-tokio-crypto-rust"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -32,3 +34,4 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 toml = "0.8"
 webpki-roots = "0.26"
+whatsapp-rust = { version = "0.7", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native"] }

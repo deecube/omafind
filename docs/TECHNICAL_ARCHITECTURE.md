@@ -472,11 +472,11 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 - **Milestone Status:** Local vault/sync/SMTP crates compiled, security attachment blocks and draft lifecycle verified via MCP + unit tests; live external provider login/send ready for `omafind auth add-email`.
 
 ### Phase 4 (`v0.6.0`) — Graceful Hybrid UX, Ollama Router & WhatsApp Connector
-- [ ] **Unified Vicinae HUD Polish:** Fuse live local results (`Pending Drafts`, `Documents`, `Emails`, `Recent Chats`) directly into the primary `SUPER + SPACE` `ask` view and add inline Draft Action Cards (`Enter` = confirm send in-place without switching windows).
-- [ ] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, OpenAI-compatible local SSE streaming (`127.0.0.1:11434/v1/chat/completions`), automatic 3-stage split-synthesis (`Local De-identify → Anon Web Check → Local Final Answer`), `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
-- [ ] **Hybrid Vector Recall:** Async `nomic-embed-text` indexer + RRF ranking alongside SQLite FTS5 BM25.
-- [ ] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` QR pairing + encrypted session store + selective sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
-- [ ] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, and WhatsApp sync health.
+- [x] **Unified Vicinae HUD Polish:** Fuse live local results (`Pending Drafts`, `Documents`, `Emails`, `Recent Chats`) directly into the primary `SUPER + SPACE` `ask` view and add inline Draft Action Cards (`Enter` = confirm send in-place without switching windows).
+- [x] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, OpenAI-compatible local SSE streaming (`127.0.0.1:11434/v1/chat/completions`), automatic 3-stage split-synthesis (`Local De-identify → Anon Web Check → Local Final Answer`), `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
+- [x] **Hybrid Vector Recall:** Async `nomic-embed-text` indexer + RRF ranking alongside SQLite FTS5 BM25.
+- [x] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` QR pairing + encrypted session store + selective sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
+- [x] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, and WhatsApp sync health.
 
 ---
 

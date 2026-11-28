@@ -29,7 +29,7 @@ Commands:
   status [--json]  Show omafind-d status, socket path, indexed files/messages & draft counts.
   reindex [--json] Scan configured roots and refresh the local FTS5 database.
   sync [--json]    Trigger incremental IMAP email sync now.
-  auth <subcmd>    Configure or inspect connectors (e.g. 'omafind auth add-email --provider gmail').
+  auth <subcmd>    Configure connectors ('add-email', 'add-whatsapp', 'status', 'remove-email', 'remove-whatsapp').
   drafts <subcmd>  List, confirm, or discard pending email drafts from terminal.
   mcp              Run stdio MCP server (complementing 'vicinae mcp') for agy/agents.
   mcp-setup        Configure vicinae + omafind MCP servers in ~/.gemini/config/mcp_config.json.
@@ -873,6 +873,11 @@ cmd_doctor() {
         chunks_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["chunk_count"])' "$st_json" 2>/dev/null || echo "?")"
         msgs_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["message_count"])' "$st_json" 2>/dev/null || echo "0")"
         ok "omafind-d active & indexing ($docs_cnt docs, $chunks_cnt chunks, $msgs_cnt messages)"
+        if grep -Fq '"reachable":true' <<<"$st_json"; then
+          ok "Local Ollama privacy router reachable (private_local synthesis + hybrid vectors enabled)"
+        else
+          warn "Local Ollama offline/uninstalled (install ollama for local private_local synthesis & vectors)"
+        fi
       else
         warn "omafind-d.service active, but IPC socket not responding yet"
       fi

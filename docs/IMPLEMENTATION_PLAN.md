@@ -66,9 +66,9 @@
 - [x] MCP tools (`omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`), `audit.log`, and Vicinae **`Review Drafts`** view with cryptographic out-of-band confirmation nonce.
 
 ### Phase 4 (`v0.6.0`) — Unified HUD UX, Graceful Ollama Router & WhatsApp Connector
-- [ ] **Single-Surface HUD:** Fuse live FTS5 results (`Pending Drafts`, `Documents`, `Emails`) directly into the main `SUPER + SPACE` command and render inline Draft Action Cards inside answer views (eliminating forced terminal/command switches).
-- [ ] **Sensitivity Privacy Router + Split-Synthesis:** Automatic `Cloud + Web` vs `Private · Local Ollama` vs 3-stage `Hybrid Split-Synthesis` (`Local De-identify → Anon Web Check → Local Synthesis`), `omafind_query_private` MCP distillation, and calm offline fallback cards.
-- [ ] **Hybrid Vectors & WhatsApp:** Async `nomic-embed-text` vector RRF ranking + opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
+- [x] **Single-Surface HUD:** Fuse live FTS5 results (`Pending Drafts`, `Documents`, `Emails`) directly into the main `SUPER + SPACE` command and render inline Draft Action Cards inside answer views (eliminating forced terminal/command switches).
+- [x] **Sensitivity Privacy Router + Split-Synthesis:** Automatic `Cloud + Web` vs `Private · Local Ollama` vs 3-stage `Hybrid Split-Synthesis` (`Local De-identify → Anon Web Check → Local Synthesis`), `omafind_query_private` MCP distillation, and calm offline fallback cards.
+- [x] **Hybrid Vectors & WhatsApp:** Async `nomic-embed-text` vector RRF ranking + opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
 
 ---
 

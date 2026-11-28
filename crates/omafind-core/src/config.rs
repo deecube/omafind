@@ -228,10 +228,33 @@ impl EmailConnectorConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhatsAppConnectorConfig {
+    pub enabled: bool,
+    pub read_only: bool,
+    pub sync_days: u32,
+    pub sensitivity: Sensitivity,
+    pub exclude_chats: Vec<String>,
+}
+
+impl Default for WhatsAppConnectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            read_only: true,
+            sync_days: 30,
+            sensitivity: Sensitivity::PrivateLocal,
+            exclude_chats: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectorsConfig {
     pub email: EmailConnectorConfig,
+    pub whatsapp: WhatsAppConnectorConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -286,6 +309,10 @@ pub fn state_dir() -> PathBuf {
 
 pub fn db_path() -> PathBuf {
     data_dir().join("index.db")
+}
+
+pub fn whatsapp_db_path() -> PathBuf {
+    data_dir().join("whatsapp.db")
 }
 
 pub fn expand_home(raw: &str) -> PathBuf {

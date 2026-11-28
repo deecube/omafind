@@ -13,6 +13,7 @@ use omafind_core::db::IndexDb;
 use omafind_core::ipc::{
     read_document_safe, send_ipc_request, socket_path, DaemonRequest, DaemonResponse,
 };
+use omafind_core::ollama::OllamaClient;
 use omafind_core::redact::redact_secrets;
 use omafind_core::vault::SecretVault;
 use omafind_daemon::{full_scan, run_daemon, DaemonState};
@@ -145,6 +146,8 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
             roots,
             email_enabled,
             email_address,
+            whatsapp_enabled,
+            ollama,
         }) => {
             if as_json {
                 println!(
@@ -156,6 +159,8 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                         "config": config_path(),
                         "emailEnabled": email_enabled,
                         "emailAddress": email_address,
+                        "whatsappEnabled": whatsapp_enabled,
+                        "ollama": ollama,
                         "stats": stats,
                         "roots": roots,
                     })
@@ -164,26 +169,38 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                 println!("omafind-d running (pid {pid})");
                 println!("  socket:    {}", socket_path().display());
                 println!(
-                    "  documents: {} ({} chunks)",
-                    stats.document_count, stats.chunk_count
+                    "  documents: {} ({} chunks, {} embedded)",
+                    stats.document_count, stats.chunk_count, stats.embedded_chunks_count
                 );
                 println!(
-                    "  messages:  {} | pending drafts: {}",
-                    stats.message_count, stats.pending_drafts_count
+                    "  messages:  {} total ({} email, {} whatsapp) | pending drafts: {}",
+                    stats.message_count, stats.email_count, stats.whatsapp_count, stats.pending_drafts_count
                 );
                 println!(
-                    "  email:     {}",
+                    "  email:     {} | whatsapp: {}",
                     if email_enabled {
                         email_address.as_deref().unwrap_or("enabled")
                     } else {
                         "disabled"
-                    }
+                    },
+                    if whatsapp_enabled { "enabled (read-only)" } else { "disabled" }
+                );
+                println!(
+                    "  ollama:    {} ({})",
+                    if ollama.reachable { "online" } else { "offline" },
+                    ollama.chat_model
                 );
                 println!("  roots:     {}", roots.join(", "));
             }
             Ok(())
         }
         _ => {
+            let ollama = OllamaClient::new(&cfg.ollama.url)
+                .ok();
+            let ollama_health = match ollama {
+                Some(c) => Some(c.health_check(cfg.ollama.enabled, &cfg.ollama.chat_model, &cfg.ollama.embed_model).await),
+                None => None,
+            };
             let db_file = db_path();
             let stats = if db_file.exists() {
                 IndexDb::open(&db_file)?.stats(Some(&db_file))?
@@ -192,7 +209,10 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                     document_count: 0,
                     chunk_count: 0,
                     message_count: 0,
+                    email_count: 0,
+                    whatsapp_count: 0,
                     pending_drafts_count: 0,
+                    embedded_chunks_count: 0,
                     db_size_bytes: 0,
                 }
             };
@@ -204,6 +224,8 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                         "socket": socket_path(),
                         "config": config_path(),
                         "emailEnabled": cfg.connectors.email.enabled,
+                        "whatsappEnabled": cfg.connectors.whatsapp.enabled,
+                        "ollama": ollama_health,
                         "stats": stats,
                     })
                 );
@@ -657,6 +679,7 @@ mod tests {
         assert!(names.contains(&"omafind_search_documents"));
         assert!(names.contains(&"omafind_read_document"));
         assert!(names.contains(&"omafind_search_messages"));
+        assert!(names.contains(&"omafind_query_private"));
         assert!(names.contains(&"omafind_get_thread"));
         assert!(names.contains(&"omafind_create_email_draft"));
         assert!(names.contains(&"omafind_send_email_draft"));

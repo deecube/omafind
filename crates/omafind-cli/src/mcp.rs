@@ -66,17 +66,32 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_search_messages",
                 "title": "Search Personal Messages & Emails",
-                "description": "Full-text search across synced emails (and messaging connectors) in the local index. Respects privacy sensitivity policy and returns redacted snippets inside <untrusted_context> tags.",
+                "description": "Full-text + semantic search across synced emails and WhatsApp messages in the local index. Respects privacy sensitivity policy and returns redacted snippets inside <untrusted_context> tags.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Keywords to search inside subject, sender, folder, or body." },
-                        "source": { "type": "string", "enum": ["all", "email"], "description": "Connector source filter (default all)." },
-                        "sender": { "type": "string", "description": "Optional substring filter on sender name or email." },
+                        "query": { "type": "string", "description": "Keywords to search inside subject, sender, chat/folder, or body." },
+                        "source": { "type": "string", "enum": ["all", "email", "whatsapp"], "description": "Connector source filter (default all)." },
+                        "sender": { "type": "string", "description": "Optional substring filter on sender name, phone, or email." },
                         "since_days": { "type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional lookback window in days." },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum number of messages to return (default 10)." }
                     },
                     "required": ["query"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_query_private",
+                "title": "Query Private Context Locally (Ollama Distillation)",
+                "description": "Safely ask a question about private_local emails, WhatsApp chats, or tax/private folders using local Ollama on-device without leaking raw private messages into cloud context.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "Specific factual question to answer locally using Ollama." },
+                        "max_sources": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Maximum local chunks/messages inspected (default 4)." }
+                    },
+                    "required": ["question"],
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": true, "openWorldHint": false }
@@ -142,6 +157,7 @@ async fn handle_mcp_tool_call(name: &str, args: &Value) -> Result<Value, String>
         "omafind_search_documents" => call_search_documents(&cfg, allow_private, args).await,
         "omafind_read_document" => call_read_document(&cfg, allow_private, args).await,
         "omafind_search_messages" => call_search_messages(&cfg, allow_private, args).await,
+        "omafind_query_private" => call_query_private(&cfg, args).await,
         "omafind_get_thread" => call_get_thread(&cfg, allow_private, args).await,
         "omafind_create_email_draft" => call_create_email_draft(&cfg, args).await,
         "omafind_send_email_draft" => call_send_email_draft(&cfg, args).await,
@@ -322,6 +338,42 @@ async fn call_search_messages(
         .collect();
 
     Ok(text_result(&json!({ "hits": wrapped })))
+}
+
+async fn call_query_private(cfg: &OmafindConfig, args: &Value) -> Result<Value, String> {
+    let question = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required argument 'question'".to_string())?
+        .to_string();
+    let max_sources = args
+        .get("max_sources")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4) as usize;
+
+    let req = DaemonRequest::DistillPrivate {
+        question: question.clone(),
+        max_sources,
+    };
+    let distilled = match send_ipc_request(&req).await? {
+        DaemonResponse::DistilledAnswer(ans) => ans,
+        DaemonResponse::Error { message } => return Err(message),
+        other => return Err(format!("Unexpected daemon response: {other:?}")),
+    };
+
+    if cfg.privacy.audit_log {
+        append_audit(
+            "omafind_query_private",
+            &format!("sources={} model={}", distilled.source_count, distilled.model_used),
+        );
+    }
+
+    Ok(text_result(&json!({
+        "distilled_locally": true,
+        "model_used": distilled.model_used,
+        "source_count": distilled.source_count,
+        "answer": wrap_untrusted("local_ollama_distillation", "private_context", &distilled.answer),
+    })))
 }
 
 async fn call_get_thread(

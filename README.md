@@ -6,24 +6,27 @@
 
 ## Features
 
-* **Unified Spotlight + AI Web Search (`SUPER + SPACE`):**
+* **Single-Surface Unified Spotlight + AI HUD (`SUPER + SPACE`):**
   * Instant app/file/clipboard/calculator launcher (Vicinae) with Omarchy's `0px` sharp corners, `2px` accent borders, `0.95` surface opacity, and active Omarchy font.
-  * Root fallback searches the web with **Tavily** and streams a cited Markdown answer right inside a full-width Siri-style `<Detail>` panel via Vicinae AI (**Antigravity**, **Groq**, **OpenAI**, **Ollama**, etc.) or a direct Groq key.
+  * Typing in the primary launcher fuses live **`Pending Email Drafts`**, **`Documents & Notes`**, **`Emails & WhatsApp`**, and **`Recent Chats`** alongside **`Ask AI`** with inline **Draft Action Cards** right inside answers (`Enter` to approve & send over SMTP or discard without leaving the HUD).
   * Multi-turn follow-up conversations, 3-column `<Grid>` image gallery (`Ctrl + I`), source snippets (`Ctrl + S`), and persistent local chat history (`AI Search History` / `Ctrl + H`).
+* **Graceful Sensitivity Privacy Router + Hybrid Split-Synthesis:**
+  * Every source carries a sensitivity tier (`public`, `workspace`, `private_local`). Queries touching only public/workspace context route via cloud LLMs + Tavily; queries touching `private_local` context automatically route to on-device **Ollama** (`qwen2.5:7b` over `127.0.0.1:11434/v1/chat/completions`), or execute a 3-stage **Hybrid Split-Synthesis** (`Local De-identify → Anon Web Search → Local Final Synthesis`) when live web verification is needed.
+  * If local Ollama is offline, `omafind` fails closed with an inline Choice Card (`Show Local Excerpts` / `Setup Ollama` / `Allow Cloud Once`) — never leaking raw private messages unexpectedly.
 * **On-Demand Screen Context (`SUPER + ALT + A` → `Ask Screen`):**
   * Captures active Hyprland window info, terminal `cwd`/process, active browser tab, primary selection / clipboard, and dark-mode in-memory window OCR (`grim` → `magick` → `tesseract`) *only* when triggered — zero background recording and no temp screenshots saved to disk.
   * **Privacy gates:** Automatically blocks capture on password managers (`1password`, `bitwarden`, `keepassxc`), polkit/pinentry prompts, and private/incognito browsers, and redacts API keys/tokens before any prompt leaves the machine.
-* **Local Knowledge Daemon & `agy` MCP Bridge (`omafind-d` + `omafind mcp`):**
-  * Native Rust `systemd --user` daemon (`omafind-d`) continuously indexes Markdown notes, PDFs (`pdftotext`), text, and code files across `~/Desktop` and `~/Documents` into a `0600` SQLite WAL FTS5 index via kernel `inotify`.
-  * **`Search Personal Context`** Vicinae command delivers sub-25ms full-text recall across documents and synced emails over a same-UID Unix socket, plus **`Continue in Antigravity (agy)` (`Ctrl + Shift + G`)** to escalate context into a floating terminal agent session.
-  * **`omafind mcp`** + **`vicinae mcp`** (wired automatically via `omafind mcp-setup` / `--with-mcp`) give Antigravity CLI and compatible agents screen context, document recall, email search/threading, and two-phase email drafting with hard secret-path blocking.
-* **Standard IMAP/SMTP Email Connector & Two-Phase Send Gate (`Review Drafts`):**
+* **Local Knowledge Daemon, Hybrid Vector Recall & `agy` MCP Bridge (`omafind-d` + `omafind mcp`):**
+  * Native Rust `systemd --user` daemon (`omafind-d`) continuously indexes Markdown notes, PDFs (`pdftotext`), text, and code files across `~/Desktop` and `~/Documents` into a `0600` SQLite WAL FTS5 index via kernel `inotify`, enriched asynchronously with `nomic-embed-text` embeddings + Reciprocal Rank Fusion (RRF).
+  * **`Search Personal Context`** Vicinae command delivers sub-25ms hybrid recall across documents, emails, and WhatsApp messages over a same-UID Unix socket, plus **`Continue in Antigravity (agy)` (`Ctrl + Shift + G`)** to escalate context into a floating terminal agent session.
+  * **`omafind mcp`** + **`vicinae mcp`** (wired automatically via `omafind mcp-setup` / `--with-mcp`) give Antigravity CLI and compatible agents screen context, document/message recall, local Ollama private distillation (`omafind_query_private`), and two-phase email drafting with hard secret-path blocking.
+* **IMAP/SMTP Email & Opt-In Read-Only WhatsApp Connectors (`Review Drafts`):**
   * Configure Gmail, Fastmail, iCloud, Outlook, Proton Bridge, or custom IMAP/SMTP cleanly via `omafind auth add-email` — passwords are stored in Linux Secret Service (`org.freedesktop.secrets`), never in plain text config files.
-  * Incremental `BODY.PEEK[]` sync (never marks unread emails read) indexes sanitized email bodies into SQLite FTS5.
-  * Calling `omafind_send_email_draft` opens Vicinae's **`Review Drafts`** view with a cryptographic out-of-band confirmation challenge before dispatching over TLS/STARTTLS SMTP (`lettre`) and logging to `audit.log`.
+  * Link WhatsApp Read-Only Multi-Device cleanly via terminal QR code (`omafind auth add-whatsapp`, persisted in `whatsapp.db`, `sensitivity = "private_local"`, live/history sync with newsletter/status filtering and exclusion rules).
+  * Calling `omafind_send_email_draft` opens Vicinae's **`Review Drafts`** view (or surfaces an inline Draft Card) with a cryptographic out-of-band confirmation challenge before dispatching over TLS/STARTTLS SMTP (`lettre`) and logging to `audit.log`.
 * **Dynamic Omarchy Sync & CLI (`omafind`):**
   * Automatically re-themes Vicinae on `omarchy theme set` and updates fonts on `omarchy font set`.
-  * `omafind doctor` verifies `vicinae.service`, `omafind-d.service`, extension commands, AI models, MCP wiring, hooks, context tools, and Hyprland bindings.
+  * `omafind doctor` verifies `vicinae.service`, `omafind-d.service`, local Ollama readiness, extension commands, AI models, MCP wiring, hooks, context tools, and Hyprland bindings.
 
 ---
 
@@ -66,13 +69,14 @@ Or run the CLI directly:
 
 | Shortcut / Command | Action |
 | :--- | :--- |
-| `SUPER + SPACE` | Launch Vicinae / Spotlight & AI Web Search fallback |
+| `SUPER + SPACE` | Launch unified Spotlight, live personal recall (`Documents`, `Emails`, `WhatsApp`, `Drafts`) & AI HUD |
 | `SUPER + ALT + A` | **Ask Screen** (captures active window, terminal/browser context, selection, clipboard & OCR) |
 | `SUPER + ALT + SPACE` | Open the Omarchy system menu |
-| `omafind doctor` | Verify services (`vicinae`, `omafind-d`), extension, AI models, MCP, hooks, and tools |
-| `omafind status [--json]` | Inspect `omafind-d` socket health and indexed file/message & draft counts |
+| `omafind doctor` | Verify services (`vicinae`, `omafind-d`), local Ollama, extension, AI models, MCP, hooks, and tools |
+| `omafind status [--json]` | Inspect `omafind-d` socket health, Ollama status, and indexed file/message & draft counts |
 | `omafind search <query>` | Query the local SQLite FTS5 knowledge index from the terminal |
 | `omafind auth add-email` | Configure & verify IMAP/SMTP credentials in Linux Secret Service |
+| `omafind auth add-whatsapp` | Opt-in QR linking for read-only WhatsApp Web ingestion (`whatsapp.db`) |
 | `omafind sync [--json]` | Trigger incremental IMAP email sync now |
 | `omafind drafts list` | Inspect pending email drafts from terminal (or use Vicinae **Review Drafts**) |
 | `omafind mcp-setup` | Register `vicinae` + `omafind` MCP servers for Antigravity CLI (`agy`) |

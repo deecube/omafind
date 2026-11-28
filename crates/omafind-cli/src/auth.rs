@@ -1,7 +1,9 @@
 use clap::Subcommand;
 use omafind_connectors::email::imap::verify_imap_login;
+use omafind_connectors::whatsapp::pair_whatsapp_interactive;
 use omafind_core::config::{
-    load_or_init_config, save_config, EmailConnectorConfig, Sensitivity, SmtpSecurity,
+    load_or_init_config, save_config, whatsapp_db_path, EmailConnectorConfig, Sensitivity,
+    SmtpSecurity,
 };
 use omafind_core::vault::{EmailCredentials, SecretVault};
 use std::io::{self, BufRead, Write};
@@ -35,10 +37,21 @@ pub enum AuthSubcommand {
         #[arg(long, default_value = "private_local")]
         sensitivity: String,
     },
-    /// Show configured connectors and whether secrets exist in keyring
+    /// Link a read-only WhatsApp Multi-Device session via terminal QR / pair code
+    AddWhatsapp {
+        /// Optional phone number for 8-char pair code alongside QR (digits with country code)
+        #[arg(long)]
+        phone: Option<String>,
+        /// Sensitivity tier: private_local (recommended) or workspace
+        #[arg(long, default_value = "private_local")]
+        sensitivity: String,
+    },
+    /// Show configured connectors and whether secrets/sessions exist
     Status,
     /// Disable email connector and remove saved credentials from Secret Service
     RemoveEmail,
+    /// Disable WhatsApp connector and remove local linked session database
+    RemoveWhatsapp,
 }
 
 fn prompt_line(label: &str, default_val: Option<&str>) -> Result<String, String> {
@@ -222,9 +235,26 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
                 .status();
             Ok(())
         }
+        AuthSubcommand::AddWhatsapp { phone, sensitivity } => {
+            let wa_db = whatsapp_db_path();
+            pair_whatsapp_interactive(&wa_db, phone).await?;
+
+            let mut cfg = load_or_init_config()?;
+            cfg.connectors.whatsapp.enabled = true;
+            cfg.connectors.whatsapp.read_only = true;
+            cfg.connectors.whatsapp.sensitivity = Sensitivity::from_str_loose(&sensitivity);
+            save_config(&cfg)?;
+            println!("[omafind] WhatsApp linked (read-only) and saved to config.toml.");
+
+            let _ = Command::new("systemctl")
+                .args(["--user", "try-restart", "omafind-d.service"])
+                .status();
+            Ok(())
+        }
         AuthSubcommand::Status => {
             let cfg = load_or_init_config()?;
             let ec = &cfg.connectors.email;
+            let wc = &cfg.connectors.whatsapp;
             let vault = SecretVault::Keyring;
             let has_creds = vault
                 .load_email_credentials(&ec.account_name)
@@ -240,6 +270,11 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
             println!("  SMTP:        {}:{} ({:?})", ec.smtp_host, ec.smtp_port, ec.smtp_security);
             println!("  sensitivity: {}", ec.sensitivity.as_str());
             println!("  keyring:     {}", if has_creds { "stored in Secret Service" } else { "missing" });
+            println!("WhatsApp connector:");
+            println!("  enabled:     {}", wc.enabled);
+            println!("  read_only:   {}", wc.read_only);
+            println!("  sensitivity: {}", wc.sensitivity.as_str());
+            println!("  session_db:  {} ({})", whatsapp_db_path().display(), if whatsapp_db_path().exists() { "linked" } else { "unlinked" });
             Ok(())
         }
         AuthSubcommand::RemoveEmail => {
@@ -252,6 +287,20 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
                 .delete_account_secrets("email", &acct)
                 .await?;
             println!("[omafind] Disabled email connector and deleted {removed} keyring item(s).");
+            let _ = Command::new("systemctl")
+                .args(["--user", "try-restart", "omafind-d.service"])
+                .status();
+            Ok(())
+        }
+        AuthSubcommand::RemoveWhatsapp => {
+            let mut cfg = load_or_init_config()?;
+            cfg.connectors.whatsapp.enabled = false;
+            save_config(&cfg)?;
+            let wa_db = whatsapp_db_path();
+            if wa_db.exists() {
+                let _ = std::fs::remove_file(&wa_db);
+            }
+            println!("[omafind] Disabled WhatsApp connector and removed local session store.");
             let _ = Command::new("systemctl")
                 .args(["--user", "try-restart", "omafind-d.service"])
                 .status();

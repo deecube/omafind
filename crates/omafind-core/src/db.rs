@@ -1,11 +1,12 @@
 use crate::chunker::ChunkInput;
 use crate::config::{ensure_secure_file, Sensitivity};
+use crate::ollama::{cosine_similarity, decode_f32_blob, rrf_fuse_ids};
 use crate::redact::redact_secrets;
 use rand::RngCore;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,10 @@ pub struct IndexStats {
     pub document_count: usize,
     pub chunk_count: usize,
     pub message_count: usize,
+    pub email_count: usize,
+    pub whatsapp_count: usize,
     pub pending_drafts_count: usize,
+    pub embedded_chunks_count: usize,
     pub db_size_bytes: u64,
 }
 
@@ -1017,6 +1021,229 @@ impl IndexDb {
             .map_err(|e| e.to_string())
     }
 
+    pub fn list_chunks_missing_embeddings(&self, limit: usize) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, (d.title || '\n' || c.text) FROM chunks c JOIN documents d ON d.id = c.doc_id
+                 WHERE c.embedding IS NULL ORDER BY d.mtime_ns DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn set_chunk_embedding(&self, chunk_id: i64, embedding_blob: &[u8]) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
+                params![embedding_blob, chunk_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_messages_missing_embeddings(&self, limit: usize) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, (subject || '\nFrom: ' || sender || '\n' || body_text) FROM messages
+                 WHERE embedding IS NULL ORDER BY sent_at DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn set_message_embedding(&self, msg_id: &str, embedding_blob: &[u8]) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE messages SET embedding = ?1 WHERE id = ?2",
+                params![embedding_blob, msg_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn search_documents_hybrid(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        path_prefix: Option<&str>,
+        file_types: Option<&[String]>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<DocumentHit>, String> {
+        let clamped_limit = limit.clamp(1, 50);
+        let fts_hits = self.search_documents(query, path_prefix, file_types, allow_private, clamped_limit * 2)?;
+        let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
+            return Ok(fts_hits.into_iter().take(clamped_limit).collect());
+        };
+
+        let mut vec_sql = String::from(
+            "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line, c.text, c.embedding
+             FROM chunks c JOIN documents d ON d.id = c.doc_id
+             WHERE c.embedding IS NOT NULL",
+        );
+        let mut bind: Vec<Value> = Vec::new();
+        append_doc_filters(&mut vec_sql, &mut bind, path_prefix, file_types, allow_private);
+        vec_sql.push_str(" ORDER BY d.mtime_ns DESC LIMIT 2000");
+
+        let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
+        let mut by_path: HashMap<String, DocumentHit> = fts_hits
+            .iter()
+            .map(|h| (h.path.clone(), h.clone()))
+            .collect();
+
+        let mut vec_scored: Vec<(String, f32)> = Vec::new();
+        let rows = stmt
+            .query_map(params_from_iter(bind), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let source_type: String = row.get(2)?;
+                let sensitivity: String = row.get(3)?;
+                let start_line: i64 = row.get(4)?;
+                let end_line: i64 = row.get(5)?;
+                let text: String = row.get(6)?;
+                let blob: Vec<u8> = row.get(7)?;
+                Ok((path, title, source_type, sensitivity, start_line, end_line, text, blob))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for row_res in rows {
+            let (path, title, source_type, sensitivity, start_line, end_line, text, blob) =
+                row_res.map_err(|e| e.to_string())?;
+            let emb = decode_f32_blob(&blob);
+            let sim = cosine_similarity(q_vec, &emb);
+            if sim > 0.25 {
+                vec_scored.push((path.clone(), sim));
+                by_path.entry(path.clone()).or_insert_with(|| DocumentHit {
+                    path,
+                    title,
+                    source_type,
+                    sensitivity,
+                    start_line: start_line as usize,
+                    end_line: end_line as usize,
+                    snippet: trim_snippet(&redact_secrets(&text), 700),
+                    score: sim as f64,
+                });
+            }
+        }
+
+        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut seen = HashSet::new();
+        let vec_order: Vec<String> = vec_scored
+            .into_iter()
+            .filter(|(p, _)| seen.insert(p.clone()))
+            .take(clamped_limit * 2)
+            .map(|(p, _)| p)
+            .collect();
+        let fts_order: Vec<String> = fts_hits.into_iter().map(|h| h.path).collect();
+
+        let fused = rrf_fuse_ids(&fts_order, &vec_order, clamped_limit);
+        Ok(fused
+            .into_iter()
+            .filter_map(|(path, score)| {
+                by_path.remove(&path).map(|mut h| {
+                    h.score = score;
+                    h
+                })
+            })
+            .collect())
+    }
+
+    pub fn search_messages_hybrid(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        let clamped_limit = limit.clamp(1, 50);
+        let fts_hits = self.search_messages(query, connector, sender, since_ts, allow_private, clamped_limit * 2)?;
+        let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
+            return Ok(fts_hits.into_iter().take(clamped_limit).collect());
+        };
+
+        let mut vec_sql = String::from(
+            "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.embedding
+             FROM messages m WHERE m.embedding IS NOT NULL",
+        );
+        let mut bind: Vec<Value> = Vec::new();
+        append_msg_filters(&mut vec_sql, &mut bind, connector, sender, since_ts, allow_private);
+        vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
+
+        let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
+        let mut by_id: HashMap<String, MessageHit> = fts_hits
+            .iter()
+            .map(|m| (m.id.clone(), m.clone()))
+            .collect();
+        let mut vec_scored: Vec<(String, f32)> = Vec::new();
+
+        let rows = stmt
+            .query_map(params_from_iter(bind), |row| {
+                let id: String = row.get(0)?;
+                let conn: String = row.get(1)?;
+                let folder: String = row.get(2)?;
+                let thread_id: String = row.get(3)?;
+                let sender: String = row.get(4)?;
+                let subject: String = row.get(5)?;
+                let sent_at: i64 = row.get(6)?;
+                let sensitivity: String = row.get(7)?;
+                let body: String = row.get(8)?;
+                let att_raw: String = row.get(9)?;
+                let blob: Vec<u8> = row.get(10)?;
+                Ok((id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for row_res in rows {
+            let (id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob) =
+                row_res.map_err(|e| e.to_string())?;
+            let emb = decode_f32_blob(&blob);
+            let sim = cosine_similarity(q_vec, &emb);
+            if sim > 0.25 {
+                vec_scored.push((id.clone(), sim));
+                let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+                by_id.entry(id.clone()).or_insert_with(|| MessageHit {
+                    id,
+                    connector: conn,
+                    chat_or_folder: folder,
+                    thread_id,
+                    sender,
+                    subject,
+                    sent_at,
+                    sensitivity,
+                    snippet: trim_snippet(&redact_secrets(&body), 600),
+                    attachments,
+                    score: sim as f64,
+                });
+            }
+        }
+
+        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let vec_order: Vec<String> = vec_scored.into_iter().take(clamped_limit * 2).map(|(id, _)| id).collect();
+        let fts_order: Vec<String> = fts_hits.into_iter().map(|h| h.id).collect();
+        let fused = rrf_fuse_ids(&fts_order, &vec_order, clamped_limit);
+        Ok(fused
+            .into_iter()
+            .filter_map(|(id, score)| {
+                by_id.remove(&id).map(|mut h| {
+                    h.score = score;
+                    h
+                })
+            })
+            .collect())
+    }
+
     pub fn stats(&self, db_file: Option<&Path>) -> Result<IndexStats, String> {
         let document_count: i64 = self
             .conn
@@ -1026,9 +1253,21 @@ impl IndexDb {
             .conn
             .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
+        let embedded_chunks_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
         let message_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let email_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE connector = 'email'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let whatsapp_count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE connector = 'whatsapp'", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         let pending_drafts_count: i64 = self
             .conn
@@ -1047,7 +1286,10 @@ impl IndexDb {
             document_count: document_count as usize,
             chunk_count: chunk_count as usize,
             message_count: message_count as usize,
+            email_count: email_count as usize,
+            whatsapp_count: whatsapp_count as usize,
             pending_drafts_count: pending_drafts_count as usize,
+            embedded_chunks_count: embedded_chunks_count as usize,
             db_size_bytes,
         })
     }

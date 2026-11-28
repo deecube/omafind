@@ -8,6 +8,7 @@ license.workspace = true
 globset.workspace = true
 libc.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 secret-service.workspace = true
 serde.workspace = true
