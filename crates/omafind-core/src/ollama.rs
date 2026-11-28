@@ -149,13 +149,24 @@ impl OllamaClient {
     }
 
     pub async fn embed(&self, model: &str, text: &str) -> Result<Vec<f32>, String> {
+        let batch = self.embed_batch(model, &[text.to_string()]).await?;
+        batch
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Ollama returned empty embeddings".to_string())
+    }
+
+    pub async fn embed_batch(&self, model: &str, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
         let res = self
             .http
             .post(format!("{}/api/embed", self.base_url))
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
             .json(&serde_json::json!({
                 "model": model,
-                "input": text,
+                "input": texts,
             }))
             .send()
             .await
@@ -171,12 +182,10 @@ impl OllamaClient {
             .json()
             .await
             .map_err(|e| format!("Invalid Ollama embed JSON: {e}"))?;
-        let raw = parsed
-            .embeddings
-            .into_iter()
-            .next()
-            .ok_or_else(|| "Ollama returned empty embeddings".to_string())?;
-        Ok(normalize_l2(&raw))
+        if parsed.embeddings.is_empty() {
+            return Err("Ollama returned empty embeddings".to_string());
+        }
+        Ok(parsed.embeddings.into_iter().map(|v| normalize_l2(&v)).collect())
     }
 
     pub async fn chat_once(&self, model: &str, system: &str, user: &str) -> Result<String, String> {

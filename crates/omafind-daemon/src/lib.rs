@@ -245,6 +245,50 @@ async fn embed_query_if_ready(state: &DaemonState, query: &str, health: &OllamaH
         .ok()
 }
 
+struct QueryIntent {
+    embed_text: String,
+    include_docs: bool,
+    include_messages: bool,
+    connector: Option<&'static str>,
+}
+
+fn parse_unified_query_intent(query: &str) -> QueryIntent {
+    let lower = query.to_ascii_lowercase();
+    let mentions_email = lower.contains("email") || lower.contains("inbox") || lower.contains("mail");
+    let mentions_wa = lower.contains("whatsapp") || lower.contains(" wa ");
+    let mentions_msg_generic = lower.contains("message") || lower.contains("chat");
+    let mentions_doc = lower.contains("file")
+        || lower.contains("document")
+        || lower.contains("doc")
+        || lower.contains("pdf")
+        || lower.contains("csv")
+        || lower.contains("desktop")
+        || lower.contains("note");
+
+    let msg_only = (mentions_email || mentions_wa || mentions_msg_generic) && !mentions_doc;
+    let doc_only = mentions_doc && !mentions_email && !mentions_wa && !mentions_msg_generic;
+
+    let connector = match (mentions_email, mentions_wa) {
+        (true, false) => Some("email"),
+        (false, true) => Some("whatsapp"),
+        _ => None,
+    };
+
+    let terms = omafind_core::db::extract_search_terms(query);
+    let embed_text = if terms.is_empty() {
+        query.trim().to_string()
+    } else {
+        terms.join(" ")
+    };
+
+    QueryIntent {
+        embed_text,
+        include_docs: !msg_only,
+        include_messages: !doc_only,
+        connector,
+    }
+}
+
 async fn run_background_embeddings(state: &DaemonState) {
     let health = ollama_health(state).await;
     if !health.reachable || !health.has_embed_model {
@@ -253,28 +297,44 @@ async fn run_background_embeddings(state: &DaemonState) {
 
     let pending_chunks = {
         let Ok(db) = state.db.lock() else { return };
-        db.list_chunks_missing_embeddings(12).unwrap_or_default()
+        db.list_chunks_missing_embeddings(24).unwrap_or_default()
     };
-    for (id, text) in pending_chunks {
-        let truncated: String = text.chars().take(2000).collect();
-        if let Ok(vec) = state.ollama.embed(&state.config.ollama.embed_model, &truncated).await {
-            let blob = encode_f32_blob(&vec);
+    if !pending_chunks.is_empty() {
+        let texts: Vec<String> = pending_chunks
+            .iter()
+            .map(|(_, t)| t.chars().take(2000).collect())
+            .collect();
+        if let Ok(vecs) = state
+            .ollama
+            .embed_batch(&state.config.ollama.embed_model, &texts)
+            .await
+        {
             if let Ok(db) = state.db.lock() {
-                let _ = db.set_chunk_embedding(id, &blob);
+                for ((id, _), vec) in pending_chunks.into_iter().zip(vecs) {
+                    let _ = db.set_chunk_embedding(id, &encode_f32_blob(&vec));
+                }
             }
         }
     }
 
     let pending_msgs = {
         let Ok(db) = state.db.lock() else { return };
-        db.list_messages_missing_embeddings(12).unwrap_or_default()
+        db.list_messages_missing_embeddings(24).unwrap_or_default()
     };
-    for (id, text) in pending_msgs {
-        let truncated: String = text.chars().take(2000).collect();
-        if let Ok(vec) = state.ollama.embed(&state.config.ollama.embed_model, &truncated).await {
-            let blob = encode_f32_blob(&vec);
+    if !pending_msgs.is_empty() {
+        let texts: Vec<String> = pending_msgs
+            .iter()
+            .map(|(_, t)| t.chars().take(2000).collect())
+            .collect();
+        if let Ok(vecs) = state
+            .ollama
+            .embed_batch(&state.config.ollama.embed_model, &texts)
+            .await
+        {
             if let Ok(db) = state.db.lock() {
-                let _ = db.set_message_embedding(&id, &blob);
+                for ((id, _), vec) in pending_msgs.into_iter().zip(vecs) {
+                    let _ = db.set_message_embedding(&id, &encode_f32_blob(&vec));
+                }
             }
         }
     }
@@ -286,25 +346,34 @@ async fn handle_unified_query(
     limit: usize,
 ) -> Result<UnifiedQueryPayload, String> {
     let health = ollama_health(state).await;
-    let q_vec = embed_query_if_ready(state, query, &health).await;
+    let intent = parse_unified_query_intent(query);
+    let q_vec = if intent.embed_text.is_empty() {
+        None
+    } else {
+        embed_query_if_ready(state, &intent.embed_text, &health).await
+    };
 
     let (docs, messages, drafts) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        let docs = db.search_documents_hybrid(
-            query,
-            q_vec.as_deref(),
-            None,
-            None,
-            true,
-            limit.clamp(1, 15),
-        )?;
-        let messages = if query.trim().is_empty() {
+        let docs = if intent.include_docs {
+            db.search_documents_hybrid(
+                query,
+                q_vec.as_deref(),
+                None,
+                None,
+                true,
+                limit.clamp(1, 15),
+            )?
+        } else {
+            Vec::new()
+        };
+        let messages = if query.trim().is_empty() || !intent.include_messages {
             Vec::new()
         } else {
             db.search_messages_hybrid(
                 query,
                 q_vec.as_deref(),
-                None,
+                intent.connector,
                 None,
                 None,
                 true,

@@ -139,22 +139,58 @@ pub fn generate_random_hex(byte_len: usize) -> String {
     out
 }
 
-/// Converts arbitrary user search text into safe quoted FTS5 tokens so punctuation
-/// like `-`, `.`, `:`, or `/` never triggers FTS5 syntax errors.
-fn build_fts_match(raw_query: &str, use_or: bool) -> Option<String> {
-    let tokens: Vec<String> = raw_query
+const SEARCH_STOPWORDS: &[&str] = &[
+    "do", "does", "did", "have", "has", "had", "are", "is", "was", "were", "there", "any", "some",
+    "the", "and", "or", "for", "with", "from", "about", "recent", "latest", "last", "new", "my",
+    "me", "i", "find", "show", "list", "search", "check", "get", "what", "which", "when", "where",
+    "who", "how", "email", "emails", "mail", "inbox", "sent", "message", "messages", "whatsapp",
+    "wa", "chat", "chats", "file", "files", "document", "documents", "doc", "docs", "note",
+    "notes", "please", "tell", "can", "you", "could", "would", "this", "that", "these", "those",
+    "into", "onto", "between", "all", "everything", "anything",
+];
+
+/// Extract meaningful non-stopword search terms from natural-language user queries.
+pub fn extract_search_terms(raw_query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in raw_query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .map(|t| t.trim())
         .filter(|t| t.len() >= 2)
-        .take(8)
-        .map(|t| format!("\"{}\"", t.replace('"', "")))
-        .collect();
+    {
+        let lower = raw.to_ascii_lowercase();
+        if SEARCH_STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if !terms.contains(&lower) {
+            terms.push(lower);
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    terms
+}
 
-    if tokens.is_empty() {
+/// Converts arbitrary user search text into safe stopword-free FTS5 tokens with prefix
+/// matching (`"term"*`) for tokens >= 3 chars so names/partials match reliably.
+fn build_fts_match(raw_query: &str, use_or: bool) -> Option<String> {
+    let terms = extract_search_terms(raw_query);
+    if terms.is_empty() {
         return None;
     }
+    let formatted: Vec<String> = terms
+        .into_iter()
+        .map(|t| {
+            let escaped = t.replace('"', "");
+            if escaped.chars().count() >= 3 {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect();
     let joiner = if use_or { " OR " } else { " AND " };
-    Some(tokens.join(joiner))
+    Some(formatted.join(joiner))
 }
 
 impl IndexDb {
@@ -1083,6 +1119,8 @@ impl IndexDb {
         let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
             return Ok(fts_hits.into_iter().take(clamped_limit).collect());
         };
+        let terms = extract_search_terms(query);
+        let min_sim: f32 = if fts_hits.is_empty() { 0.62 } else { 0.44 };
 
         let mut vec_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line, c.text, c.embedding
@@ -1119,7 +1157,7 @@ impl IndexDb {
                 row_res.map_err(|e| e.to_string())?;
             let emb = decode_f32_blob(&blob);
             let sim = cosine_similarity(q_vec, &emb);
-            if sim > 0.25 {
+            if sim >= min_sim {
                 vec_scored.push((path.clone(), sim));
                 by_path.entry(path.clone()).or_insert_with(|| DocumentHit {
                     path,
@@ -1128,7 +1166,7 @@ impl IndexDb {
                     sensitivity,
                     start_line: start_line as usize,
                     end_line: end_line as usize,
-                    snippet: trim_snippet(&redact_secrets(&text), 700),
+                    snippet: center_snippet(&redact_secrets(&text), &terms, 700),
                     score: sim as f64,
                 });
             }
@@ -1171,6 +1209,8 @@ impl IndexDb {
         let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
             return Ok(fts_hits.into_iter().take(clamped_limit).collect());
         };
+        let terms = extract_search_terms(query);
+        let min_sim: f32 = if fts_hits.is_empty() { 0.62 } else { 0.44 };
 
         let mut vec_sql = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
@@ -1210,7 +1250,7 @@ impl IndexDb {
                 row_res.map_err(|e| e.to_string())?;
             let emb = decode_f32_blob(&blob);
             let sim = cosine_similarity(q_vec, &emb);
-            if sim > 0.25 {
+            if sim >= min_sim {
                 vec_scored.push((id.clone(), sim));
                 let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
                 by_id.entry(id.clone()).or_insert_with(|| MessageHit {
@@ -1222,7 +1262,7 @@ impl IndexDb {
                     subject,
                     sent_at,
                     sensitivity,
-                    snippet: trim_snippet(&redact_secrets(&body), 600),
+                    snippet: center_snippet(&redact_secrets(&body), &terms, 600),
                     attachments,
                     score: sim as f64,
                 });
@@ -1385,6 +1425,33 @@ fn append_msg_filters(
     }
 }
 
+fn center_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
+    let clean = text.trim();
+    if clean.chars().count() <= max_chars || terms.is_empty() {
+        return trim_snippet(clean, max_chars);
+    }
+    let lower = clean.to_ascii_lowercase();
+    let best_byte = terms
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min();
+    let Some(byte_pos) = best_byte else {
+        return trim_snippet(clean, max_chars);
+    };
+    let match_char = clean[..byte_pos].chars().count();
+    let total_chars = clean.chars().count();
+    let lead = (max_chars / 3).min(match_char);
+    let start_char = match_char.saturating_sub(lead);
+    let end_char = (start_char + max_chars).min(total_chars);
+    let slice: String = clean.chars().skip(start_char).take(end_char - start_char).collect();
+    match (start_char > 0, end_char < total_chars) {
+        (true, true) => format!("...{}...", slice.trim()),
+        (true, false) => format!("...{}", slice.trim()),
+        (false, true) => format!("{}...", slice.trim()),
+        (false, false) => slice.trim().to_string(),
+    }
+}
+
 fn trim_snippet(text: &str, max_chars: usize) -> String {
     let clean = text.trim();
     if clean.chars().count() <= max_chars {
@@ -1523,5 +1590,48 @@ mod tests {
             .unwrap();
         let saved = db.get_draft(&draft.draft_id).unwrap().unwrap();
         assert_eq!(saved.status, "sent");
+
+        // Natural-language query with stopwords must match Kiran/Alex specifically via FTS prefix
+        // and reject unrelated marketing noise even with a low-similarity orthogonal embedding.
+        db.upsert_messages_batch(&[MessageInput {
+            id: "email:INBOX:spam".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "thr-spam".into(),
+            sender: "Promo <deals@marketing.example>".into(),
+            recipients: vec!["me@example.com".into()],
+            subject: "Do you have recent email deals from stores?".into(),
+            sent_at: 1_700_001_000,
+            sensitivity: Sensitivity::Workspace,
+            body_text: "Unsubscribe from these emails at any time.".into(),
+            attachments: vec![],
+        }])
+        .unwrap();
+        let zero_match = db
+            .search_messages_hybrid(
+                "do i have any recent emails from KIRAN?",
+                Some(&[1.0_f32, 0.0, 0.0]),
+                None,
+                None,
+                None,
+                true,
+                10,
+            )
+            .unwrap();
+        assert!(zero_match.is_empty(), "unrelated stopwords/vectors must not falsely match Kiran: {zero_match:?}");
+
+        let alex_nl = db
+            .search_messages_hybrid(
+                "do i have any recent emails from Alex?",
+                None,
+                Some("email"),
+                None,
+                None,
+                true,
+                10,
+            )
+            .unwrap();
+        assert_eq!(alex_nl.len(), 1);
+        assert_eq!(alex_nl[0].id, "email:INBOX:1");
     }
 }

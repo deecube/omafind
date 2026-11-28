@@ -92,9 +92,14 @@ pub fn redact_secrets(input: &str) -> String {
             continue;
         }
 
-        // Advance one UTF-8 scalar cleanly
+        // Advance one UTF-8 scalar cleanly, stripping zero-width invisible filler chars
         let ch = text[i..].chars().next().expect("valid utf8 boundary");
-        out.push(ch);
+        if !matches!(
+            ch,
+            '\u{034f}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
+        ) {
+            out.push(ch);
+        }
         i += ch.len_utf8();
     }
 
