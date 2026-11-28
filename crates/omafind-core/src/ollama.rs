@@ -186,7 +186,12 @@ impl OllamaClient {
             .json(&serde_json::json!({
                 "model": model,
                 "stream": false,
-                "options": { "temperature": 0.2 },
+                "keep_alive": "15m",
+                "options": {
+                    "temperature": 0.2,
+                    "num_ctx": 2048,
+                    "num_predict": 384
+                },
                 "messages": [
                     { "role": "system", "content": system },
                     { "role": "user", "content": user }

@@ -422,19 +422,39 @@ async fn handle_distill_private(
     })
 }
 
+fn fast_deidentify_query(query: &str, snippets: &[String]) -> Option<String> {
+    let scrubbed = redact_secrets(query);
+    let lower = scrubbed.to_ascii_lowercase();
+    let has_pii_markers = scrubbed.contains('@')
+        || scrubbed.contains("~/")
+        || scrubbed.contains("/home/")
+        || scrubbed.contains('$')
+        || lower.contains("invoice")
+        || lower.contains("po-")
+        || lower.contains("account")
+        || !snippets.is_empty();
+    if !has_pii_markers && scrubbed.split_whitespace().count() <= 12 {
+        return Some(scrubbed.trim().to_string());
+    }
+    None
+}
+
 async fn handle_deidentify_for_web(
     state: &DaemonState,
     query: &str,
     snippets: &[String],
 ) -> Result<String, String> {
+    if let Some(fast) = fast_deidentify_query(query, snippets) {
+        return Ok(fast);
+    }
     let health = ollama_health(state).await;
     if !health.reachable || !health.has_chat_model {
-        return Ok(query.to_string());
+        return Ok(redact_secrets(query));
     }
     let system = "Rewrite the user's web verification need into ONE concise public search query (max 12 words). Strip ALL names, email addresses, filenames, phone numbers, company account numbers, and personal context. Output ONLY the search query text.";
     let user_prompt = format!(
         "Original question: {query}\n\nContext clues:\n{}",
-        snippets.join("\n").chars().take(1500).collect::<String>()
+        snippets.join("\n").chars().take(900).collect::<String>()
     );
     match state
         .ollama
@@ -445,9 +465,9 @@ async fn handle_deidentify_for_web(
             let clean = redact_secrets(rewritten.lines().next().unwrap_or("").trim())
                 .trim_matches('"')
                 .to_string();
-            Ok(if clean.is_empty() { query.to_string() } else { clean })
+            Ok(if clean.is_empty() { redact_secrets(query) } else { clean })
         }
-        Err(_) => Ok(query.to_string()),
+        Err(_) => Ok(redact_secrets(query)),
     }
 }
 

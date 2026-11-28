@@ -120,10 +120,21 @@ pub fn html_to_text(html: &str) -> String {
             }
         }
 
+        if is_zero_width_filler(ch) {
+            continue;
+        }
+
         out.push(ch);
     }
 
     normalize_whitespace(&out)
+}
+
+fn is_zero_width_filler(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{034f}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
+    )
 }
 
 pub fn normalize_whitespace(text: &str) -> String {
@@ -174,10 +185,12 @@ mod tests {
 
     #[test]
     fn strips_scripts_tracking_and_decodes_entities() {
-        let html = "<html><head><style>.a{color:red}</style></head><body><script>alert(1)</script><p>Hi &amp; Welcome &quot;Team&quot;!</p><ul><li>Item 1</li><li>Item 2</li></ul><img src=\"https://track.example/open.gif\" width=\"1\"/></body></html>";
+        let html = "<html><head><style>.a{color:red}</style></head><body><script>alert(1)</script><p>Hi\u{034f}\u{200c} &amp; Welcome &quot;Team&quot;!</p><ul><li>Item 1</li><li>Item 2</li></ul><img src=\"https://track.example/open.gif\" width=\"1\"/></body></html>";
         let txt = html_to_text(html);
         assert!(!txt.contains("alert(1)"));
         assert!(!txt.contains("color:red"));
+        assert!(!txt.contains('\u{034f}'));
+        assert!(!txt.contains('\u{200c}'));
         assert!(txt.contains("Hi & Welcome \"Team\"!"));
         assert!(txt.contains("- Item 1"));
     }

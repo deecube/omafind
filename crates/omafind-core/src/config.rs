@@ -69,7 +69,7 @@ impl Default for OllamaConfig {
         Self {
             enabled: true,
             url: "http://127.0.0.1:11434".to_string(),
-            chat_model: "qwen2.5:7b".to_string(),
+            chat_model: "qwen2.5:3b".to_string(),
             embed_model: "nomic-embed-text".to_string(),
             fail_closed_on_private: true,
         }
