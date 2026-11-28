@@ -10,7 +10,7 @@
   * Instant app/file/clipboard/calculator launcher (Vicinae) with Omarchy's `0px` sharp corners, `2px` accent borders, `0.95` surface opacity, and active Omarchy font.
   * Root fallback searches the web with **Tavily** and streams a cited Markdown answer right inside a full-width Siri-style `<Detail>` panel via Vicinae AI (**Antigravity**, **Groq**, **OpenAI**, **Ollama**, etc.) or a direct Groq key.
   * Multi-turn follow-up conversations, 3-column `<Grid>` image gallery (`Ctrl + I`), source snippets (`Ctrl + S`), and persistent local chat history (`AI Search History` / `Ctrl + H`).
-* **On-Demand Screen Context (`SUPER + CTRL + A` → `Ask Screen`):**
+* **On-Demand Screen Context (`SUPER + ALT + A` → `Ask Screen`):**
   * Captures active Hyprland window info, primary selection / clipboard, and in-memory window OCR (`grim` → `tesseract`) *only* when triggered — zero background recording and no temp screenshots saved to disk.
   * **Privacy gates:** Automatically blocks capture on password managers (`1password`, `bitwarden`, `keepassxc`), polkit/pinentry prompts, and private/incognito browsers, and redacts API keys/tokens before any prompt leaves the machine.
 * **Dynamic Omarchy Sync & CLI (`omafind`):**
@@ -57,7 +57,7 @@ Or run the CLI directly:
 | Shortcut / Command | Action |
 | :--- | :--- |
 | `SUPER + SPACE` | Launch Vicinae / Spotlight & AI Web Search fallback |
-| `SUPER + CTRL + A` | **Ask Screen** (captures active window + selection + OCR) |
+| `SUPER + ALT + A` | **Ask Screen** (captures active window, terminal/browser context, selection, clipboard & OCR) |
 | `SUPER + ALT + SPACE` | Open the Omarchy system menu |
 | `omafind doctor` | Verify service, extension, AI models, hooks, and tools |
 | `omafind update` | Rebuild extension, re-render theme, restart Vicinae |

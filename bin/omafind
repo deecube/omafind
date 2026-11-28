@@ -21,8 +21,8 @@ Commands:
   update           Rebuild/reinstall the extension and restart Vicinae.
   doctor           Run health checks on Vicinae, AI backends, hooks, and tools.
   context [--behind-vicinae] [--no-ocr] [--json]
-                   Capture on-demand active window, selection, and OCR context
-                   (with sensitive-window blocking and secret redaction).
+                   Capture on-demand active window, selection, clipboard, terminal,
+                   and OCR context (with sensitive-window blocking and redaction).
   ask-screen       Snapshot screen context before focus changes, then open Ask Screen.
   uninstall [--dry-run]
                    Remove omafind hooks, templates, CLI symlink, and Hyprland bindings.
@@ -77,7 +77,6 @@ def strip_jsonc(raw: str) -> str:
                 out.append(ch)
                 i += 1
 
-    # Remove trailing commas outside strings before } or ]
     cleaned = []
     s = "".join(out)
     i = 0
@@ -282,7 +281,7 @@ cmd_install() {
     vicinae theme set omarchy >/dev/null 2>&1 || true
   fi
 
-  # 8. Update Hyprland bindings
+  # 8. Update Hyprland bindings (using explicit ~/.local/bin/omafind path & conflict-free SUPER+ALT+A)
   local bindings_file="$HOME/.config/hypr/bindings.lua"
   local start_mark="-- >>> omafind >>>"
   local end_mark="-- <<< omafind <<<"
@@ -299,7 +298,6 @@ path = pathlib.Path(sys.argv[1])
 start_mark, end_mark = sys.argv[2], sys.argv[3]
 lines = path.read_text().splitlines()
 
-# Remove existing managed block or legacy standalone lines added earlier
 out = []
 skip = False
 for line in lines:
@@ -317,6 +315,7 @@ for line in lines:
         'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
         '-- Replace SUPER+ALT+SPACE (was: Apps dock grid) with Omarchy menu.',
         'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
+        'o.bind("SUPER + CTRL + A", "Ask Screen (omafind)", "omafind ask-screen")',
     }:
         continue
     out.append(line)
@@ -329,7 +328,7 @@ block = [
     start_mark,
     'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
     'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
-    'o.bind("SUPER + CTRL + A", "Ask Screen (omafind)", "omafind ask-screen")',
+    'o.bind("SUPER + ALT + A", "Ask Screen (omafind)", os.getenv("HOME") .. "/.local/bin/omafind ask-screen")',
     end_mark,
 ]
 path.write_text("\n".join(out + block) + "\n")
@@ -341,7 +340,7 @@ PY
     fi
   fi
 
-  log "Done! Press SUPER+SPACE for Spotlight/AI search, SUPER+CTRL+A for Ask Screen."
+  log "Done! Press SUPER+SPACE for Spotlight/AI search, SUPER+ALT+A for Ask Screen."
 }
 
 cmd_update() {
@@ -457,13 +456,17 @@ cmd_context() {
   done
 
   python3 - "$behind_vicinae" "$do_ocr" <<'PY'
-import json, os, re, subprocess, sys, time
+import json, os, pathlib, re, shutil, subprocess, sys, time
 
 behind_vicinae = sys.argv[1] == "true"
 do_ocr = sys.argv[2] == "true"
 
 SENSITIVE_RE = re.compile(
     r"(1password|bitwarden|keepassxc|polkit|pinentry|seahorse|private browsing|incognito|inprivate)",
+    re.I,
+)
+TERMINAL_RE = re.compile(
+    r"^(foot|footclient|alacritty|kitty|com\.mitchellh\.ghostty|ghostty|org\.wezfurlong\.wezterm|org\.omarchy\.agent)$",
     re.I,
 )
 SECRET_PATTERNS = [
@@ -487,28 +490,104 @@ def run_cmd(cmd: list[str], timeout: float = 3.0) -> str:
     except Exception:
         return ""
 
-win = None
-if behind_vicinae:
-    clients_raw = run_cmd(["hyprctl", "clients", "-j"])
-    if clients_raw:
-        try:
-            clients = json.loads(clients_raw)
-            clients = [c for c in clients if c.get("mapped") and "vicinae" not in str(c.get("class", "")).lower()]
-            clients.sort(key=lambda c: c.get("focusHistoryID", 9999))
-            if clients:
-                win = clients[0]
-        except Exception:
-            win = None
-else:
-    raw = run_cmd(["hyprctl", "activewindow", "-j"])
-    if raw:
-        try:
-            win = json.loads(raw)
-        except Exception:
-            win = None
+def run_json(cmd: list[str]):
+    raw = run_cmd(cmd)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
 
-cls = str((win or {}).get("class") or (win or {}).get("initialClass") or "")
-title = str((win or {}).get("title") or (win or {}).get("initialTitle") or "")
+def inspect_terminal(pid: int) -> dict | None:
+    if not pid or pid <= 1:
+        return None
+    children_map: dict[int, list[int]] = {}
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            p = int(entry.name)
+            try:
+                stat = pathlib.Path(f"/proc/{p}/stat").read_text()
+                rparen = stat.rfind(")")
+                fields = stat[rparen + 2:].split()
+                ppid = int(fields[1])
+                children_map.setdefault(ppid, []).append(p)
+            except Exception:
+                continue
+    except Exception:
+        return None
+
+    # Walk down to deepest child (BFS/DFS preferring newest pid)
+    cur = pid
+    visited = {cur}
+    for _ in range(10):
+        kids = [k for k in children_map.get(cur, []) if k not in visited]
+        if not kids:
+            break
+        cur = max(kids)
+        visited.add(cur)
+
+    info: dict[str, str] = {}
+    try:
+        info["cwd"] = os.readlink(f"/proc/{cur}/cwd")
+    except Exception:
+        try:
+            info["cwd"] = os.readlink(f"/proc/{pid}/cwd")
+        except Exception:
+            pass
+    try:
+        cmdline = pathlib.Path(f"/proc/{cur}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+        if cmdline:
+            info["command"] = redact(cmdline[:200])
+    except Exception:
+        pass
+    return info or None
+
+monitors = run_json(["hyprctl", "monitors", "-j"]) or []
+clients = run_json(["hyprctl", "clients", "-j"]) or []
+active_win = run_json(["hyprctl", "activewindow", "-j"])
+
+focused_mon = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
+visible_ws_ids: set[int] = set()
+special_ws_id = 0
+if focused_mon:
+    aws = (focused_mon.get("activeWorkspace") or {}).get("id")
+    sws = (focused_mon.get("specialWorkspace") or {}).get("id") or 0
+    if isinstance(aws, int) and aws != 0:
+        visible_ws_ids.add(aws)
+    if isinstance(sws, int) and sws != 0:
+        visible_ws_ids.add(sws)
+        special_ws_id = sws
+
+visible_clients = [
+    c for c in clients
+    if c.get("mapped")
+    and not c.get("hidden")
+    and "vicinae" not in str(c.get("class", "")).lower()
+    and (not visible_ws_ids or (c.get("workspace") or {}).get("id") in visible_ws_ids)
+]
+
+def sort_key(c: dict) -> tuple[int, int]:
+    ws_id = (c.get("workspace") or {}).get("id")
+    # If a special workspace (e.g. quake console / scratchpad) is open, prefer its window first
+    in_special = 0 if (special_ws_id and ws_id == special_ws_id) else 1
+    return (in_special, int(c.get("focusHistoryID", 9999)))
+
+visible_clients.sort(key=sort_key)
+
+target = None
+if not behind_vicinae and isinstance(active_win, dict) and active_win.get("address"):
+    act_cls = str(active_win.get("class") or "")
+    if "vicinae" not in act_cls.lower():
+        target = active_win
+
+if target is None and visible_clients:
+    target = visible_clients[0]
+
+cls = str((target or {}).get("class") or (target or {}).get("initialClass") or "")
+title = str((target or {}).get("title") or (target or {}).get("initialTitle") or "")
 
 if SENSITIVE_RE.search(cls) or SENSITIVE_RE.search(title):
     print(json.dumps({
@@ -520,35 +599,93 @@ if SENSITIVE_RE.search(cls) or SENSITIVE_RE.search(title):
     sys.exit(0)
 
 selection = run_cmd(["wl-paste", "-p", "--no-newline"], timeout=1.0).strip()
-if not selection:
-    selection = run_cmd(["wl-paste", "--no-newline"], timeout=1.0).strip()
 if selection:
     selection = redact(selection)[:2000]
 
+clipboard = run_cmd(["wl-paste", "--no-newline"], timeout=1.0).strip()
+if clipboard:
+    clipboard = redact(clipboard)[:2000]
+if clipboard == selection:
+    clipboard = ""
+
+terminal_info = None
+if cls and TERMINAL_RE.match(cls):
+    pid = int((target or {}).get("pid") or 0)
+    terminal_info = inspect_terminal(pid)
+
 ocr_text = ""
-if do_ocr and win and isinstance(win.get("at"), list) and isinstance(win.get("size"), list):
-    x, y = win["at"]
-    w, h = win["size"]
+if do_ocr and target and isinstance(target.get("at"), list) and isinstance(target.get("size"), list) and shutil.which("grim") and shutil.which("tesseract"):
+    x, y = int(target["at"][0]), int(target["at"][1])
+    w, h = int(target["size"][0]), int(target["size"][1])
+
+    # Clamp crop to focused monitor logical bounds so edge/negative coordinates never fail grim
+    if focused_mon:
+        mx = int(focused_mon.get("x", 0))
+        my = int(focused_mon.get("y", 0))
+        scale = float(focused_mon.get("scale", 1.0) or 1.0)
+        mw = int(round(float(focused_mon.get("width", w)) / scale))
+        mh = int(round(float(focused_mon.get("height", h)) / scale))
+        x2 = min(x + w, mx + mw)
+        y2 = min(y + h, my + mh)
+        x = max(x, mx)
+        y = max(y, my)
+        w = max(0, x2 - x)
+        h = max(0, y2 - y)
+
     if w > 10 and h > 10:
-        geom = f"{int(x)},{int(y)} {int(w)}x{int(h)}"
+        geom = f"{x},{y} {w}x{h}"
         lang = os.environ.get("OMARCHY_OCR_LANGS", "eng")
         try:
-            grim_p = subprocess.Popen(["grim", "-g", geom, "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            tess_out = subprocess.check_output(
-                ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "6", "-l", lang],
-                stdin=grim_p.stdout,
+            png_bytes = subprocess.check_output(
+                ["grim", "-g", geom, "-"],
                 stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=4.0,
+                timeout=3.0,
             )
-            if grim_p.stdout:
-                grim_p.stdout.close()
-            grim_p.wait(timeout=1.0)
-            ocr_text = redact(tess_out.strip())[:4000]
+            ocr_input = png_bytes
+            if shutil.which("magick"):
+                try:
+                    mean_str = subprocess.check_output(
+                        ["magick", "-", "-colorspace", "Gray", "-format", "%[fx:mean]", "info:"],
+                        input=png_bytes,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                    ).decode("utf-8", "ignore").strip()
+                    mean_luma = float(mean_str) if mean_str else 1.0
+                    magick_cmd = ["magick", "-", "-colorspace", "Gray", "-resize", "150%"]
+                    if mean_luma < 0.5:
+                        magick_cmd.append("-negate")
+                    magick_cmd.extend(["-normalize", "png:-"])
+                    ocr_input = subprocess.check_output(
+                        magick_cmd,
+                        input=png_bytes,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                    )
+                except Exception:
+                    ocr_input = png_bytes
+
+            tess_out = subprocess.check_output(
+                ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "3", "-l", lang],
+                input=ocr_input,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            ).decode("utf-8", "ignore")
+            cleaned = "\n".join(line.rstrip() for line in tess_out.splitlines() if line.strip())
+            ocr_text = redact(cleaned)[:4000]
         except Exception:
             ocr_text = ""
 
-payload = {
+target_addr = (target or {}).get("address")
+other_windows = [
+    {
+        "className": str(c.get("class") or ""),
+        "title": str(c.get("title") or ""),
+    }
+    for c in visible_clients
+    if c.get("address") != target_addr and not SENSITIVE_RE.search(str(c.get("class") or "") + " " + str(c.get("title") or ""))
+][:5]
+
+payload: dict = {
     "blocked": False,
     "capturedAt": int(time.time() * 1000),
 }
@@ -556,10 +693,16 @@ if cls or title:
     payload["window"] = {
         "className": cls,
         "title": title,
-        "workspace": str((win or {}).get("workspace", {}).get("name", "")),
+        "workspace": str((target or {}).get("workspace", {}).get("name", "")),
     }
+if other_windows:
+    payload["visibleWindows"] = other_windows
+if terminal_info:
+    payload["terminal"] = terminal_info
 if selection:
     payload["selection"] = selection
+if clipboard:
+    payload["clipboard"] = clipboard
 if ocr_text:
     payload["ocrText"] = ocr_text
 
@@ -618,13 +761,41 @@ cmd_doctor() {
     warn "Omarchy font sync hook missing (run: omafind install)"
   fi
 
+  local ai_status
+  ai_status="$(python3 - "$HOME/.config/vicinae/settings.json" <<'PY'
+import json, pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+if not p.exists():
+    print("missing")
+    sys.exit(0)
+lines = [l for l in p.read_text().splitlines() if not re.match(r"^\s*//", l)]
+try:
+    d = json.loads("\n".join(lines) or "{}")
+except Exception:
+    print("missing")
+    sys.exit(0)
+providers = d.get("providers") or {}
+ai_prefs = (providers.get("ai") or {}).get("preferences") or {}
+ext_prefs = (providers.get("@deecube/ai-web-search") or {}).get("preferences") or {}
+model = ai_prefs.get("defaultModel")
+has_groq = bool(ext_prefs.get("groqApiKey"))
+if model:
+    print(f"model:{model}")
+elif has_groq:
+    print("groq:extension")
+else:
+    print("none")
+PY
+)"
   if [[ -n "$(vicinae ai models 2>/dev/null || true)" ]]; then
-    ok "Vicinae AI model(s) configured"
+    ok "Vicinae AI model(s) active via 'vicinae ai models'"
+  elif [[ $ai_status == model:* || $ai_status == groq:* ]]; then
+    ok "AI model configured in settings (${ai_status#*:})"
   else
-    warn "No Vicinae AI models reported by 'vicinae ai models' (ensure Antigravity/Groq is set in Settings -> AI or Groq key in Extension Preferences)"
+    warn "No AI model configured (set Antigravity/Groq in Settings -> AI or Groq key in Extension Preferences)"
   fi
 
-  for tool in hyprctl grim tesseract wl-paste fd rg; do
+  for tool in hyprctl grim magick tesseract wl-paste fd rg; do
     if command -v "$tool" >/dev/null 2>&1; then
       ok "Context tool available: $tool"
     else
@@ -632,10 +803,10 @@ cmd_doctor() {
     fi
   done
 
-  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
-    ok "Hyprland bindings configured"
+  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "SUPER + ALT + A" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
+    ok "Hyprland bindings configured (SUPER+SPACE, SUPER+ALT+SPACE, SUPER+ALT+A)"
   else
-    warn "Hyprland bindings missing managed omafind block"
+    warn "Hyprland bindings out of date (run: omafind install)"
   fi
 
   return $((fails > 0 ? 1 : 0))
