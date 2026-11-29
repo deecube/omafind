@@ -22,6 +22,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -44,6 +45,7 @@ pub struct DaemonState {
     pub ollama: OllamaClient,
     pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
     email_sync_lock: AsyncMutex<()>,
+    embedding_busy: AtomicBool,
 }
 
 impl DaemonState {
@@ -64,7 +66,16 @@ impl DaemonState {
             ollama,
             pending_approvals: Mutex::new(HashMap::new()),
             email_sync_lock: AsyncMutex::new(()),
+            embedding_busy: AtomicBool::new(false),
         })
+    }
+}
+
+struct BusyFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -316,15 +327,34 @@ async fn ollama_health(state: &DaemonState) -> OllamaHealth {
         .await
 }
 
-async fn embed_query_if_ready(state: &DaemonState, query: &str, health: &OllamaHealth) -> Option<Vec<f32>> {
-    if query.trim().is_empty() || !health.reachable || !health.has_embed_model {
+async fn embed_query_if_ready(
+    state: &DaemonState,
+    query: &str,
+    health: &OllamaHealth,
+) -> Option<Vec<f32>> {
+    embed_query_if_ready_with_timeout(state, query, health, Duration::from_millis(350)).await
+}
+
+async fn embed_query_if_ready_with_timeout(
+    state: &DaemonState,
+    query: &str,
+    health: &OllamaHealth,
+    max_wait: Duration,
+) -> Option<Vec<f32>> {
+    if query.trim().is_empty()
+        || !health.reachable
+        || !health.has_embed_model
+        || state.embedding_busy.load(Ordering::Relaxed)
+    {
         return None;
     }
-    state
-        .ollama
-        .embed(&state.config.ollama.embed_model, query)
-        .await
-        .ok()
+    tokio::time::timeout(
+        max_wait,
+        state.ollama.embed(&state.config.ollama.embed_model, query),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
 }
 
 struct QueryIntent {
@@ -377,15 +407,21 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
         return false;
     }
 
+    state.embedding_busy.store(true, Ordering::SeqCst);
+    let _busy_guard = BusyFlagGuard(&state.embedding_busy);
+
+    const BG_BATCH_LIMIT: usize = 6;
+    const BG_TEXT_MAX_CHARS: usize = 1000;
+
     let pending_chunks = {
         let Ok(db) = state.db.lock() else { return false };
-        db.list_chunks_missing_embeddings(24).unwrap_or_default()
+        db.list_chunks_missing_embeddings(BG_BATCH_LIMIT).unwrap_or_default()
     };
     let mut embedded_any = false;
     if !pending_chunks.is_empty() {
         let texts: Vec<String> = pending_chunks
             .iter()
-            .map(|(_, t)| t.chars().take(2000).collect())
+            .map(|(_, t)| t.chars().take(BG_TEXT_MAX_CHARS).collect())
             .collect();
         if let Ok(vecs) = state
             .ollama
@@ -403,12 +439,12 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
 
     let pending_msgs = {
         let Ok(db) = state.db.lock() else { return embedded_any };
-        db.list_messages_missing_embeddings(24).unwrap_or_default()
+        db.list_messages_missing_embeddings(BG_BATCH_LIMIT).unwrap_or_default()
     };
     if !pending_msgs.is_empty() {
         let texts: Vec<String> = pending_msgs
             .iter()
-            .map(|(_, t)| t.chars().take(2000).collect())
+            .map(|(_, t)| t.chars().take(BG_TEXT_MAX_CHARS).collect())
             .collect();
         if let Ok(vecs) = state
             .ollama
@@ -426,12 +462,12 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
 
     let pending_artifacts = {
         let Ok(db) = state.db.lock() else { return embedded_any };
-        db.list_artifacts_missing_embeddings(24).unwrap_or_default()
+        db.list_artifacts_missing_embeddings(BG_BATCH_LIMIT).unwrap_or_default()
     };
     if !pending_artifacts.is_empty() {
         let texts: Vec<String> = pending_artifacts
             .iter()
-            .map(|(_, t)| t.chars().take(2000).collect())
+            .map(|(_, t)| t.chars().take(BG_TEXT_MAX_CHARS).collect())
             .collect();
         if let Ok(vecs) = state
             .ollama
@@ -550,7 +586,8 @@ async fn handle_distill_private(
         ));
     }
 
-    let q_vec = embed_query_if_ready(state, question, &health).await;
+    let q_vec =
+        embed_query_if_ready_with_timeout(state, question, &health, Duration::from_secs(3)).await;
     let (docs, msgs) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let docs = db.search_documents_hybrid(
