@@ -1,7 +1,7 @@
 # omafind Implementation & Robustness Plan
 
-**Status:** Phase 1 Complete (`v0.3.0` shipped); Phases 2–3 Planned  
-**Target Version:** `v0.3.0` (Phase 1) / `v0.4.0+` (Phases 2–3)
+**Status:** Phases 1–4 Complete (`v0.3.0`–`v0.6.0` shipped & deployed); Phase 5 (`v0.7.0`) Planned  
+**Target Version:** `v0.7.0` (Next) · [TECHNICAL_ARCHITECTURE.md](./TECHNICAL_ARCHITECTURE.md)
 
 ---
 
@@ -65,10 +65,16 @@
 - [x] Linux Secret Service (`org.freedesktop.secrets`) vault (`omafind auth add-email` / `status` / `remove-email`), incremental IMAP `BODY.PEEK[]` sync (`messages_fts`), HTML sanitizer, and `lettre` TLS/STARTTLS SMTP dispatch.
 - [x] MCP tools (`omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`), `audit.log`, and Vicinae **`Review Drafts`** view with cryptographic out-of-band confirmation nonce.
 
-### Phase 4 (`v0.6.0`) — Unified HUD UX, Graceful Ollama Router & WhatsApp Connector
-- [x] **Single-Surface HUD:** Fuse live FTS5 results (`Pending Drafts`, `Documents`, `Emails`) directly into the main `SUPER + SPACE` command and render inline Draft Action Cards inside answer views (eliminating forced terminal/command switches).
-- [x] **Sensitivity Privacy Router + Split-Synthesis:** Automatic `Cloud + Web` vs `Private · Local Ollama` vs 3-stage `Hybrid Split-Synthesis` (`Local De-identify → Anon Web Check → Local Synthesis`), `omafind_query_private` MCP distillation, and calm offline fallback cards.
-- [x] **Hybrid Vectors & WhatsApp:** Async `nomic-embed-text` vector RRF ranking + opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
+### Phase 4 (`v0.6.0`) — Unified HUD UX, Graceful Ollama Router, CPU Optimizations & WhatsApp Connector (Shipped)
+- [x] **Direct `SUPER + SPACE` Unified HUD:** Rebound `SUPER + SPACE` → `omafind hud` (toggling `@deecube/ai-web-search:ask` directly with live `Pending Drafts`, `Documents`, `Emails`, `WhatsApp`, `Recent Chats` + Ollama pre-warm) and moved native Vicinae App Launcher to `SUPER + ALT + Q` (hydrating `unifiedQuery` on fallback).
+- [x] **Sensitivity Privacy Router + Split-Synthesis:** Local `/api/chat` NDJSON streaming (`qwen2.5:3b`, `keep_alive: "15m"`, `num_ctx: 2048`, `STATIC_SYSTEM_PROMPT` KV-prefix reuse), `< 20ms` zero-LLM lookup fast-path, `0.22ms` deterministic `fast_deidentify_query`, `omafind_query_private` MCP distillation, and calm offline Choice Cards.
+- [x] **Calibrated Hybrid Recall & WhatsApp:** Async `nomic-embed-text` batch embedder, stopword-free prefix FTS5 (`"term"*`), calibrated cosine gates (`>= 0.62` / `>= 0.44`), centered snippets, HTML filler stripping, and opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
+
+### Phase 5 (`v0.7.0`, Next) — Interactive Pairing, Ranking Polish & Multi-Account Mail
+- [ ] Run interactive `omafind auth add-whatsapp` QR pairing + Chromium/incognito `Ask Screen` (`SUPER + ALT + A`) checks on live desktop.
+- [ ] Merge `documents_fts` filename matches with `chunks_fts` body hits before `limit` slicing so multi-file comparisons prioritize named files cleanly.
+- [ ] Add adaptive `10s` background embedder backlog polling + `omafind reindex --messages` cleanup pass for legacy HTML preheaders.
+- [ ] Add `Open App Launcher` quick-switch action (`Ctrl + L`) in `ask.tsx` and optional browser XOAUTH2 / multi-account `[connectors.email]`.
 
 ---
 
