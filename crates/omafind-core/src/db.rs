@@ -62,6 +62,8 @@ pub struct MessageInput {
     pub sensitivity: Sensitivity,
     pub body_text: String,
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,8 @@ pub struct MessageRecord {
     pub sensitivity: String,
     pub body_text: String,
     pub attachments: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,8 @@ pub struct MessageHit {
     pub snippet: String,
     pub attachments: Vec<String>,
     pub score: f64,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +384,7 @@ impl IndexDb {
                 sensitivity TEXT NOT NULL,
                 body_text TEXT NOT NULL,
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                archived INTEGER NOT NULL DEFAULT 0,
                 embedding BLOB
             );
 
@@ -498,6 +505,28 @@ impl IndexDb {
         if !has_reply_col {
             conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT", [])
                 .map_err(|e| format!("Failed migrating drafts schema: {e}"))?;
+        }
+
+        let has_archived_col: bool = conn
+            .prepare("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'archived'")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+            .map(|c| c > 0)
+            .unwrap_or(true);
+        if !has_archived_col {
+            conn.execute(
+                "ALTER TABLE messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating messages.archived column: {e}"))?;
+            let _ = conn.execute(
+                "UPDATE messages SET archived = 1
+                 WHERE connector = 'email'
+                   AND (LOWER(chat_or_folder) = 'archive'
+                        OR LOWER(chat_or_folder) = 'archives'
+                        OR LOWER(chat_or_folder) LIKE '%/archive'
+                        OR LOWER(chat_or_folder) = '[gmail]/all mail')",
+                [],
+            );
         }
 
         Ok(Self { conn })
@@ -887,8 +916,8 @@ impl IndexDb {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(id) DO UPDATE SET
                         chat_or_folder = excluded.chat_or_folder,
                         thread_id = excluded.thread_id,
@@ -898,7 +927,8 @@ impl IndexDb {
                         sent_at = excluded.sent_at,
                         sensitivity = excluded.sensitivity,
                         body_text = excluded.body_text,
-                        attachments_json = excluded.attachments_json",
+                        attachments_json = excluded.attachments_json,
+                        archived = MAX(messages.archived, excluded.archived)",
                 )
                 .map_err(|e| e.to_string())?;
 
@@ -919,6 +949,7 @@ impl IndexDb {
                     m.sensitivity.as_str(),
                     &redact_secrets(&m.body_text),
                     &attachments_json,
+                    if m.archived { 1 } else { 0 },
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
@@ -980,14 +1011,23 @@ impl IndexDb {
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
-        let mut sql = String::from(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json
+        let mut inner = String::from(
+            "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
+                    MAX(m.archived) OVER (PARTITION BY m.thread_id) AS thread_archived,
+                    ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.sent_at DESC, m.rowid DESC) AS rn
              FROM messages m
              WHERE 1=1",
         );
         let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut sql, &mut bind, connector, sender, since_ts, allow_private);
-        sql.push_str(" ORDER BY m.sent_at DESC LIMIT ?");
+        append_msg_filters(&mut inner, &mut bind, connector, sender, since_ts, allow_private);
+        let sql = format!(
+            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, thread_archived
+             FROM ({inner})
+             WHERE rn = 1
+             ORDER BY sent_at DESC
+             LIMIT ?"
+        );
         bind.push(Value::Integer(limit as i64));
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -995,6 +1035,7 @@ impl IndexDb {
             .query_map(params_from_iter(bind), |row| {
                 let body: String = row.get(8)?;
                 let att_raw: String = row.get(9)?;
+                let archived_int: i64 = row.get(10)?;
                 let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
                 Ok(MessageHit {
                     id: row.get(0)?,
@@ -1008,6 +1049,7 @@ impl IndexDb {
                     snippet: trim_snippet(&redact_secrets(&body), 500),
                     attachments,
                     score: 1.0,
+                    archived: archived_int != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1027,7 +1069,8 @@ impl IndexDb {
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity,
                     snippet(messages_fts, 3, '[', ']', ' ... ', 36) AS snip,
-                    m.body_text, m.attachments_json, bm25(messages_fts, 4.0, 3.0, 1.5, 2.0) AS rank
+                    m.body_text, m.attachments_json, bm25(messages_fts, 4.0, 3.0, 1.5, 2.0) AS rank,
+                    m.archived
              FROM messages_fts
              JOIN messages m ON messages_fts.rowid = m.rowid
              WHERE messages_fts MATCH ?",
@@ -1044,6 +1087,7 @@ impl IndexDb {
                 let body: String = row.get(9)?;
                 let att_raw: String = row.get(10)?;
                 let rank: f64 = row.get(11)?;
+                let archived_int: i64 = row.get(12)?;
                 let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
                 let best = if !snip.trim().is_empty() { snip } else { body };
                 Ok(MessageHit {
@@ -1058,6 +1102,7 @@ impl IndexDb {
                     snippet: trim_snippet(&redact_secrets(&best), 900),
                     attachments,
                     score: (-rank).max(0.01),
+                    archived: archived_int != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1071,21 +1116,23 @@ impl IndexDb {
         max_messages: usize,
     ) -> Result<Vec<MessageRecord>, String> {
         let clamped = max_messages.clamp(1, 50);
-        let mut sql = String::from(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json
+        let mut inner = String::from(
+            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived
              FROM messages
              WHERE thread_id = ?1",
         );
         if !allow_private {
-            sql.push_str(" AND sensitivity != 'private_local'");
+            inner.push_str(" AND sensitivity != 'private_local'");
         }
-        sql.push_str(" ORDER BY sent_at ASC LIMIT ?2");
+        inner.push_str(" ORDER BY sent_at DESC LIMIT ?2");
+        let sql = format!("SELECT * FROM ({inner}) ORDER BY sent_at ASC");
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![thread_id, clamped as i64], |row| {
                 let rec_raw: String = row.get(5)?;
                 let att_raw: String = row.get(10)?;
+                let archived_int: i64 = row.get(11)?;
                 Ok(MessageRecord {
                     id: row.get(0)?,
                     connector: row.get(1)?,
@@ -1098,10 +1145,20 @@ impl IndexDb {
                     sensitivity: row.get(8)?,
                     body_text: redact_secrets(&row.get::<_, String>(9)?),
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
+                    archived: archived_int != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn set_thread_archived(&self, thread_id: &str, archived: bool) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE messages SET archived = ?1 WHERE thread_id = ?2 AND archived != ?1",
+                params![if archived { 1 } else { 0 }, thread_id],
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_message_header_for_reply(
@@ -1611,7 +1668,7 @@ impl IndexDb {
 
         let mut vec_sql = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.embedding
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.embedding, m.archived
              FROM messages m WHERE m.embedding IS NOT NULL",
         );
         let mut bind: Vec<Value> = Vec::new();
@@ -1638,12 +1695,13 @@ impl IndexDb {
                 let body: String = row.get(8)?;
                 let att_raw: String = row.get(9)?;
                 let blob: Vec<u8> = row.get(10)?;
-                Ok((id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob))
+                let archived_int: i64 = row.get(11)?;
+                Ok((id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob, archived_int != 0))
             })
             .map_err(|e| e.to_string())?;
 
         for row_res in rows {
-            let (id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob) =
+            let (id, conn, folder, thread_id, sender, subject, sent_at, sensitivity, body, att_raw, blob, archived) =
                 row_res.map_err(|e| e.to_string())?;
             let emb = decode_f32_blob(&blob);
             let sim = cosine_similarity(q_vec, &emb);
@@ -1662,6 +1720,7 @@ impl IndexDb {
                     snippet: center_snippet(&redact_secrets(&body), &terms, 600),
                     attachments,
                     score: sim as f64,
+                    archived,
                 });
             }
         }
@@ -2149,6 +2208,7 @@ mod tests {
                 sensitivity: Sensitivity::Workspace,
                 body_text: "Updated pro-api rate is $68/month starting December.".into(),
                 attachments: vec!["proposal.pdf".into()],
+                archived: false,
             },
             MessageInput {
                 id: "email:Sent:2".into(),
@@ -2162,6 +2222,7 @@ mod tests {
                 sensitivity: Sensitivity::PrivateLocal,
                 body_text: "Private internal approval note with secret Bearer supersecrettoken999.".into(),
                 attachments: vec![],
+                archived: false,
             },
         ])
         .unwrap();
@@ -2248,6 +2309,7 @@ mod tests {
             sensitivity: Sensitivity::Workspace,
             body_text: "Unsubscribe from these emails at any time.".into(),
             attachments: vec![],
+            archived: false,
         }])
         .unwrap();
         let zero_match = db
@@ -2392,6 +2454,7 @@ mod tests {
                     sensitivity: Sensitivity::PrivateLocal,
                     body_text: "Confidential historical archive payload".into(),
                     attachments: vec![],
+                    archived: true,
                 }])
                 .unwrap();
         }
@@ -2404,10 +2467,49 @@ mod tests {
             .search_messages("Confidential", Some("whatsapp"), None, None, true, 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
+        assert!(hits[0].archived);
         drop(enc);
 
         // Wrong key or no key must fail to unlock the database
         assert!(IndexDb::open_with_key(&db_file, Some(TEST_KEY_B)).is_err());
         assert!(IndexDb::open_with_key(&db_file, None).is_err());
+    }
+
+    #[test]
+    fn get_thread_returns_latest_messages_and_archived_flag() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("threads.db");
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+
+        let batch: Vec<MessageInput> = (1..=60)
+            .map(|i| MessageInput {
+                id: format!("whatsapp:123@s.whatsapp.net:M{i}"),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Friend".into(),
+                thread_id: "wa:123@s.whatsapp.net".into(),
+                sender: "Friend".into(),
+                recipients: vec!["123@s.whatsapp.net".into()],
+                subject: String::new(),
+                sent_at: 1_700_000_000 + i,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: format!("Message #{i}"),
+                attachments: vec![],
+                archived: false,
+            })
+            .collect();
+        db.upsert_messages_batch(&batch).unwrap();
+
+        let latest = db.get_thread("wa:123@s.whatsapp.net", true, 20).unwrap();
+        assert_eq!(latest.len(), 20);
+        assert_eq!(latest.first().unwrap().body_text, "Message #41");
+        assert_eq!(latest.last().unwrap().body_text, "Message #60");
+
+        db.set_thread_archived("wa:123@s.whatsapp.net", true).unwrap();
+        let recent = db
+            .search_messages("", Some("whatsapp"), None, None, true, 10)
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].archived);
+        assert_eq!(recent[0].snippet, "Message #60");
     }
 }

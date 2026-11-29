@@ -293,6 +293,12 @@ fn parse_raw_email(
         .map(|id| format!("email:{account_name}:{id}"))
         .unwrap_or_else(|| format!("email:{account_name}:{folder}:{uid}"));
 
+    let lower_folder = folder.trim().to_ascii_lowercase();
+    let is_archived = lower_folder == "archive"
+        || lower_folder == "archives"
+        || lower_folder.ends_with("/archive")
+        || lower_folder == "[gmail]/all mail";
+
     Some(MessageInput {
         id: canonical_id,
         connector: "email".into(),
@@ -305,6 +311,7 @@ fn parse_raw_email(
         sensitivity: cfg.sensitivity,
         body_text,
         attachments,
+        archived: is_archived,
     })
 }
 

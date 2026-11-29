@@ -28,9 +28,28 @@ const WA_MAX_QUOTED_CHARS: usize = 100;
 struct WaNameCache {
     chat_names: HashMap<String, String>,
     push_names: HashMap<String, String>,
+    archived_chats: HashMap<String, bool>,
 }
 
 impl WaNameCache {
+    fn record_archived(&mut self, jid: &str, archived: bool) {
+        if jid.is_empty() {
+            return;
+        }
+        self.archived_chats.insert(jid.to_string(), archived);
+        let short = short_jid(jid);
+        if !short.is_empty() && !jid.ends_with("@g.us") {
+            self.archived_chats.insert(short, archived);
+        }
+    }
+
+    fn is_archived(&self, jid: &str) -> bool {
+        self.archived_chats
+            .get(jid)
+            .or_else(|| self.archived_chats.get(&short_jid(jid)))
+            .copied()
+            .unwrap_or(false)
+    }
     fn record_chat(&mut self, jid: &str, name: &str) {
         let trimmed = name.trim();
         if jid.is_empty() || trimmed.is_empty() {
@@ -303,7 +322,7 @@ pub fn build_wa_message_input(
     info: &MessageInfo,
     cfg: &WhatsAppConnectorConfig,
 ) -> Option<MessageInput> {
-    build_wa_message_input_resolved(msg, info, cfg, None, None)
+    build_wa_message_input_resolved(msg, info, cfg, None, None, false)
 }
 
 fn build_wa_message_input_resolved(
@@ -312,6 +331,7 @@ fn build_wa_message_input_resolved(
     cfg: &WhatsAppConnectorConfig,
     resolved_chat_name: Option<&str>,
     resolved_sender_name: Option<&str>,
+    archived: bool,
 ) -> Option<MessageInput> {
     if info.source.chat.is_status_broadcast() || info.source.chat.is_newsletter() {
         return None;
@@ -353,6 +373,7 @@ fn build_wa_message_input_resolved(
         sensitivity: cfg.sensitivity,
         body_text: redact_secrets(&body),
         attachments,
+        archived,
     })
 }
 
@@ -442,6 +463,7 @@ fn build_wa_history_message_input(
         sensitivity: cfg.sensitivity,
         body_text: redact_secrets(&body),
         attachments,
+        archived: conv.archived.unwrap_or(false),
     })
 }
 
@@ -558,24 +580,50 @@ async fn handle_wa_event(
                 cache.invalidate_chat(&g.group_jid.to_string());
             }
         }
+        Event::ArchiveUpdate(upd) => {
+            let archived = upd.action.archived.unwrap_or(false);
+            let jid_str = upd.jid.to_string();
+            if let Ok(mut cache) = ctx.names.write() {
+                cache.record_archived(&jid_str, archived);
+            }
+            if let Ok(db) = ctx.db.lock() {
+                let _ = db.set_thread_archived(&format!("wa:{jid_str}"), archived);
+            }
+        }
         Event::Messages(_) => {
             let mut batch = Vec::new();
             for inbound in event.messages() {
                 let (chat_name, sender_name) =
                     resolve_chat_and_sender_names(&client, &ctx.names, &inbound.info).await;
+                let chat_jid_str = inbound.info.source.chat.to_string();
+                let is_archived = ctx
+                    .names
+                    .read()
+                    .ok()
+                    .is_some_and(|c| c.is_archived(&chat_jid_str));
                 if let Some(input) = build_wa_message_input_resolved(
                     &inbound.message,
                     &inbound.info,
                     &ctx.cfg,
                     chat_name.as_deref(),
                     sender_name.as_deref(),
+                    is_archived,
                 ) {
+                    if let (false, Some(label)) = (
+                        inbound.info.source.is_from_me,
+                        chat_name.as_deref().or(sender_name.as_deref()),
+                    ) {
+                        if let Ok(db) = ctx.db.lock() {
+                            let _ = db.update_whatsapp_chat_label(&chat_jid_str, label);
+                        }
+                    }
                     batch.push(input);
                 }
             }
             let written = upsert_wa_batches(&ctx.db, batch);
             if written > 0 {
                 ctx.ingested_count.fetch_add(written, Ordering::Relaxed);
+                eprintln!("[omafind] Synced {written} live WhatsApp message(s).");
                 ctx.activity.notify_waiters();
             }
         }
@@ -598,6 +646,9 @@ async fn handle_wa_event(
                     }
                 }
                 for c in &conversations {
+                    if let Some(arch) = c.archived {
+                        cache.record_archived(&c.id, arch);
+                    }
                     if let Some(label) = c
                         .name
                         .as_deref()
@@ -615,20 +666,48 @@ async fn handle_wa_event(
                         if let Some(old_jid) = c.old_jid.as_deref() {
                             cache.record_chat(old_jid, label);
                         }
+                    } else if !c.id.ends_with("@g.us") {
+                        // Seed 1:1 DM label from any incoming message push_name when chat name is absent
+                        let inferred = c.messages.iter().rev().find_map(|hm| {
+                            let wm = hm.message.as_option()?;
+                            if wm.key.as_option()?.from_me.unwrap_or(false) {
+                                return None;
+                            }
+                            wm.push_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                        if let Some(name) = inferred {
+                            cache.record_chat(&c.id, name);
+                            if let Some(pn) = c.pn_jid.as_deref() {
+                                cache.record_chat(pn, name);
+                            }
+                        }
                     }
                 }
             }
 
             if let Ok(db_guard) = ctx.db.lock() {
+                let cache_guard = ctx.names.read().ok();
                 for c in &conversations {
-                    if let Some(label) = c
+                    if let Some(arch) = c.archived {
+                        let _ = db_guard.set_thread_archived(&format!("wa:{}", c.id), arch);
+                    }
+                    let label_opt = c
                         .name
                         .as_deref()
                         .or(c.display_name.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    {
-                        let _ = db_guard.update_whatsapp_chat_label(&c.id, label);
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            cache_guard
+                                .as_ref()
+                                .and_then(|cg| cg.chat_name(&c.id).or_else(|| cg.sender_name(&c.id, c.pn_jid.as_deref())))
+                        });
+                    if let Some(label) = label_opt {
+                        let _ = db_guard.update_whatsapp_chat_label(&c.id, &label);
                     }
                 }
             }
@@ -668,6 +747,7 @@ async fn handle_wa_event(
 const INGEST_EVENT_KINDS: &[EventKind] = &[
     EventKind::Messages,
     EventKind::HistorySync,
+    EventKind::ArchiveUpdate,
     EventKind::ContactUpdate,
     EventKind::PushNameUpdate,
     EventKind::GroupUpdate,
@@ -1023,6 +1103,7 @@ mod tests {
         let conv = wa::Conversation {
             id: "120363001234@g.us".into(),
             name: Some("Engineering Team".into()),
+            archived: Some(true),
             ..Default::default()
         };
         let recent = wa::WebMessageInfo {
@@ -1060,6 +1141,7 @@ mod tests {
         assert_eq!(mapped.id, "whatsapp:120363001234@g.us:HIST_1");
         assert_eq!(mapped.chat_or_folder, "Engineering Team");
         assert_eq!(mapped.sender, "Maya (15559876543)");
+        assert!(mapped.archived);
         assert!(mapped.body_text.contains("Deploy window moved to Friday"));
 
         assert!(build_wa_history_message_input(&conv, &stale, &cfg, cutoff, &cache).is_none());
