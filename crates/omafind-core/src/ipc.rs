@@ -1,7 +1,7 @@
 use crate::config::{
     ensure_secure_dir, ensure_secure_file, home_dir, state_dir, PolicyMatcher, Sensitivity,
 };
-use crate::db::{DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord};
+use crate::db::{ArtifactHit, DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord};
 use crate::extract::extract_document_text;
 use crate::ollama::OllamaHealth;
 use crate::redact::{redact_secrets, wrap_untrusted};
@@ -77,6 +77,19 @@ pub enum DaemonRequest {
         cc: Vec<String>,
         subject: String,
         body: String,
+        #[serde(default)]
+        attachments: Option<Vec<String>>,
+    },
+    UpsertArtifact {
+        id: String,
+        kind: String,
+        title: String,
+        body_text: String,
+        updated_at: i64,
+        sensitivity: Option<String>,
+    },
+    DeleteArtifact {
+        id: String,
     },
     ListDrafts {
         include_closed: bool,
@@ -141,6 +154,8 @@ pub struct UnifiedQueryPayload {
     pub docs: Vec<DocumentHit>,
     pub messages: Vec<MessageHit>,
     pub drafts: Vec<DraftRecord>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactHit>,
     pub max_sensitivity: String,
     pub ollama: OllamaHealth,
 }

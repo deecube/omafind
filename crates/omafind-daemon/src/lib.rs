@@ -214,6 +214,7 @@ pub fn full_scan(state: &DaemonState) -> Result<ReindexSummary, String> {
     }
 
     removed += db.prune_missing(&live_paths)?;
+    sync_vicinae_chat_artifacts(&db);
 
     Ok(ReindexSummary {
         indexed,
@@ -222,6 +223,60 @@ pub fn full_scan(state: &DaemonState) -> Result<ReindexSummary, String> {
         messages_cleaned: 0,
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+fn sync_vicinae_chat_artifacts(db: &IndexDb) {
+    let candidates = [
+        expand_home("~/.local/share/vicinae/support/ai-web-search/chats.json"),
+        expand_home("~/.local/share/vicinae/support/@deecube/ai-web-search/chats.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(threads) = val.get("threads").and_then(|t| t.as_array()) else {
+            continue;
+        };
+        for th in threads {
+            let Some(id) = th.get("id").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            let title = th
+                .get("title")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Untitled Chat");
+            let updated_ms = th.get("updatedAt").and_then(|n| n.as_i64()).unwrap_or(0);
+            let updated_sec = updated_ms / 1000;
+            let Some(turns) = th.get("turns").and_then(|t| t.as_array()) else {
+                continue;
+            };
+            let mut body_parts = Vec::new();
+            for turn in turns {
+                if let Some(q) = turn.get("query").and_then(|s| s.as_str()) {
+                    body_parts.push(q.trim().to_string());
+                }
+                if let Some(a) = turn.get("answer").and_then(|s| s.as_str()) {
+                    if !a.trim().is_empty() {
+                        body_parts.push(a.trim().to_string());
+                    }
+                }
+            }
+            if body_parts.is_empty() {
+                continue;
+            }
+            let _ = db.upsert_artifact(
+                &format!("chat:{id}"),
+                "chat",
+                title,
+                &body_parts.join("\n\n"),
+                updated_sec,
+                Sensitivity::Workspace,
+            );
+        }
+    }
 }
 
 pub fn full_scan_with_options(state: &DaemonState, include_messages: bool) -> Result<ReindexSummary, String> {
@@ -352,6 +407,29 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
         }
     }
 
+    let pending_artifacts = {
+        let Ok(db) = state.db.lock() else { return embedded_any };
+        db.list_artifacts_missing_embeddings(24).unwrap_or_default()
+    };
+    if !pending_artifacts.is_empty() {
+        let texts: Vec<String> = pending_artifacts
+            .iter()
+            .map(|(_, t)| t.chars().take(2000).collect())
+            .collect();
+        if let Ok(vecs) = state
+            .ollama
+            .embed_batch(&state.config.ollama.embed_model, &texts)
+            .await
+        {
+            embedded_any = embedded_any || !vecs.is_empty();
+            if let Ok(db) = state.db.lock() {
+                for ((id, _), vec) in pending_artifacts.into_iter().zip(vecs) {
+                    let _ = db.set_artifact_embedding(&id, &encode_f32_blob(&vec));
+                }
+            }
+        }
+    }
+
     embedded_any
 }
 
@@ -368,7 +446,7 @@ async fn handle_unified_query(
         embed_query_if_ready(state, &intent.embed_text, &health).await
     };
 
-    let (docs, messages, drafts) = {
+    let (docs, messages, drafts, artifacts) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let docs = if intent.include_docs {
             db.search_documents_hybrid(
@@ -396,7 +474,12 @@ async fn handle_unified_query(
             )?
         };
         let drafts = db.list_drafts(false)?;
-        (docs, messages, drafts)
+        let artifacts = if query.trim().is_empty() {
+            Vec::new()
+        } else {
+            db.search_artifacts_hybrid(query, q_vec.as_deref(), limit.clamp(1, 15))?
+        };
+        (docs, messages, drafts, artifacts)
     };
 
     let mut max_sens = Sensitivity::Public;
@@ -412,11 +495,18 @@ async fn handle_unified_query(
             max_sens = s;
         }
     }
+    for a in &artifacts {
+        let s = Sensitivity::from_str_loose(&a.sensitivity);
+        if s > max_sens {
+            max_sens = s;
+        }
+    }
 
     Ok(UnifiedQueryPayload {
         docs,
         messages,
         drafts,
+        artifacts,
         max_sensitivity: max_sens.as_str().to_string(),
         ollama: health,
     })
@@ -1017,9 +1107,65 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             cc,
             subject,
             body,
-        }) => match state.db.lock() {
-            Ok(db) => match db.update_draft(&draft_id, &to, &cc, &subject, &body) {
-                Ok(draft) => DaemonResponse::DraftUpdated { draft },
+            attachments,
+        }) => {
+            let safe_atts = match attachments {
+                Some(ref raw) => match validate_attachment_paths(
+                    &state.policy,
+                    raw,
+                    state.config.indexer.max_file_size_mb,
+                ) {
+                    Ok(valid) => Ok(Some(valid)),
+                    Err(msg) => Err(msg),
+                },
+                None => Ok(None),
+            };
+            match safe_atts {
+                Ok(validated) => match state.db.lock() {
+                    Ok(db) => match db.update_draft(
+                        &draft_id,
+                        &to,
+                        &cc,
+                        &subject,
+                        &body,
+                        validated.as_deref(),
+                    ) {
+                        Ok(draft) => DaemonResponse::DraftUpdated { draft },
+                        Err(message) => DaemonResponse::Error { message },
+                    },
+                    Err(e) => DaemonResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                Err(message) => DaemonResponse::Error { message },
+            }
+        }
+        Ok(DaemonRequest::UpsertArtifact {
+            id,
+            kind,
+            title,
+            body_text,
+            updated_at,
+            sensitivity,
+        }) => {
+            let sens = sensitivity
+                .as_deref()
+                .map(Sensitivity::from_str_loose)
+                .unwrap_or(Sensitivity::Workspace);
+            match state.db.lock() {
+                Ok(db) => match db.upsert_artifact(&id, &kind, &title, &body_text, updated_at, sens)
+                {
+                    Ok(()) => DaemonResponse::Ok,
+                    Err(message) => DaemonResponse::Error { message },
+                },
+                Err(e) => DaemonResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        Ok(DaemonRequest::DeleteArtifact { id }) => match state.db.lock() {
+            Ok(db) => match db.delete_artifact(&id) {
+                Ok(_) => DaemonResponse::Ok,
                 Err(message) => DaemonResponse::Error { message },
             },
             Err(e) => DaemonResponse::Error {

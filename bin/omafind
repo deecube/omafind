@@ -166,6 +166,21 @@ current = load_jsonc(target_path)
 overlay = json.loads(overlay_path.read_text())
 overlay.setdefault("font", {}).setdefault("normal", {})["family"] = font_family
 
+# Size launcher_window proportionally to active display (~54% logical width, 1.6:1 ratio)
+try:
+    import subprocess
+    mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL))
+    focused = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+    if focused:
+        scale = float(focused.get("scale") or 1.0)
+        logical_w = float(focused.get("width", 1920)) / max(scale, 0.5)
+        logical_h = float(focused.get("height", 1080)) / max(scale, 0.5)
+        win_w = int(max(920, min(1160, round(logical_w * 0.54))))
+        win_h = int(max(580, min(round(logical_h * 0.62), round(win_w / 1.6))))
+        overlay.setdefault("launcher_window", {})["size"] = {"width": win_w, "height": win_h}
+except Exception:
+    pass
+
 existing_fallbacks = current.get("fallbacks")
 if isinstance(existing_fallbacks, list) and existing_fallbacks:
     merged_fallbacks = list(existing_fallbacks)

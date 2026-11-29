@@ -215,6 +215,7 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                     whatsapp_count: 0,
                     pending_drafts_count: 0,
                     embedded_chunks_count: 0,
+                    artifact_count: 0,
                     db_size_bytes: 0,
                 }
             };

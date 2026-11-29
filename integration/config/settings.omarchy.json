@@ -15,6 +15,10 @@
     }
   },
   "launcher_window": {
+    "size": {
+      "width": 1040,
+      "height": 660
+    },
     "opacity": 0.95,
     "material": "none",
     "blur": {
