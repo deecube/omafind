@@ -19,7 +19,10 @@ pub enum DaemonRequest {
     Ping,
     Status,
     OllamaStatus,
-    Reindex,
+    Reindex {
+        #[serde(default)]
+        include_messages: bool,
+    },
     SyncEmail,
     UnifiedQuery {
         query: String,
@@ -90,6 +93,8 @@ pub struct ReindexSummary {
     pub indexed: usize,
     pub skipped: usize,
     pub removed: usize,
+    #[serde(default)]
+    pub messages_cleaned: usize,
     pub duration_ms: u64,
 }
 

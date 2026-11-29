@@ -219,8 +219,18 @@ pub fn full_scan(state: &DaemonState) -> Result<ReindexSummary, String> {
         indexed,
         skipped,
         removed,
+        messages_cleaned: 0,
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+pub fn full_scan_with_options(state: &DaemonState, include_messages: bool) -> Result<ReindexSummary, String> {
+    let mut summary = full_scan(state)?;
+    if include_messages {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        summary.messages_cleaned = db.resanitize_messages()?;
+    }
+    Ok(summary)
 }
 
 async fn ollama_health(state: &DaemonState) -> OllamaHealth {
@@ -289,16 +299,17 @@ fn parse_unified_query_intent(query: &str) -> QueryIntent {
     }
 }
 
-async fn run_background_embeddings(state: &DaemonState) {
+async fn run_background_embeddings(state: &DaemonState) -> bool {
     let health = ollama_health(state).await;
     if !health.reachable || !health.has_embed_model {
-        return;
+        return false;
     }
 
     let pending_chunks = {
-        let Ok(db) = state.db.lock() else { return };
+        let Ok(db) = state.db.lock() else { return false };
         db.list_chunks_missing_embeddings(24).unwrap_or_default()
     };
+    let mut embedded_any = false;
     if !pending_chunks.is_empty() {
         let texts: Vec<String> = pending_chunks
             .iter()
@@ -309,6 +320,7 @@ async fn run_background_embeddings(state: &DaemonState) {
             .embed_batch(&state.config.ollama.embed_model, &texts)
             .await
         {
+            embedded_any = !vecs.is_empty();
             if let Ok(db) = state.db.lock() {
                 for ((id, _), vec) in pending_chunks.into_iter().zip(vecs) {
                     let _ = db.set_chunk_embedding(id, &encode_f32_blob(&vec));
@@ -318,7 +330,7 @@ async fn run_background_embeddings(state: &DaemonState) {
     }
 
     let pending_msgs = {
-        let Ok(db) = state.db.lock() else { return };
+        let Ok(db) = state.db.lock() else { return embedded_any };
         db.list_messages_missing_embeddings(24).unwrap_or_default()
     };
     if !pending_msgs.is_empty() {
@@ -331,6 +343,7 @@ async fn run_background_embeddings(state: &DaemonState) {
             .embed_batch(&state.config.ollama.embed_model, &texts)
             .await
         {
+            embedded_any = embedded_any || !vecs.is_empty();
             if let Ok(db) = state.db.lock() {
                 for ((id, _), vec) in pending_msgs.into_iter().zip(vecs) {
                     let _ = db.set_message_embedding(&id, &encode_f32_blob(&vec));
@@ -338,6 +351,8 @@ async fn run_background_embeddings(state: &DaemonState) {
             }
         }
     }
+
+    embedded_any
 }
 
 async fn handle_unified_query(
@@ -792,9 +807,9 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                 },
             }
         }
-        Ok(DaemonRequest::Reindex) => {
+        Ok(DaemonRequest::Reindex { include_messages }) => {
             let st = Arc::clone(&state);
-            match tokio::task::spawn_blocking(move || full_scan(&st)).await {
+            match tokio::task::spawn_blocking(move || full_scan_with_options(&st, include_messages)).await {
                 Ok(Ok(summary)) => DaemonResponse::Reindexed(summary),
                 Ok(Err(message)) => DaemonResponse::Error { message },
                 Err(e) => DaemonResponse::Error {
@@ -1061,15 +1076,15 @@ pub async fn run_daemon(
         });
     }
 
-    // Async background Ollama dense-vector embedder (only runs when Ollama + embed model ready)
+    // Async background Ollama dense-vector embedder (adaptive 10s while catching up, 60s when idle)
     if state.config.ollama.enabled {
         let emb_state = Arc::clone(&state);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            let mut ticker = tokio::time::interval(Duration::from_secs(45));
             loop {
-                ticker.tick().await;
-                run_background_embeddings(&emb_state).await;
+                let had_backlog = run_background_embeddings(&emb_state).await;
+                let next_secs = if had_backlog { 10 } else { 60 };
+                tokio::time::sleep(Duration::from_secs(next_secs)).await;
             }
         });
     }

@@ -146,7 +146,8 @@ const SEARCH_STOPWORDS: &[&str] = &[
     "who", "how", "email", "emails", "mail", "inbox", "sent", "message", "messages", "whatsapp",
     "wa", "chat", "chats", "file", "files", "document", "documents", "doc", "docs", "note",
     "notes", "please", "tell", "can", "you", "could", "would", "this", "that", "these", "those",
-    "into", "onto", "between", "all", "everything", "anything",
+    "into", "onto", "between", "all", "everything", "anything", "compare", "vs", "versus",
+    "difference", "discrepancy",
 ];
 
 /// Extract meaningful non-stopword search terms from natural-language user queries.
@@ -486,28 +487,48 @@ impl IndexDb {
             return self.recent_documents(path_prefix, file_types, allow_private, clamped_limit);
         };
 
-        let mut hits = self.run_doc_fts_query(
+        let terms = extract_search_terms(query);
+        let mut by_path: HashMap<String, DocumentHit> = HashMap::new();
+        for mut hit in self.run_doc_fts_query(
             &strict_match,
             path_prefix,
             file_types,
             allow_private,
             clamped_limit,
-        )?;
+        )? {
+            hit.score += 1.0;
+            by_path.insert(hit.path.clone(), hit);
+        }
 
-        if hits.is_empty() {
+        if by_path.len() < clamped_limit {
             if let Some(broad_match) = build_fts_match(query, true) {
                 if broad_match != strict_match {
-                    hits = self.run_doc_fts_query(
+                    for hit in self.run_doc_fts_query(
                         &broad_match,
                         path_prefix,
                         file_types,
                         allow_private,
-                        clamped_limit,
-                    )?;
+                        clamped_limit * 2,
+                    )? {
+                        by_path.entry(hit.path.clone()).or_insert(hit);
+                    }
                 }
             }
         }
 
+        let mut hits: Vec<DocumentHit> = by_path
+            .into_values()
+            .map(|mut h| {
+                let lower_title = h.title.to_ascii_lowercase();
+                let title_matches = terms.iter().filter(|t| lower_title.contains(t.as_str())).count();
+                if title_matches >= 2 {
+                    h.score += (title_matches as f64) * 3.0;
+                }
+                h
+            })
+            .collect();
+        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        hits.truncate(clamped_limit);
         Ok(hits)
     }
 
@@ -556,8 +577,7 @@ impl IndexDb {
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<DocumentHit>, String> {
-        let mut seen_paths = HashSet::new();
-        let mut deduped = Vec::new();
+        let mut by_path: HashMap<String, DocumentHit> = HashMap::new();
 
         let mut chunk_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line,
@@ -596,12 +616,7 @@ impl IndexDb {
 
         for hit_res in rows {
             let hit = hit_res.map_err(|e| e.to_string())?;
-            if seen_paths.insert(hit.path.clone()) {
-                deduped.push(hit);
-                if deduped.len() >= limit {
-                    return Ok(deduped);
-                }
-            }
+            by_path.entry(hit.path.clone()).or_insert(hit);
         }
 
         let mut title_sql = String::from(
@@ -616,7 +631,7 @@ impl IndexDb {
         let mut tbind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
         append_doc_filters(&mut title_sql, &mut tbind, path_prefix, file_types, allow_private);
         title_sql.push_str(" ORDER BY rank ASC LIMIT ?");
-        tbind.push(Value::Integer(limit as i64));
+        tbind.push(Value::Integer((limit * 2) as i64));
 
         let mut tstmt = self.conn.prepare(&title_sql).map_err(|e| e.to_string())?;
         let trows = tstmt
@@ -631,22 +646,79 @@ impl IndexDb {
                     start_line: row.get::<_, i64>(4)? as usize,
                     end_line: row.get::<_, i64>(5)? as usize,
                     snippet: trim_snippet(&redact_secrets(&first_chunk), 600),
-                    score: (-bm25_rank).max(0.01),
+                    score: (-bm25_rank).max(0.05) + 3.0,
                 })
             })
             .map_err(|e| e.to_string())?;
 
         for hit_res in trows {
             let hit = hit_res.map_err(|e| e.to_string())?;
-            if seen_paths.insert(hit.path.clone()) {
-                deduped.push(hit);
-                if deduped.len() >= limit {
-                    break;
-                }
-            }
+            by_path
+                .entry(hit.path.clone())
+                .and_modify(|existing| {
+                    existing.score = existing.score.max(hit.score) + 3.0;
+                })
+                .or_insert(hit);
         }
 
-        Ok(deduped)
+        let mut ranked: Vec<DocumentHit> = by_path.into_values().collect();
+        ranked.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(limit);
+        Ok(ranked)
+    }
+
+    /// Re-scrubs previously indexed message headers and bodies to strip newly filtered
+    /// HTML filler characters and rebuilds `messages_fts` if any rows changed.
+    pub fn resanitize_messages(&mut self) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, sender, subject, body_text FROM messages")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut dirty = Vec::new();
+        for row_res in rows {
+            let (id, sender, subject, body) = row_res.map_err(|e| e.to_string())?;
+            let clean_sender = redact_secrets(&sender);
+            let clean_subject = redact_secrets(&subject);
+            let clean_body = redact_secrets(&body)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if clean_sender != sender || clean_subject != subject || clean_body != body {
+                dirty.push((id, clean_sender, clean_subject, clean_body));
+            }
+        }
+        drop(stmt);
+
+        if dirty.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut upd = tx
+                .prepare("UPDATE messages SET sender = ?1, subject = ?2, body_text = ?3 WHERE id = ?4")
+                .map_err(|e| e.to_string())?;
+            for (id, s, subj, b) in &dirty {
+                upd.execute(params![s, subj, b, id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(dirty.len())
     }
 
     // -------------------------------------------------------------------------
@@ -1633,5 +1705,83 @@ mod tests {
             .unwrap();
         assert_eq!(alex_nl.len(), 1);
         assert_eq!(alex_nl[0].id, "email:INBOX:1");
+    }
+
+    #[test]
+    fn title_boost_and_message_resanitize_work() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let mut db = IndexDb::open(&db_file).unwrap();
+
+        db.upsert_document(
+            "/home/user/Documents/meeting_action_items.txt",
+            "text",
+            Sensitivity::Workspace,
+            "meeting_action_items.txt",
+            100,
+            200,
+            "h1",
+            &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 3,
+                text: "Compare cloud_pricing_2026.csv with q4_vendor_proposal.pdf asap.".into(),
+            }],
+        )
+        .unwrap();
+        db.upsert_document(
+            "/home/user/Documents/cloud_pricing_2026.csv",
+            "text",
+            Sensitivity::Workspace,
+            "cloud_pricing_2026.csv",
+            100,
+            150,
+            "h2",
+            &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 2,
+                text: "plan,monthly_usd\npro-api,72.00".into(),
+            }],
+        )
+        .unwrap();
+        db.upsert_document(
+            "/home/user/Documents/q4_vendor_proposal.pdf",
+            "pdf",
+            Sensitivity::Workspace,
+            "q4_vendor_proposal.pdf",
+            100,
+            180,
+            "h3",
+            &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 2,
+                text: "Proposed pro-api rate $68.00/month.".into(),
+            }],
+        )
+        .unwrap();
+
+        let hits = db
+            .search_documents("compare cloud_pricing_2026.csv with q4_vendor_proposal.pdf", None, None, true, 3)
+            .unwrap();
+        let top2: Vec<&str> = hits.iter().take(2).map(|h| h.title.as_str()).collect();
+        assert!(top2.contains(&"cloud_pricing_2026.csv"), "top2={top2:?}");
+        assert!(top2.contains(&"q4_vendor_proposal.pdf"), "top2={top2:?}");
+
+        db.conn
+            .execute(
+                "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json)
+                 VALUES ('raw:1', 'email', 'INBOX', 't1', 'Sender', '[]', 'Subj', 1000, 'private_local', ?1, '[]')",
+                params!["Hello\u{034f}\u{200c} world\n\n\nSecond line"],
+            )
+            .unwrap();
+        let cleaned = db.resanitize_messages().unwrap();
+        assert_eq!(cleaned, 1);
+        let body: String = db
+            .conn
+            .query_row("SELECT body_text FROM messages WHERE id = 'raw:1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "Hello world\nSecond line");
     }
 }

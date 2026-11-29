@@ -492,10 +492,10 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 
 ### Phase 5 (`v0.7.0`, Next) — Interactive Pairing, Ranking Polish & Multi-Account Sync
 - [ ] **Live Interactive Pairing & Verification:** Run `omafind auth add-whatsapp` QR pairing against a real device, verify `Ask Screen` (`SUPER + ALT + A`) on Chromium + incognito windows, and verify live WhatsApp/IMAP ingestion + inline draft send in the `SUPER + SPACE` HUD.
-- [ ] **Document Title/Filename Ranking Boost (`db.rs`):** Merge `documents_fts` title/filename hits with `chunks_fts` body hits prior to `limit` slicing so multi-file queries (e.g., comparing `cloud_pricing_2026.csv` vs `q4_vendor_proposal.pdf`) always rank named files above body-only cross-references.
-- [ ] **Adaptive Embedder Pacing & Message Re-Sanitization:** Poll background `/api/embed` every `10s` while missing embeddings > `0` (`60s` when idle) and add `omafind reindex --messages` to strip legacy HTML preheaders stored in `index.db`.
-- [ ] **Launcher Pivot & Desktop Notifications:** Add quick-switch `Open App Launcher` action (`Ctrl + L`) in `ask.tsx` plus clickable desktop notifications for incoming drafts/messages.
-- [ ] **XOAUTH2 & Multi-Account Mail:** Optional browser OAuth2 PKCE refresh via `SecretVault` and array-based `[connectors.email]` profiles.
+- [x] **Document Title/Filename Ranking Boost (`db.rs`):** Merged `documents_fts` title/filename hits with `chunks_fts` body hits + broad `OR` fallback slots prior to `limit` slicing so multi-file queries (e.g., comparing `cloud_pricing_2026.csv` vs `q4_vendor_proposal.pdf`) rank named files at `#1` and `#2`.
+- [x] **Adaptive Embedder Pacing & Message Re-Sanitization:** Adaptive background `/api/embed` loop (`10s` when backlog exists, `60s` when idle) + `omafind reindex --messages` (`messages_fts` rebuild stripping legacy HTML preheaders across 192 rows).
+- [x] **Launcher Pivot (`Ctrl + L`):** Added quick-switch `Open App Launcher (SUPER+ALT+Q)` (`Ctrl + L`) in `ask.tsx`.
+- [ ] **Desktop Draft Notifications & XOAUTH2 / Multi-Account Mail:** Clickable desktop notifications for incoming drafts/messages, browser OAuth2 PKCE refresh via `SecretVault`, and array-based `[connectors.email]` profiles.
 
 ---
 

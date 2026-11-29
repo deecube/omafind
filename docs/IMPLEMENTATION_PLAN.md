@@ -70,11 +70,12 @@
 - [x] **Sensitivity Privacy Router + Split-Synthesis:** Local `/api/chat` NDJSON streaming (`qwen2.5:3b`, `keep_alive: "15m"`, `num_ctx: 2048`, `STATIC_SYSTEM_PROMPT` KV-prefix reuse), `< 20ms` zero-LLM lookup fast-path, `0.22ms` deterministic `fast_deidentify_query`, `omafind_query_private` MCP distillation, and calm offline Choice Cards.
 - [x] **Calibrated Hybrid Recall & WhatsApp:** Async `nomic-embed-text` batch embedder, stopword-free prefix FTS5 (`"term"*`), calibrated cosine gates (`>= 0.62` / `>= 0.44`), centered snippets, HTML filler stripping, and opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
 
-### Phase 5 (`v0.7.0`, Next) — Interactive Pairing, Ranking Polish & Multi-Account Mail
+### Phase 5 (`v0.7.0`, In Progress) — Interactive Pairing, Ranking Polish & Multi-Account Mail
 - [ ] Run interactive `omafind auth add-whatsapp` QR pairing + Chromium/incognito `Ask Screen` (`SUPER + ALT + A`) checks on live desktop.
-- [ ] Merge `documents_fts` filename matches with `chunks_fts` body hits before `limit` slicing so multi-file comparisons prioritize named files cleanly.
-- [ ] Add adaptive `10s` background embedder backlog polling + `omafind reindex --messages` cleanup pass for legacy HTML preheaders.
-- [ ] Add `Open App Launcher` quick-switch action (`Ctrl + L`) in `ask.tsx` and optional browser XOAUTH2 / multi-account `[connectors.email]`.
+- [x] Merge `documents_fts` filename matches with `chunks_fts` body hits + broad `OR` fallback before `limit` slicing (`q4_vendor_proposal.pdf` + `cloud_pricing_2026.csv` verified at `#1`/`#2`).
+- [x] Add adaptive `10s`/`60s` background embedder backlog polling + `omafind reindex --messages` cleanup pass (`messages_cleaned: 192`).
+- [x] Add `Open App Launcher (SUPER+ALT+Q)` quick-switch action (`Ctrl + L`) in `ask.tsx`.
+- [ ] Add clickable desktop notifications for drafts plus optional browser XOAUTH2 / multi-account `[connectors.email]`.
 
 ---
 

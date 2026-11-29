@@ -16,7 +16,7 @@ use omafind_core::ipc::{
 use omafind_core::ollama::OllamaClient;
 use omafind_core::redact::redact_secrets;
 use omafind_core::vault::SecretVault;
-use omafind_daemon::{full_scan, run_daemon, DaemonState};
+use omafind_daemon::{full_scan_with_options, run_daemon, DaemonState};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
@@ -44,6 +44,8 @@ enum Commands {
     },
     /// Scan and update the local FTS5 document index now
     Reindex {
+        #[arg(long)]
+        messages: bool,
         #[arg(long)]
         json: bool,
     },
@@ -241,17 +243,26 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
     }
 }
 
-async fn cmd_reindex(as_json: bool) -> Result<(), String> {
-    let summary = match send_ipc_request(&DaemonRequest::Reindex).await {
+async fn cmd_reindex(include_messages: bool, as_json: bool) -> Result<(), String> {
+    let summary = match send_ipc_request(&DaemonRequest::Reindex { include_messages }).await {
         Ok(DaemonResponse::Reindexed(s)) => s,
         _ => {
             let cfg = load_or_init_config()?;
             let st = direct_state(&cfg)?;
-            full_scan(&st)?
+            full_scan_with_options(&st, include_messages)?
         }
     };
     if as_json {
         println!("{}", serde_json::to_string(&summary).map_err(|e| e.to_string())?);
+    } else if include_messages {
+        println!(
+            "Reindexed in {}ms: {} updated, {} unchanged, {} removed, {} messages sanitized",
+            summary.duration_ms,
+            summary.indexed,
+            summary.skipped,
+            summary.removed,
+            summary.messages_cleaned
+        );
     } else {
         println!(
             "Reindexed in {}ms: {} updated, {} unchanged, {} removed",
@@ -596,7 +607,7 @@ async fn main() {
             Err(e) => Err(e),
         },
         Commands::Status { json } => cmd_status(json).await,
-        Commands::Reindex { json } => cmd_reindex(json).await,
+        Commands::Reindex { messages, json } => cmd_reindex(messages, json).await,
         Commands::Sync { json } => cmd_sync(json).await,
         Commands::Search {
             query,
