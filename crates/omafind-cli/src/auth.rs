@@ -2,9 +2,10 @@ use clap::Subcommand;
 use omafind_connectors::email::imap::verify_imap_login;
 use omafind_connectors::whatsapp::pair_whatsapp_interactive;
 use omafind_core::config::{
-    load_or_init_config, save_config, whatsapp_db_path, EmailConnectorConfig, Sensitivity,
+    db_path, load_or_init_config, save_config, whatsapp_db_path, EmailConnectorConfig, Sensitivity,
     SmtpSecurity,
 };
+use omafind_core::db::IndexDb;
 use omafind_core::vault::{EmailCredentials, SecretVault};
 use std::io::{self, BufRead, Write};
 use std::process::Command;
@@ -42,6 +43,9 @@ pub enum AuthSubcommand {
         /// Optional phone number for 8-char pair code alongside QR (digits with country code)
         #[arg(long)]
         phone: Option<String>,
+        /// Days of chat history to retain when indexing HistorySync (0 = all synced history)
+        #[arg(long, default_value_t = 30)]
+        sync_days: u32,
         /// Sensitivity tier: private_local (recommended) or workspace
         #[arg(long, default_value = "private_local")]
         sensitivity: String,
@@ -235,16 +239,28 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
                 .status();
             Ok(())
         }
-        AuthSubcommand::AddWhatsapp { phone, sensitivity } => {
-            let wa_db = whatsapp_db_path();
-            pair_whatsapp_interactive(&wa_db, phone).await?;
-
+        AuthSubcommand::AddWhatsapp {
+            phone,
+            sync_days,
+            sensitivity,
+        } => {
             let mut cfg = load_or_init_config()?;
             cfg.connectors.whatsapp.enabled = true;
             cfg.connectors.whatsapp.read_only = true;
+            cfg.connectors.whatsapp.sync_days = sync_days;
             cfg.connectors.whatsapp.sensitivity = Sensitivity::from_str_loose(&sensitivity);
+
+            let db_arc = std::sync::Arc::new(std::sync::Mutex::new(IndexDb::open(&db_path())?));
+            let wa_db = whatsapp_db_path();
+            let initial_synced =
+                pair_whatsapp_interactive(&wa_db, phone, Some(db_arc), &cfg.connectors.whatsapp)
+                    .await?;
+
             save_config(&cfg)?;
-            println!("[omafind] WhatsApp linked (read-only) and saved to config.toml.");
+            println!(
+                "[omafind] WhatsApp linked (read-only, {}d history cutoff, {initial_synced} initial messages indexed) and saved to config.toml.",
+                cfg.connectors.whatsapp.sync_days
+            );
 
             let _ = Command::new("systemctl")
                 .args(["--user", "try-restart", "omafind-d.service"])
@@ -297,8 +313,11 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
             cfg.connectors.whatsapp.enabled = false;
             save_config(&cfg)?;
             let wa_db = whatsapp_db_path();
-            if wa_db.exists() {
-                let _ = std::fs::remove_file(&wa_db);
+            for suffix in ["", "-wal", "-shm"] {
+                let candidate = std::path::PathBuf::from(format!("{}{suffix}", wa_db.display()));
+                if candidate.exists() {
+                    let _ = std::fs::remove_file(&candidate);
+                }
             }
             println!("[omafind] Disabled WhatsApp connector and removed local session store.");
             let _ = Command::new("systemctl")
