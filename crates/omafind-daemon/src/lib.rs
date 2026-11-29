@@ -234,49 +234,66 @@ fn sync_vicinae_chat_artifacts(db: &IndexDb) {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        let Some(threads) = val.get("threads").and_then(|t| t.as_array()) else {
-            continue;
-        };
-        for th in threads {
-            let Some(id) = th.get("id").and_then(|s| s.as_str()) else {
-                continue;
-            };
-            let title = th
-                .get("title")
-                .and_then(|s| s.as_str())
-                .unwrap_or("Untitled Chat");
-            let updated_ms = th.get("updatedAt").and_then(|n| n.as_i64()).unwrap_or(0);
-            let updated_sec = updated_ms / 1000;
-            let Some(turns) = th.get("turns").and_then(|t| t.as_array()) else {
-                continue;
-            };
-            let mut body_parts = Vec::new();
-            for turn in turns {
-                if let Some(q) = turn.get("query").and_then(|s| s.as_str()) {
-                    body_parts.push(q.trim().to_string());
-                }
-                if let Some(a) = turn.get("answer").and_then(|s| s.as_str()) {
-                    if !a.trim().is_empty() {
-                        body_parts.push(a.trim().to_string());
+        let mut migrated = false;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(threads) = val.get("threads").and_then(|t| t.as_array()) {
+                for th in threads {
+                    let Some(id) = th.get("id").and_then(|s| s.as_str()) else {
+                        continue;
+                    };
+                    let title = th
+                        .get("title")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Untitled Chat");
+                    let updated_ms = th.get("updatedAt").and_then(|n| n.as_i64()).unwrap_or(0);
+                    let updated_sec = updated_ms / 1000;
+                    if let Ok(serialized) = serde_json::to_string(th) {
+                        if db
+                            .upsert_chat_thread(id, title, updated_ms, &serialized)
+                            .is_ok()
+                        {
+                            migrated = true;
+                        }
+                    }
+                    let Some(turns) = th.get("turns").and_then(|t| t.as_array()) else {
+                        continue;
+                    };
+                    let mut body_parts = Vec::new();
+                    for turn in turns {
+                        if let Some(q) = turn.get("query").and_then(|s| s.as_str()) {
+                            body_parts.push(q.trim().to_string());
+                        }
+                        if let Some(a) = turn.get("answer").and_then(|s| s.as_str()) {
+                            if !a.trim().is_empty() {
+                                body_parts.push(a.trim().to_string());
+                            }
+                        }
+                    }
+                    if !body_parts.is_empty() {
+                        let _ = db.upsert_artifact(
+                            &format!("chat:{id}"),
+                            "chat",
+                            title,
+                            &body_parts.join("\n\n"),
+                            updated_sec,
+                            Sensitivity::Workspace,
+                        );
                     }
                 }
             }
-            if body_parts.is_empty() {
-                continue;
-            }
-            let _ = db.upsert_artifact(
-                &format!("chat:{id}"),
-                "chat",
-                title,
-                &body_parts.join("\n\n"),
-                updated_sec,
-                Sensitivity::Workspace,
-            );
+        }
+        // Wipe legacy plaintext chats.json once imported into SQLCipher index.db
+        if migrated || val_is_empty_threads(&raw) {
+            let _ = fs::remove_file(&path);
         }
     }
+}
+
+fn val_is_empty_threads(raw: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("threads").and_then(|t| t.as_array()).map(|a| a.is_empty()))
+        .unwrap_or(false)
 }
 
 pub fn full_scan_with_options(state: &DaemonState, include_messages: bool) -> Result<ReindexSummary, String> {
@@ -1172,6 +1189,47 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                 message: e.to_string(),
             },
         },
+        Ok(DaemonRequest::ListChatThreads { limit }) => match state.db.lock() {
+            Ok(db) => match db.list_chat_threads(limit.unwrap_or(50)) {
+                Ok(threads_json) => DaemonResponse::ChatThreadsList { threads_json },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        Ok(DaemonRequest::UpsertChatThread {
+            id,
+            title,
+            updated_at,
+            payload_json,
+        }) => match state.db.lock() {
+            Ok(db) => match db.upsert_chat_thread(&id, &title, updated_at, &payload_json) {
+                Ok(()) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        Ok(DaemonRequest::DeleteChatThread { id }) => match state.db.lock() {
+            Ok(db) => match db.delete_chat_thread(&id) {
+                Ok(_) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        Ok(DaemonRequest::ClearChatThreads) => match state.db.lock() {
+            Ok(db) => match db.clear_chat_threads() {
+                Ok(_) => DaemonResponse::Ok,
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: e.to_string(),
+            },
+        },
         Ok(DaemonRequest::ResolveDraft {
             draft_id,
             approve,
@@ -1370,7 +1428,8 @@ mod tests {
             sensitivity: omafind_core::config::Sensitivity::Workspace,
         }];
         let db_file = dir.path().join("index.db");
-        let db = IndexDb::open(&db_file).unwrap();
+        let test_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let db = IndexDb::open_with_key(&db_file, Some(test_key)).unwrap();
         let state = DaemonState::new(cfg, db, db_file, SecretVault::in_memory()).unwrap();
 
         let summary = full_scan(&state).unwrap();

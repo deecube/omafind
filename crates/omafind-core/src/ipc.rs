@@ -91,6 +91,20 @@ pub enum DaemonRequest {
     DeleteArtifact {
         id: String,
     },
+    ListChatThreads {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    UpsertChatThread {
+        id: String,
+        title: String,
+        updated_at: i64,
+        payload_json: String,
+    },
+    DeleteChatThread {
+        id: String,
+    },
+    ClearChatThreads,
     ListDrafts {
         include_closed: bool,
     },
@@ -206,6 +220,9 @@ pub enum DaemonResponse {
     },
     DraftsList {
         drafts: Vec<DraftRecord>,
+    },
+    ChatThreadsList {
+        threads_json: Vec<String>,
     },
     PendingApprovals {
         entries: Vec<PendingApprovalEntry>,

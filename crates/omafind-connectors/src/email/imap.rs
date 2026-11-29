@@ -17,7 +17,84 @@ use tokio_rustls::TlsConnector;
 type ImapSession = Session<TlsStream<TcpStream>>;
 
 const INITIAL_UID_CAP: usize = 200;
+const BACKFILL_UIDS_PER_PASS: usize = 400;
 const FETCH_BATCH_SIZE: usize = 35;
+
+fn build_archive_folder_candidates(
+    configured: &[String],
+    server_folders: &[String],
+    sync_archived: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = std::collections::HashSet::new();
+    for f in configured {
+        let trimmed = f.trim();
+        if !trimmed.is_empty() && seen_lower.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if !sync_archived {
+        return out;
+    }
+    // Prefer exact Archive / All Mail mailboxes exposed by IMAP LIST without duplicating Sent/Trash/Junk
+    for name in server_folders {
+        let lower = name.trim().to_ascii_lowercase();
+        let is_archive = lower == "archive"
+            || lower == "archives"
+            || lower.ends_with("/archive")
+            || lower == "[gmail]/all mail";
+        if is_archive && seen_lower.insert(lower) {
+            out.push(name.trim().to_string());
+        }
+    }
+    out
+}
+
+async fn fetch_and_upsert_uid_batch(
+    session: &mut ImapSession,
+    folder: &str,
+    chunk: &[u32],
+    cfg: &EmailConnectorConfig,
+    db: &Mutex<IndexDb>,
+) -> Result<(usize, u32, u32), String> {
+    let seq_set = chunk
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // Always use BODY.PEEK[] so background indexing never alters unread flags!
+    let fetches_stream = session
+        .uid_fetch(&seq_set, "(UID BODY.PEEK[])")
+        .await
+        .map_err(|e| format!("IMAP UID FETCH failed: {e}"))?;
+    let fetches: Vec<_> = fetches_stream
+        .try_collect()
+        .await
+        .map_err(|e| format!("IMAP fetch stream failed: {e}"))?;
+
+    let mut max_uid = 0u32;
+    let mut min_uid = u32::MAX;
+    let mut parsed_batch = Vec::with_capacity(fetches.len());
+    for fetch in fetches {
+        let uid = fetch.uid.unwrap_or(0);
+        if uid > max_uid {
+            max_uid = uid;
+        }
+        if uid > 0 && uid < min_uid {
+            min_uid = uid;
+        }
+        if let Some(raw) = fetch.body() {
+            if let Some(msg) = parse_raw_email(&cfg.account_name, folder, uid, raw, cfg) {
+                parsed_batch.push(msg);
+            }
+        }
+    }
+    let db_guard = db.lock().map_err(|e| e.to_string())?;
+    let mut db_guard = db_guard;
+    let upserted = db_guard.upsert_messages_batch(&parsed_batch)?;
+    Ok((upserted, min_uid, max_uid))
+}
 
 fn build_tls_connector() -> TlsConnector {
     let mut root_store = RootCertStore::empty();
@@ -248,92 +325,141 @@ pub async fn sync_email_account(
     let mut session =
         connect_imap_session(&cfg.imap_host, cfg.imap_port, username, &creds.imap_password).await?;
 
+    let server_folders: Vec<String> = match session.list(None, Some("*")).await {
+        Ok(stream) => stream
+            .try_collect::<Vec<_>>()
+            .await
+            .map(|v| v.into_iter().map(|f| f.name().to_string()).collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let target_folders =
+        build_archive_folder_candidates(&cfg.sync_folders, &server_folders, cfg.sync_archived);
+
     let mut folders_synced = 0usize;
     let mut total_upserted = 0usize;
 
-    for folder in &cfg.sync_folders {
+    for folder in &target_folders {
         let Ok(mailbox) = session.select(folder).await else {
             continue;
         };
         folders_synced += 1;
         let uid_validity = mailbox.uid_validity.unwrap_or(1);
         let folder_key = format!("imap:{}:{folder}", cfg.account_name);
+        let min_kv_key = format!("imap_min_uid:{}:{folder}:{uid_validity}", cfg.account_name);
+        let backfill_done_key = format!("imap_backfill_done:{}:{folder}:{uid_validity}", cfg.account_name);
 
-        let prev_cursor = db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get_sync_state(&folder_key)?;
+        let (prev_cursor, existing_min_uid, backfill_done) = {
+            let db_guard = db.lock().map_err(|e| e.to_string())?;
+            let cursor = db_guard.get_sync_state(&folder_key)?;
+            let min_uid = db_guard
+                .get_kv(&min_kv_key)?
+                .and_then(|s| s.parse::<u32>().ok());
+            let done = db_guard
+                .get_kv(&backfill_done_key)?
+                .is_some_and(|v| v == "1");
+            (cursor, min_uid, done)
+        };
 
+        let search_expr = if cfg.sync_days == 0 {
+            "ALL".to_string()
+        } else {
+            format!("SINCE {}", format_imap_since_date(cfg.sync_days))
+        };
+
+        // 1. Forward incremental UIDs (or newest slice on initial connect)
         let uids_set = match prev_cursor {
-            Some((prev_val, last_uid)) if prev_val == uid_validity && last_uid > 0 => {
-                session
-                    .uid_search(format!("UID {}:*", last_uid.saturating_add(1)))
-                    .await
-                    .map_err(|e| format!("IMAP incremental UID SEARCH failed on {folder}: {e}"))?
-            }
-            _ => {
-                let since = format_imap_since_date(cfg.sync_days.max(1));
-                session
-                    .uid_search(format!("SINCE {since}"))
-                    .await
-                    .map_err(|e| format!("IMAP SINCE search failed on {folder}: {e}"))?
-            }
+            Some((prev_val, last_uid)) if prev_val == uid_validity && last_uid > 0 => session
+                .uid_search(format!("UID {}:*", last_uid.saturating_add(1)))
+                .await
+                .map_err(|e| format!("IMAP incremental UID SEARCH failed on {folder}: {e}"))?,
+            _ => session
+                .uid_search(&search_expr)
+                .await
+                .map_err(|e| format!("IMAP {search_expr} search failed on {folder}: {e}"))?,
         };
 
         let mut uids: Vec<u32> = uids_set.into_iter().collect();
         uids.sort_unstable();
 
-        // Filter out already-seen boundary UID returned by `UID n:*` edge cases
+        let mut lowest_fetched_in_folder = existing_min_uid.unwrap_or(u32::MAX);
         if let Some((prev_val, last_uid)) = prev_cursor {
             if prev_val == uid_validity {
                 uids.retain(|&u| u > last_uid);
+                if lowest_fetched_in_folder == u32::MAX {
+                    // Legacy cursor existed before min_uid tracking; backfill from UID < last_uid
+                    lowest_fetched_in_folder = last_uid.saturating_add(1);
+                }
+            } else {
+                lowest_fetched_in_folder = u32::MAX;
             }
         } else if uids.len() > INITIAL_UID_CAP {
+            // Index newest 200 right away so recent mail appears immediately, then backfill older below min_uid
             uids = uids[uids.len() - INITIAL_UID_CAP..].to_vec();
         }
 
-        if uids.is_empty() {
-            continue;
-        }
-
-        let mut max_uid_seen = prev_cursor.map(|c| c.1).unwrap_or(0);
+        let mut max_uid_seen = prev_cursor
+            .filter(|c| c.0 == uid_validity)
+            .map(|c| c.1)
+            .unwrap_or(0);
         for chunk in uids.chunks(FETCH_BATCH_SIZE) {
-            let seq_set = chunk
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-
-            // Always use BODY.PEEK[] so background indexing never alters unread flags!
-            let fetches_stream = session
-                .uid_fetch(&seq_set, "(UID BODY.PEEK[])")
-                .await
-                .map_err(|e| format!("IMAP UID FETCH failed: {e}"))?;
-            let fetches: Vec<_> = fetches_stream
-                .try_collect()
-                .await
-                .map_err(|e| format!("IMAP fetch stream failed: {e}"))?;
-
-            let mut parsed_batch = Vec::with_capacity(fetches.len());
-            for fetch in fetches {
-                let uid = fetch.uid.unwrap_or(0);
-                if uid > max_uid_seen {
-                    max_uid_seen = uid;
-                }
-                if let Some(raw) = fetch.body() {
-                    if let Some(msg) =
-                        parse_raw_email(&cfg.account_name, folder, uid, raw, cfg)
-                    {
-                        parsed_batch.push(msg);
-                    }
-                }
+            let (upserted, chunk_min, chunk_max) =
+                fetch_and_upsert_uid_batch(&mut session, folder, chunk, cfg, db).await?;
+            total_upserted += upserted;
+            if chunk_max > max_uid_seen {
+                max_uid_seen = chunk_max;
             }
-
-            let mut db_guard = db.lock().map_err(|e| e.to_string())?;
-            total_upserted += db_guard.upsert_messages_batch(&parsed_batch)?;
+            if chunk_min < lowest_fetched_in_folder {
+                lowest_fetched_in_folder = chunk_min;
+            }
+            let db_guard = db.lock().map_err(|e| e.to_string())?;
             if max_uid_seen > 0 {
                 db_guard.set_sync_state(&folder_key, uid_validity, max_uid_seen)?;
             }
+            if lowest_fetched_in_folder < u32::MAX {
+                db_guard.set_kv(&min_kv_key, &lowest_fetched_in_folder.to_string())?;
+            }
+        }
+
+        // 2. Backfill older historical UIDs < lowest_fetched_in_folder cleanly in bounded passes
+        if !backfill_done && lowest_fetched_in_folder > 1 && lowest_fetched_in_folder < u32::MAX {
+            let older_set = session
+                .uid_search(&search_expr)
+                .await
+                .map_err(|e| format!("IMAP backfill search failed on {folder}: {e}"))?;
+            let mut older: Vec<u32> = older_set
+                .into_iter()
+                .filter(|&u| u > 0 && u < lowest_fetched_in_folder)
+                .collect();
+            older.sort_unstable();
+            if older.is_empty() {
+                let db_guard = db.lock().map_err(|e| e.to_string())?;
+                let _ = db_guard.set_kv(&backfill_done_key, "1");
+            } else {
+                // Take newest remaining slice down toward UID 1
+                let start_idx = older.len().saturating_sub(BACKFILL_UIDS_PER_PASS);
+                let slice = &older[start_idx..];
+                for chunk in slice.chunks(FETCH_BATCH_SIZE).rev() {
+                    let (upserted, chunk_min, _) =
+                        fetch_and_upsert_uid_batch(&mut session, folder, chunk, cfg, db).await?;
+                    total_upserted += upserted;
+                    if chunk_min < lowest_fetched_in_folder {
+                        lowest_fetched_in_folder = chunk_min;
+                        let db_guard = db.lock().map_err(|e| e.to_string())?;
+                        db_guard.set_kv(&min_kv_key, &lowest_fetched_in_folder.to_string())?;
+                    }
+                }
+                if start_idx == 0 {
+                    let db_guard = db.lock().map_err(|e| e.to_string())?;
+                    let _ = db_guard.set_kv(&backfill_done_key, "1");
+                }
+            }
+        } else if !backfill_done
+            && (lowest_fetched_in_folder <= 1
+                || (prev_cursor.is_none() && uids.len() < INITIAL_UID_CAP))
+        {
+            let db_guard = db.lock().map_err(|e| e.to_string())?;
+            let _ = db_guard.set_kv(&backfill_done_key, "1");
         }
     }
 

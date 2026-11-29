@@ -1,8 +1,11 @@
+use rand::RngCore;
 use secret_service::{EncryptionType, SecretService};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const APP_LABEL_PREFIX: &str = "omafind";
+static KEYRING_DB_KEY_CACHE: OnceLock<String> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct EmailCredentials {
@@ -188,6 +191,86 @@ impl SecretVault {
             smtp_password,
         }))
     }
+
+    pub async fn get_or_create_db_key(&self) -> Result<String, String> {
+        if let Self::Keyring = self {
+            if let Some(cached) = KEYRING_DB_KEY_CACHE.get() {
+                return Ok(cached.clone());
+            }
+        }
+
+        let raw_secret = match self
+            .get_secret("storage", "local", "sqlcipher_master_key")
+            .await?
+        {
+            Some(existing) if existing.len() == 64 && existing.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                existing
+            }
+            _ => {
+                let mut bytes = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut bytes);
+                let mut hex = String::with_capacity(64);
+                for b in bytes {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                self.store_secret("storage", "local", "sqlcipher_master_key", &hex)
+                    .await?;
+                hex
+            }
+        };
+
+        let derived = derive_device_bound_key(&raw_secret);
+        if let Self::Keyring = self {
+            let _ = KEYRING_DB_KEY_CACHE.set(derived.clone());
+        }
+        Ok(derived)
+    }
+
+    pub fn get_or_create_db_key_blocking(&self) -> Result<String, String> {
+        if let Self::Keyring = self {
+            if let Some(cached) = KEYRING_DB_KEY_CACHE.get() {
+                return Ok(cached.clone());
+            }
+        }
+        let vault = self.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Failed creating runtime for Secret Service: {e}"))?;
+                rt.block_on(vault.get_or_create_db_key())
+            })
+            .join()
+            .map_err(|_| "Keyring lookup thread panicked".to_string())?
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Failed creating runtime for Secret Service: {e}"))?;
+            rt.block_on(vault.get_or_create_db_key())
+        }
+    }
+}
+
+fn derive_device_bound_key(raw_secret: &str) -> String {
+    let machine_id = std::fs::read_to_string("/etc/machine-id")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(b"omafind-sqlcipher-v1:");
+    hasher.update(machine_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(raw_secret.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 #[cfg(test)]

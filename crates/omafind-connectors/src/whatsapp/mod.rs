@@ -1,6 +1,10 @@
+use diesel::connection::SimpleConnection;
 use omafind_core::config::{ensure_secure_dir, ensure_secure_file, WhatsAppConnectorConfig};
-use omafind_core::db::{unix_secs, IndexDb, MessageInput};
+use omafind_core::db::{
+    migrate_sqlite_to_sqlcipher_if_plaintext, sqlcipher_key_pragma, unix_secs, IndexDb, MessageInput,
+};
 use omafind_core::redact::redact_secrets;
+use omafind_core::vault::SecretVault;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,9 +13,13 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::store::SqliteStoreConfig;
+use whatsapp_rust::wacore::store::device::default_history_sync_config;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::types::events::{Event, EventKind};
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::Jid;
 
 const WA_UPSERT_BATCH_SIZE: usize = 200;
 const WA_MAX_QUOTED_CHARS: usize = 100;
@@ -611,6 +619,20 @@ async fn handle_wa_event(
                 }
             }
 
+            if let Ok(db_guard) = ctx.db.lock() {
+                for c in &conversations {
+                    if let Some(label) = c
+                        .name
+                        .as_deref()
+                        .or(c.display_name.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = db_guard.update_whatsapp_chat_label(&c.id, label);
+                    }
+                }
+            }
+
             let cache_guard = ctx.names.read().ok();
             let empty_cache = WaNameCache::default();
             let names_ref = cache_guard.as_deref().unwrap_or(&empty_cache);
@@ -653,20 +675,131 @@ const INGEST_EVENT_KINDS: &[EventKind] = &[
     EventKind::LoggedOut,
 ];
 
+fn full_history_device_props() -> DevicePropsOverride {
+    DevicePropsOverride::new()
+        .with_platform_type(wa::device_props::PlatformType::UWP)
+        .with_require_full_sync(true)
+        .with_history_sync_config(wa::device_props::HistorySyncConfig {
+            full_sync_days_limit: Some(3650),
+            on_demand_ready: Some(true),
+            complete_on_demand_ready: Some(true),
+            ..default_history_sync_config()
+        })
+}
+
+async fn open_encrypted_wa_store(wa_db_path: &Path) -> Result<SqliteStore, String> {
+    if let Some(parent) = wa_db_path.parent() {
+        ensure_secure_dir(parent).map_err(|e| format!("Failed preparing WhatsApp data dir: {e}"))?;
+    }
+    let key_hex = SecretVault::Keyring.get_or_create_db_key().await?;
+    let _ = migrate_sqlite_to_sqlcipher_if_plaintext(wa_db_path, &key_hex)?;
+    let key_pragma = sqlcipher_key_pragma(&key_hex)?;
+    let store_cfg = SqliteStoreConfig::default().with_connection_init(move |conn| {
+        conn.batch_execute(&format!("{key_pragma}\nSELECT count(*) FROM sqlite_master;"))?;
+        Ok(())
+    });
+    let db_str = wa_db_path.to_string_lossy().into_owned();
+    let store = SqliteStore::with_config(&db_str, store_cfg)
+        .await
+        .map_err(|e| format!("Failed initializing encrypted WhatsApp SQLite store: {e}"))?;
+    let _ = ensure_secure_file(wa_db_path);
+    Ok(store)
+}
+
+async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<IngestContext>) {
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // 1. Resolve all joined/archived group subjects in a single IQ call and update existing rows
+    if let Ok(groups) = client.groups().get_participating().await {
+        for (jid, meta) in groups {
+            let subject = meta.subject.trim();
+            if subject.is_empty() {
+                continue;
+            }
+            let jid_str = jid.to_string();
+            if let Ok(mut cache) = ctx.names.write() {
+                cache.record_chat(&jid_str, subject);
+            }
+            if let Ok(db) = ctx.db.lock() {
+                let _ = db.update_whatsapp_chat_label(&jid_str, subject);
+            }
+        }
+    }
+
+    // 2. When sync_days == 0 (all history), gently page older messages via PDO HistorySyncOnDemand
+    if ctx.cfg.sync_days != 0 {
+        return;
+    }
+
+    for _round in 0..4 {
+        let targets = {
+            let Ok(db) = ctx.db.lock() else { break };
+            db.list_whatsapp_backfill_targets().unwrap_or_default()
+        };
+        let mut requested_any = false;
+
+        for (chat_jid, oldest_msg_id, from_me, oldest_sent_at) in targets {
+            let done_key = format!("wa_backfill_done:{chat_jid}");
+            let already_done = ctx
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_kv(&done_key).ok().flatten())
+                .is_some_and(|v| v == "1");
+            if already_done {
+                continue;
+            }
+
+            let chat_name = ctx.names.read().ok().and_then(|c| c.chat_name(&chat_jid));
+            if is_excluded_chat(&ctx.cfg, &chat_jid, chat_name.as_deref(), "") {
+                continue;
+            }
+            let Ok(jid) = chat_jid.parse::<Jid>() else {
+                continue;
+            };
+            let before_count = ctx
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.count_whatsapp_messages_in_chat(&chat_jid).ok())
+                .unwrap_or(0);
+
+            if client
+                .fetch_message_history(&jid, &oldest_msg_id, from_me, oldest_sent_at * 1000, 50)
+                .await
+                .is_ok()
+            {
+                requested_any = true;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let after_count = ctx
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.count_whatsapp_messages_in_chat(&chat_jid).ok())
+                    .unwrap_or(before_count);
+                if after_count <= before_count {
+                    if let Ok(db) = ctx.db.lock() {
+                        let _ = db.set_kv(&done_key, "1");
+                    }
+                }
+            } else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+
+        if !requested_any {
+            break;
+        }
+    }
+}
+
 pub async fn pair_whatsapp_interactive(
     wa_db_path: &Path,
     phone_number: Option<String>,
     db: Option<Arc<Mutex<IndexDb>>>,
     cfg: &WhatsAppConnectorConfig,
 ) -> Result<usize, String> {
-    if let Some(parent) = wa_db_path.parent() {
-        ensure_secure_dir(parent).map_err(|e| format!("Failed preparing WhatsApp data dir: {e}"))?;
-    }
-    let db_str = wa_db_path.to_string_lossy().into_owned();
-    let store = SqliteStore::new(&db_str)
-        .await
-        .map_err(|e| format!("Failed initializing WhatsApp SQLite session store: {e}"))?;
-    let _ = ensure_secure_file(wa_db_path);
+    let store = open_encrypted_wa_store(wa_db_path).await?;
 
     let connected = Arc::new(Notify::new());
     let connected_sig = Arc::clone(&connected);
@@ -685,6 +818,7 @@ pub async fn pair_whatsapp_interactive(
 
     let mut builder = Bot::builder()
         .with_backend(store)
+        .with_device_props(full_history_device_props())
         .on_qr_code(|code, timeout| async move {
             println!(
                 "\nScan this QR code in WhatsApp -> Linked Devices -> Link a Device (valid {}s):\n",
@@ -789,22 +923,33 @@ pub async fn run_whatsapp_listener(
     let mut backoff_secs = 5u64;
 
     loop {
-        let db_str = wa_db_path.to_string_lossy().into_owned();
-        let Ok(store) = SqliteStore::new(&db_str).await else {
-            eprintln!(
-                "[omafind-d] failed opening WhatsApp session store {}",
-                wa_db_path.display()
-            );
-            return;
+        let store = match open_encrypted_wa_store(&wa_db_path).await {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("[omafind-d] {err}");
+                return;
+            }
         };
-        let _ = ensure_secure_file(&wa_db_path);
 
         let logged_out = Arc::new(AtomicBool::new(false));
         let logged_out_c = Arc::clone(&logged_out);
         let ctx_c = Arc::clone(&ctx);
+        let ctx_backfill = Arc::clone(&ctx);
+        let backfill_started = Arc::new(AtomicBool::new(false));
+        let backfill_started_c = Arc::clone(&backfill_started);
 
         let bot_res = Bot::builder()
             .with_backend(store)
+            .with_device_props(full_history_device_props())
+            .on_connected(move |client| {
+                let ctx_b = Arc::clone(&ctx_backfill);
+                let started = Arc::clone(&backfill_started_c);
+                async move {
+                    if !started.swap(true, Ordering::SeqCst) {
+                        tokio::spawn(run_wa_metadata_and_history_backfill(client, ctx_b));
+                    }
+                }
+            })
             .on_event_for(INGEST_EVENT_KINDS, move |event, client| {
                 let ctx_inner = Arc::clone(&ctx_c);
                 let lo_inner = Arc::clone(&logged_out_c);

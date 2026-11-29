@@ -138,6 +138,10 @@ impl Default for SmtpSecurity {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EmailConnectorConfig {
@@ -152,6 +156,8 @@ pub struct EmailConnectorConfig {
     pub smtp_port: u16,
     pub smtp_security: SmtpSecurity,
     pub sync_folders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sync_archived: bool,
     pub sync_days: u32,
     pub sync_interval_secs: u64,
     pub sensitivity: Sensitivity,
@@ -171,8 +177,9 @@ impl Default for EmailConnectorConfig {
             smtp_host: String::new(),
             smtp_port: 587,
             smtp_security: SmtpSecurity::Starttls,
-            sync_folders: vec!["INBOX".into(), "Sent".into()],
-            sync_days: 90,
+            sync_folders: vec!["INBOX".into(), "Archive".into(), "Sent".into()],
+            sync_archived: true,
+            sync_days: 0,
             sync_interval_secs: 120,
             sensitivity: Sensitivity::PrivateLocal,
             allow_send: true,
@@ -189,7 +196,11 @@ impl EmailConnectorConfig {
                 self.smtp_host = "smtp.gmail.com".into();
                 self.smtp_port = 465;
                 self.smtp_security = SmtpSecurity::Tls;
-                self.sync_folders = vec!["INBOX".into(), "[Gmail]/Sent Mail".into()];
+                self.sync_folders = vec![
+                    "INBOX".into(),
+                    "[Gmail]/All Mail".into(),
+                    "[Gmail]/Sent Mail".into(),
+                ];
             }
             "fastmail" => {
                 self.imap_host = "imap.fastmail.com".into();
@@ -197,7 +208,7 @@ impl EmailConnectorConfig {
                 self.smtp_host = "smtp.fastmail.com".into();
                 self.smtp_port = 465;
                 self.smtp_security = SmtpSecurity::Tls;
-                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+                self.sync_folders = vec!["INBOX".into(), "Archive".into(), "Sent".into()];
             }
             "icloud" => {
                 self.imap_host = "imap.mail.me.com".into();
@@ -205,7 +216,7 @@ impl EmailConnectorConfig {
                 self.smtp_host = "smtp.mail.me.com".into();
                 self.smtp_port = 587;
                 self.smtp_security = SmtpSecurity::Starttls;
-                self.sync_folders = vec!["INBOX".into(), "Sent Messages".into()];
+                self.sync_folders = vec!["INBOX".into(), "Archive".into(), "Sent Messages".into()];
             }
             "outlook" | "office365" => {
                 self.imap_host = "outlook.office365.com".into();
@@ -213,7 +224,7 @@ impl EmailConnectorConfig {
                 self.smtp_host = "smtp.office365.com".into();
                 self.smtp_port = 587;
                 self.smtp_security = SmtpSecurity::Starttls;
-                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+                self.sync_folders = vec!["INBOX".into(), "Archive".into(), "Sent".into()];
             }
             "proton-bridge" | "proton" => {
                 self.imap_host = "127.0.0.1".into();
@@ -221,7 +232,7 @@ impl EmailConnectorConfig {
                 self.smtp_host = "127.0.0.1".into();
                 self.smtp_port = 1025;
                 self.smtp_security = SmtpSecurity::Starttls;
-                self.sync_folders = vec!["INBOX".into(), "Sent".into()];
+                self.sync_folders = vec!["INBOX".into(), "Archive".into(), "Sent".into()];
             }
             _ => {}
         }
@@ -243,7 +254,7 @@ impl Default for WhatsAppConnectorConfig {
         Self {
             enabled: false,
             read_only: true,
-            sync_days: 30,
+            sync_days: 0,
             sensitivity: Sensitivity::PrivateLocal,
             exclude_chats: Vec::new(),
         }

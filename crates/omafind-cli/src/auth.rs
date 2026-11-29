@@ -43,8 +43,8 @@ pub enum AuthSubcommand {
         /// Optional phone number for 8-char pair code alongside QR (digits with country code)
         #[arg(long)]
         phone: Option<String>,
-        /// Days of chat history to retain when indexing HistorySync (0 = all synced history)
-        #[arg(long, default_value_t = 30)]
+        /// Days of chat history to retain when indexing HistorySync (0 = all synced history including archived)
+        #[arg(long, default_value_t = 0)]
         sync_days: u32,
         /// Sensitivity tier: private_local (recommended) or workspace
         #[arg(long, default_value = "private_local")]

@@ -2,11 +2,13 @@ use crate::chunker::ChunkInput;
 use crate::config::{ensure_secure_file, Sensitivity};
 use crate::ollama::{cosine_similarity, decode_f32_blob, rrf_fuse_ids};
 use crate::redact::redact_secrets;
+use crate::vault::SecretVault;
 use rand::RngCore;
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -207,11 +209,97 @@ fn build_fts_match(raw_query: &str, use_or: bool) -> Option<String> {
     Some(formatted.join(joiner))
 }
 
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+pub fn is_valid_hex_key(key_hex: &str) -> bool {
+    key_hex.len() == 64 && key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn sqlcipher_key_pragma(key_hex: &str) -> Result<String, String> {
+    if !is_valid_hex_key(key_hex) {
+        return Err("Invalid SQLCipher hex key length or characters".to_string());
+    }
+    Ok(format!("PRAGMA key = \"x'{key_hex}'\";"))
+}
+
+pub fn is_plaintext_sqlite(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    matches!(f.read_exact(&mut buf), Ok(()) if &buf == SQLITE_HEADER)
+}
+
+pub fn is_encrypted_sqlite(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() >= 16 => !is_plaintext_sqlite(path),
+        _ => false,
+    }
+}
+
+/// Atomically encrypts an existing plaintext SQLite file (including WAL contents) in place using SQLCipher.
+pub fn migrate_sqlite_to_sqlcipher_if_plaintext(path: &Path, key_hex: &str) -> Result<bool, String> {
+    if !path.exists() || !is_plaintext_sqlite(path) {
+        return Ok(false);
+    }
+    let key_pragma = sqlcipher_key_pragma(key_hex)?;
+    let tmp_path = path.with_extension(format!("enc.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    ensure_secure_file(&tmp_path).map_err(|e| format!("Failed creating encrypted temp DB: {e}"))?;
+
+    {
+        let conn = Connection::open(path)
+            .map_err(|e| format!("Failed opening plaintext DB for migration: {e}"))?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let escaped_tmp = tmp_path.to_string_lossy().replace('\'', "''");
+        let export_sql = format!(
+            "ATTACH DATABASE '{escaped_tmp}' AS encrypted KEY \"x'{key_hex}'\";\n\
+             SELECT sqlcipher_export('encrypted');\n\
+             DETACH DATABASE encrypted;"
+        );
+        conn.execute_batch(&export_sql)
+            .map_err(|e| format!("Failed migrating SQLite DB to SQLCipher: {e}"))?;
+    }
+
+    // Verify encrypted temp DB actually unlocks cleanly with the new key before swapping.
+    {
+        let verify = Connection::open(&tmp_path)
+            .map_err(|e| format!("Failed verifying encrypted DB: {e}"))?;
+        verify
+            .execute_batch(&format!("{key_pragma}\nSELECT count(*) FROM sqlite_master;"))
+            .map_err(|e| format!("Encrypted DB verification failed: {e}"))?;
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if sidecar.exists() {
+            let _ = std::fs::remove_file(&sidecar);
+        }
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("Failed replacing plaintext DB with encrypted DB: {e}"))?;
+    let _ = ensure_secure_file(path);
+    Ok(true)
+}
+
 impl IndexDb {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
+        Self::open_with_key(path, Some(&key_hex))
+    }
+
+    pub fn open_with_key(path: &Path, key_hex: Option<&str>) -> Result<Self, String> {
+        if let Some(k) = key_hex {
+            let _ = migrate_sqlite_to_sqlcipher_if_plaintext(path, k)?;
+        }
         ensure_secure_file(path).map_err(|e| format!("Failed preparing DB path: {e}"))?;
         let conn = Connection::open(path).map_err(|e| format!("Failed opening SQLite DB: {e}"))?;
         let _ = ensure_secure_file(path);
+        if let Some(k) = key_hex {
+            let pragma = sqlcipher_key_pragma(k)?;
+            conn.execute_batch(&format!("{pragma}\nSELECT count(*) FROM sqlite_master;"))
+                .map_err(|e| format!("Failed unlocking encrypted database: {e}"))?;
+        }
 
         conn.execute_batch(
             "
@@ -382,6 +470,21 @@ impl IndexDb {
                 INSERT INTO artifacts_fts(rowid, title, body_text)
                 VALUES (new.rowid, new.title, new.body_text);
             END;
+
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC);
             ",
         )
         .map_err(|e| format!("Failed initializing schema: {e}"))?;
@@ -1041,6 +1144,138 @@ impl IndexDb {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM kv_state WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<(), String> {
+        let now = unix_secs();
+        self.conn
+            .execute(
+                "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Returns `(chat_jid, oldest_msg_id, is_from_me, oldest_sent_at)` for each WhatsApp thread.
+    pub fn list_whatsapp_backfill_targets(&self) -> Result<Vec<(String, String, bool, i64)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.id, m.thread_id, m.sender, m.sent_at
+                 FROM messages m
+                 JOIN (
+                     SELECT thread_id, MIN(sent_at) AS min_ts
+                     FROM messages
+                     WHERE connector = 'whatsapp' AND sent_at > 0
+                     GROUP BY thread_id
+                 ) oldest ON oldest.thread_id = m.thread_id AND oldest.min_ts = m.sent_at
+                 WHERE m.connector = 'whatsapp'
+                 GROUP BY m.thread_id
+                 ORDER BY oldest.min_ts DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, thread_id, sender, sent_at) = row.map_err(|e| e.to_string())?;
+            let chat_jid = thread_id.strip_prefix("wa:").unwrap_or(&thread_id).to_string();
+            let prefix = format!("whatsapp:{chat_jid}:");
+            if let Some(msg_id) = id.strip_prefix(&prefix) {
+                if !msg_id.is_empty() {
+                    out.push((chat_jid, msg_id.to_string(), sender == "Me", sent_at));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_whatsapp_messages_in_chat(&self, chat_jid: &str) -> Result<usize, String> {
+        let tid = format!("wa:{chat_jid}");
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE connector = 'whatsapp' AND thread_id = ?1",
+                params![tid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|c| c as usize)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn update_whatsapp_chat_label(&self, chat_jid: &str, new_label: &str) -> Result<usize, String> {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let tid = format!("wa:{chat_jid}");
+        self.conn
+            .execute(
+                "UPDATE messages SET chat_or_folder = ?1 WHERE connector = 'whatsapp' AND thread_id = ?2 AND chat_or_folder != ?1",
+                params![trimmed, tid],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_chat_threads(&self, limit: usize) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload_json FROM chat_threads ORDER BY updated_at DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_chat_thread(
+        &self,
+        id: &str,
+        title: &str,
+        updated_at: i64,
+        payload_json: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO chat_threads (id, title, updated_at, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at, payload_json = excluded.payload_json",
+                params![id, title, updated_at, payload_json],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_chat_thread(&self, id: &str) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM chat_threads WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn clear_chat_threads(&self) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM chat_threads", [])
+            .map_err(|e| e.to_string())
     }
 
     // -------------------------------------------------------------------------
@@ -1838,11 +2073,15 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    const TEST_KEY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_KEY_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
     #[test]
     fn fts_search_respects_privacy_and_updates() {
         let dir = tempdir().unwrap();
         let db_file = dir.path().join("index.db");
-        let mut db = IndexDb::open(&db_file).unwrap();
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+        assert!(is_encrypted_sqlite(&db_file));
 
         db.upsert_document(
             "/home/user/Desktop/pricing.md",
@@ -1895,7 +2134,7 @@ mod tests {
     fn messages_fts_threading_and_draft_nonce_gate() {
         let dir = tempdir().unwrap();
         let db_file = dir.path().join("index.db");
-        let mut db = IndexDb::open(&db_file).unwrap();
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
 
         db.upsert_messages_batch(&[
             MessageInput {
@@ -2043,7 +2282,7 @@ mod tests {
     fn title_boost_and_message_resanitize_work() {
         let dir = tempdir().unwrap();
         let db_file = dir.path().join("index.db");
-        let mut db = IndexDb::open(&db_file).unwrap();
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
 
         db.upsert_document(
             "/home/user/Documents/meeting_action_items.txt",
@@ -2131,5 +2370,44 @@ mod tests {
         assert_eq!(art_hits.len(), 1);
         assert_eq!(art_hits[0].id, "chat:thr-test");
         assert!(db.delete_artifact("chat:thr-test").unwrap() == 1);
+    }
+
+    #[test]
+    fn plaintext_db_migrates_to_sqlcipher_and_blocks_wrong_or_missing_key() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("legacy.db");
+
+        {
+            let mut plain = IndexDb::open_with_key(&db_file, None).unwrap();
+            plain
+                .upsert_messages_batch(&[MessageInput {
+                    id: "whatsapp:123@s.whatsapp.net:M1".into(),
+                    connector: "whatsapp".into(),
+                    chat_or_folder: "Archived Friend".into(),
+                    thread_id: "wa:123@s.whatsapp.net".into(),
+                    sender: "Archived Friend".into(),
+                    recipients: vec!["123@s.whatsapp.net".into()],
+                    subject: String::new(),
+                    sent_at: 1_700_000_000,
+                    sensitivity: Sensitivity::PrivateLocal,
+                    body_text: "Confidential historical archive payload".into(),
+                    attachments: vec![],
+                }])
+                .unwrap();
+        }
+        assert!(is_plaintext_sqlite(&db_file));
+
+        // Re-opening with SQLCipher key migrates seamlessly without data loss
+        let enc = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+        assert!(is_encrypted_sqlite(&db_file));
+        let hits = enc
+            .search_messages("Confidential", Some("whatsapp"), None, None, true, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        drop(enc);
+
+        // Wrong key or no key must fail to unlock the database
+        assert!(IndexDb::open_with_key(&db_file, Some(TEST_KEY_B)).is_err());
+        assert!(IndexDb::open_with_key(&db_file, None).is_err());
     }
 }

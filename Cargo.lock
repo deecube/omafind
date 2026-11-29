@@ -2038,6 +2038,7 @@ name = "omafind-connectors"
 version = "0.6.0"
 dependencies = [
  "async-imap",
+ "diesel",
  "futures",
  "lettre",
  "mail-parser",

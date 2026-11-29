@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-imap.workspace = true
+diesel.workspace = true
 futures.workspace = true
 lettre.workspace = true
 mail-parser.workspace = true
