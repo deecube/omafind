@@ -71,6 +71,13 @@ pub enum DaemonRequest {
         attachments: Vec<String>,
         reply_to_message_id: Option<String>,
     },
+    UpdateDraft {
+        draft_id: String,
+        to: Vec<String>,
+        cc: Vec<String>,
+        subject: String,
+        body: String,
+    },
     ListDrafts {
         include_closed: bool,
     },
@@ -177,6 +184,9 @@ pub enum DaemonResponse {
         messages: Vec<MessageRecord>,
     },
     DraftCreated {
+        draft: DraftRecord,
+    },
+    DraftUpdated {
         draft: DraftRecord,
     },
     DraftsList {

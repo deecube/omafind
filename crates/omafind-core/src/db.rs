@@ -1064,6 +1064,35 @@ impl IndexDb {
             .map_err(|e| e.to_string())
     }
 
+    pub fn update_draft(
+        &self,
+        draft_id: &str,
+        to: &[String],
+        cc: &[String],
+        subject: &str,
+        body: &str,
+    ) -> Result<DraftRecord, String> {
+        self.expire_stale_drafts()?;
+        if to.is_empty() {
+            return Err("Draft requires at least one recipient in 'To'.".to_string());
+        }
+        let to_json = serde_json::to_string(to).map_err(|e| e.to_string())?;
+        let cc_json = serde_json::to_string(cc).map_err(|e| e.to_string())?;
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE drafts SET to_json = ?1, cc_json = ?2, subject = ?3, body = ?4
+                 WHERE draft_id = ?5 AND status IN ('pending', 'awaiting_ui')",
+                params![to_json, cc_json, subject, body, draft_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Draft not found or no longer editable.".to_string());
+        }
+        self.get_draft(draft_id)?
+            .ok_or_else(|| "Updated draft disappeared unexpectedly.".to_string())
+    }
+
     pub fn list_drafts(&self, include_closed: bool) -> Result<Vec<DraftRecord>, String> {
         self.expire_stale_drafts()?;
         let sql = if include_closed {
@@ -1658,10 +1687,27 @@ mod tests {
         assert!(db.verify_draft_nonce(&draft.draft_id, &nonce).unwrap());
         assert!(!db.verify_draft_nonce(&draft.draft_id, "wrong-nonce").unwrap());
 
+        let edited = db
+            .update_draft(
+                &draft.draft_id,
+                &["updated@example.com".into()],
+                &["mgr@example.com".into()],
+                "Updated Subject",
+                "Updated body text.",
+            )
+            .unwrap();
+        assert_eq!(edited.to, vec!["updated@example.com"]);
+        assert_eq!(edited.cc, vec!["mgr@example.com"]);
+        assert_eq!(edited.subject, "Updated Subject");
+        assert_eq!(edited.body, "Updated body text.");
+
         db.mark_draft_sent(&draft.draft_id, "<msg-1@example.com>")
             .unwrap();
         let saved = db.get_draft(&draft.draft_id).unwrap().unwrap();
         assert_eq!(saved.status, "sent");
+        assert!(db
+            .update_draft(&draft.draft_id, &["x@example.com".into()], &[], "No", "No")
+            .is_err());
 
         // Natural-language query with stopwords must match Kiran/Alex specifically via FTS prefix
         // and reject unrelated marketing noise even with a low-similarity orthogonal embedding.

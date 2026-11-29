@@ -1011,6 +1011,21 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                 Err(message) => DaemonResponse::Error { message },
             }
         }
+        Ok(DaemonRequest::UpdateDraft {
+            draft_id,
+            to,
+            cc,
+            subject,
+            body,
+        }) => match state.db.lock() {
+            Ok(db) => match db.update_draft(&draft_id, &to, &cc, &subject, &body) {
+                Ok(draft) => DaemonResponse::DraftUpdated { draft },
+                Err(message) => DaemonResponse::Error { message },
+            },
+            Err(e) => DaemonResponse::Error {
+                message: e.to_string(),
+            },
+        },
         Ok(DaemonRequest::ResolveDraft {
             draft_id,
             approve,
