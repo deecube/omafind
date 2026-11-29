@@ -70,20 +70,21 @@
 - [x] **Sensitivity Privacy Router + Split-Synthesis:** Local `/api/chat` NDJSON streaming (`qwen2.5:3b`, `keep_alive: "15m"`, `num_ctx: 2048`, `STATIC_SYSTEM_PROMPT` KV-prefix reuse), `< 20ms` zero-LLM lookup fast-path, `0.22ms` deterministic `fast_deidentify_query`, `omafind_query_private` MCP distillation, and calm offline Choice Cards.
 - [x] **Calibrated Hybrid Recall & WhatsApp:** Async `nomic-embed-text` batch embedder, stopword-free prefix FTS5 (`"term"*`), calibrated cosine gates (`>= 0.62` / `>= 0.44`), centered snippets, HTML filler stripping, and opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
 
-### Phase 5 (`v0.7.0`, In Progress) — Interactive Pairing, Attachments UX, Ranking Polish & Multi-Account Mail
-- [x] Streamline HUD question display and add interactive `EditDraftForm` (`To`, `Cc`, `Subject`, `Body`), AI draft revision in-place, and hardened `<omafind_draft>` parsing for small local models.
-- [ ] **End-to-End Email Draft Attachments:** Extend `update_draft` (`db.rs`, `ipc.rs`, `omafind-daemon`) with `validate_attachment_paths` support for editing attachments, add an `Attachments` field/file picker to `EditDraftForm` (`extension/src/components.tsx`), expose optional `"attachments"` paths in `buildUserContextPrompt` (`extension/src/api.ts`) so retrieved documents can be auto-attached, and consider optional `~/Downloads` root + `.docx` text extraction in `extract.rs`.
-- [ ] Run interactive `omafind auth add-whatsapp` QR pairing + Chromium/incognito `Ask Screen` (`SUPER + ALT + A`) checks on live desktop.
-- [x] Merge `documents_fts` filename matches with `chunks_fts` body hits + broad `OR` fallback before `limit` slicing (`q4_vendor_proposal.pdf` + `cloud_pricing_2026.csv` verified at `#1`/`#2`).
-- [x] Add adaptive `10s`/`60s` background embedder backlog polling + `omafind reindex --messages` cleanup pass (`messages_cleaned: 192`).
-- [x] Add `Open App Launcher (SUPER+ALT+Q)` quick-switch action (`Ctrl + L`) in `ask.tsx`.
-- [ ] Add clickable desktop notifications for drafts plus optional browser XOAUTH2 / multi-account `[connectors.email]`.
+### Phase 5 (`v0.7.0`, In Progress) — Spatial HUD, Live Type-Ahead Artifacts, Attachments & Multi-Account Mail
+- [x] Streamline HUD question display, add interactive `EditDraftForm` (`To`, `Cc`, `Subject`, `Body`), in-place AI draft revision (`Ctrl+E`), hardened `<omafind_draft>` parsing, and programmatic zero-send E2E tests.
+- [x] Adopt Omarchy-inspired idle drill-down navigation (`Menu`: `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`), full-width answer layout with compact italicized prompt captions, and menu-driven **Observability Inspector (`Actions → Advanced` / `Ctrl+Shift+O`)**.
+- [x] Merge `documents_fts` filename matches with `chunks_fts` body hits (`q4_vendor_proposal.pdf` + `cloud_pricing_2026.csv`), add adaptive `10s`/`60s` background embedder polling, `omafind reindex --messages` (`messages_cleaned: 192`), and `Open App Launcher` (`Ctrl + L`).
+- [ ] **Generous Vicinae HUD Window Sizing:** Configure `launcher_window.size` (`~1040 × 660` scaled cleanly to monitor resolution via `omafind install` / `~/.config/vicinae/settings.json`) to replace Vicinae's cramped `770 × 480` default.
+- [ ] **Live Type-Ahead Local Recall Across Files, Messages & Artifacts (`ask.tsx` + `omafind-core`):** Keep idle serene (`Menu` + top 3 `Recent`), then run `100%` local `unified_query` whenever `query.length >= 2` to display compact matching `Documents`, `Emails & WhatsApp`, `Drafts`, and **SQLite FTS5/vector-indexed Past Chats & Created Artifacts** beneath `Ask AI`.
+- [ ] **Strict Boundary Enforcement (`Vicinae Core` vs `omafind`):** Keep OS apps, clipboard history, calculator, snippets, and quick filename picks inside Vicinae (`SUPER + ALT + Q` + `Ctrl + L`), while unifying live personal-context search cleanly inside `omafind` (`SUPER + SPACE`) with deep scoped browsing remaining available in `Personal Context`.
+- [ ] **End-to-End Email Draft Attachments:** Extend `update_draft` (`db.rs`, `ipc.rs`, `omafind-daemon`) with `validate_attachment_paths` support for editing attachments, add an `Attachments` field/file picker to `EditDraftForm` (`extension/src/components.tsx`), expose optional `"attachments"` paths in `buildUserContextPrompt` (`extension/src/api.ts`), and consider optional `~/Downloads` root + `.docx` extraction in `extract.rs`.
+- [ ] Run interactive `omafind auth add-whatsapp` QR pairing + Chromium/incognito `Ask Screen` (`SUPER + ALT + A`) checks and add clickable desktop draft notifications + optional XOAUTH2 / multi-account `[connectors.email]`.
 
 ---
 
-## 4. Verification Criteria for `v0.3.0`
+## 4. Verification Criteria (`v0.3.0` – `v0.7.0`)
 - [x] `omarchy menu keybindings --print` shows `SUPER ALT + A → Ask Screen (omafind)` with **zero** duplicate `SUPER CTRL + A` entry.
-- [ ] Interactive UI check: Pressing `SUPER + ALT + A` opens **Ask Screen** (never Audio) and shows accurate active window, selection/clipboard, terminal `cwd` or browser tab, and crisp OCR text.
-- [x] `omafind context --json` & `--behind-vicinae --json` verified against dark terminal (`foot`: captured `terminal.cwd`, `terminal.command`, `selection`, and `ocrText`); Chromium & incognito interactive checks await manual browser run.
-- [x] `npm run lint`, `npx tsc --noEmit`, `npm run build`, `omafind doctor`, and `hyprctl configerrors` all pass cleanly.
-- [x] Tagged `v0.3.0` on `deecube/omafind` and synced to `vicinaehq/extensions#482`.
+- [ ] Interactive UI check (`v0.7.0`): Larger Vicinae window renders cleanly without text clipping; typing `>= 2` chars streams local files/emails/artifacts beneath `Ask AI`; `Actions → Advanced → Observability Inspector` opens telemetry on demand; Chromium/incognito `Ask Screen` works cleanly.
+- [x] `omafind context --json` & `--behind-vicinae --json` verified against dark terminal (`foot`); programmatic E2E draft creation/revision/edit/discard suite passed with zero emails sent.
+- [x] `npm run lint`, `npx tsc --noEmit`, `npm run build`, `cargo test --workspace --locked`, and `omafind doctor` all pass cleanly.
+- [x] Tagged `v0.3.0`–`v0.6.0` on `deecube/omafind` and synced `extension/` to `deecube/extensions` (`feat/ai-web-search`).

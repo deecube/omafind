@@ -23,25 +23,25 @@
 ### Shortcuts & Entry Flow (Current Deployment)
 | Shortcut | Command | Purpose |
 |---|---|---|
-| **`SUPER + SPACE`** | `~/.local/bin/omafind hud` (`vicinae state open` → close if open, else `vicinae cmd launch @deecube/ai-web-search:ask`) | Primary **Unified `omafind` HUD** fusing live `Pending Email Drafts`, `Documents & Notes`, `Emails & WhatsApp`, `Recent Chats`, and `Ask AI` on one surface while pre-warming Ollama |
-| **`SUPER + ALT + Q`** | `vicinae toggle` | Native **Vicinae App / Command / Clipboard Launcher** (fallback to `AI Web Search` automatically hydrates `unifiedQuery` + Sensitivity Privacy Router) |
+| **`SUPER + SPACE`** | `~/.local/bin/omafind hud` (`vicinae state open` → close if open, else `vicinae cmd launch @deecube/ai-web-search:ask`) | Primary **Personal Context & AI HUD** (`omafind`): shows a calm Omarchy-style navigation menu when idle, streams 100% local FTS5/vector matches across files, emails, messages, drafts, and prior artifacts as you type, and synthesizes answers or drafts safely |
+| **`SUPER + ALT + Q`** | `vicinae toggle` | Native **Vicinae OS Launcher**: app launching, window/focus, calculator, clipboard history, filename search (`files_search`), and system commands (falls back to `AI Web Search` with `unifiedQuery` hydration) |
 | **`SUPER + ALT + A`** | `~/.local/bin/omafind ask-screen` | Captures visible window / terminal `cwd` / browser tab / dark-aware OCR before toggling `@deecube/ai-web-search:screen` |
 | **`SUPER + ALT + SPACE`** | `{ menu = "root" }` | Omarchy system menu |
 
-Trying to rebuild an autonomous multi-step AI agent inside a launcher extension is the wrong product boundary. Terminal/IDE agents such as **Antigravity CLI (`agy`)** already excel at planning, iterating across tool calls, running web checks, and editing files.
+### Separation of Concerns: Vicinae Core vs `omafind` vs `agy`
+Trying to rebuild OS launcher primitives that Vicinae already owns (or autonomous multi-step coding agents that `agy` already owns) fragments the desktop. At the same time, Vicinae's root search cannot execute live async queries against custom SQLite FTS5 + Ollama vector indexes without launching an extension command. The boundary is therefore deliberate:
 
-`omafind` wins by **refusing to compete with `agy`** and instead owning the **Personal Context, Fast OS HUD, and Safe Action Layer** that `agy` lacks out of the box:
-
-| Capability | Vicinae Core + `vicinae mcp` *(Already Exists)* | `agy` CLI *(Agent Runtime)* | `omafind` (Rust `omafind-d` + `omafind mcp`) *(What We Build)* |
+| Capability | Vicinae Core + `vicinae mcp` *(Already Exists — Do Not Rebuild)* | `agy` CLI *(Agent Runtime)* | `omafind` (`omafind-d` + HUD) *(What We Own)* |
 |---|---|---|---|
-| **Unified OS HUD (`SUPER + SPACE` → `omafind hud`, Apps via `SUPER + ALT + Q`)** | Apps, filenames (`files_search`), clipboard (`clipboard_search_history`), snippets, `system_open` | Interactive session (higher latency) | Unified HUD (`ask.tsx`), `Ask Screen` (`SUPER + ALT + A`), inline & standalone **`Review Drafts`**, Omarchy theme/font sync, **"Continue in `agy`"** |
-| **Desktop & Screen Awareness** | None (beyond own window state) | Sees workspace files, not Wayland desktop behind terminal | Active monitor/workspace/window geometry, terminal `cwd`/process, browser tab metadata, dark-mode in-memory `grim + magick + tesseract` OCR |
-| **Full-Text & Semantic Document Search** | Filename search only (`vicinae fs query`) | On-demand `rg`/`fd` (no persistent PDF/note index) | Continuous Rust SQLite WAL FTS5 + Ollama vector cosine hybrid index across `~/Desktop`, `~/Documents`, Obsidian vaults, and PDFs (`pdftotext`) |
-| **Personal Comms (Email + WhatsApp)** | None | None | IMAP IDLE/Maildir + SMTP (`lettre`) + WhatsApp Multi-Device read-only sync, secrets in Linux Secret Service (`org.freedesktop.secrets`) |
-| **Privacy & Injection Firewall** | Caller-managed | General workspace permissions | `public` / `workspace` / `private_local` sensitivity tiers, untrusted data delimiters, secret redaction, OS-gated send confirmation, immutable audit log |
+| **OS Launcher & Quick Utilities (`SUPER + ALT + Q`)** | **Apps**, **filename search (`files_search`)**, **clipboard history (`clipboard_search_history`)**, snippets, calculator, **`system_open`** | Interactive terminal/IDE sessions | **Never duplicates** apps, clipboard history, or generic filename picking; exposes `Ctrl + L` quick pivot if user wants Vicinae Launcher |
+| **Personal Context & Artifact Search (`SUPER + SPACE`)** | None for full-text PDF/email/message/semantic recall | On-demand `rg`/`fd` (no persistent personal index) | **100% local live type-ahead search** (`< 25ms` FTS5 + `nomic-embed-text` vectors) across **document/PDF content, IMAP emails, WhatsApp, pending drafts, and previously created AI chats/artifacts** |
+| **Desktop & Screen Awareness** | None (beyond own window state) | Sees repo files, not Wayland desktop behind terminal | Active monitor/workspace/window geometry, terminal `cwd`/process, browser tab metadata, dark-mode in-memory `grim + magick + tesseract` OCR (`SUPER + ALT + A`) |
+| **Personal Comms & Safe Send** | None | None | IMAP sync + SMTP (`lettre`), opt-in read-only WhatsApp Multi-Device sync, Linux Secret Service (`org.freedesktop.secrets`), and out-of-band Draft Edit & Send gate |
+| **Privacy Firewall & Observability** | Caller-managed | General workspace permissions | `public` / `workspace` / `private_local` sensitivity tiers, zero-LLM fast-path, hybrid split-synthesis, and menu-accessible **Observability Inspector (`Advanced → Ctrl+Shift+O`)** |
 
-### What We Deliberately Reuse From Vicinae (`v0.30.1`)
-Probing `vicinae mcp` confirms Vicinae already provides `clipboard_search_history`, `clipboard_read_entry`, `files_search`, `system_open`, and config/theme management over stdio MCP. **`omafind mcp` MUST NOT duplicate those tools.** Instead, `omafind install --with-mcp` configures **both** `vicinae` and `omafind` in `~/.gemini/config/mcp_config.json`.
+### What We Deliberately Reuse From Vicinae (`v0.30.1+`)
+* **MCP Coexistence:** `omafind install --with-mcp` registers **both** `vicinae` (`clipboard_search_history`, `clipboard_read_entry`, `files_search`, `system_open`) and `omafind` side-by-side so `omafind mcp` never duplicates Vicinae primitives.
+* **Window Sizing & Canvas Allocation:** Vicinae defaults `launcher_window.size` to `770 × 480`, which cramps Markdown answers, inline drafts, and master-detail previews into narrow truncated columns. `omafind install` / `~/.config/vicinae/settings.json` should size `launcher_window.size` generously (e.g., `1040 × 660` scaled cleanly to the active display while preserving Vicinae's ~`1.6:1` aspect ratio) so answers and type-ahead personal context hits have room to breathe.
 
 ---
 
@@ -152,17 +152,16 @@ sequenceDiagram
 
 ---
 
-### Flow 2 — Sub-25ms Personal Recall & `< 20ms` Zero-LLM Lookup (`SUPER + SPACE`, 100% Local)
-**Goal:** *"Find recent emails from Kiran or what Ahmed sent on WhatsApp about the database port."*
+### Flow 2 — Calm Menu-to-Live-Search Personal Recall (`SUPER + SPACE`, 100% Local)
+**Goal:** *"Open the HUD cleanly, find a file/email/message/past artifact while typing, or ask a question without unnecessary LLM latency."*
 
-1. User presses **`SUPER + SPACE`** → `omafind hud` launches the Unified HUD (`@deecube/ai-web-search:ask`) directly and fires non-blocking `warmOllamaModel` (`qwen2.5:3b`, `keep_alive: "15m"`).
-2. As the user types, `ask.tsx` queries `$XDG_RUNTIME_DIR/omafind.sock` (`unified_query`) against `omafind-d`.
-3. `omafind-d` extracts intent (`parse_unified_query_intent`), strips conversational stopwords (`extract_search_terms`), embeds extracted keywords only, and runs hybrid FTS5 prefix BM25 + calibrated `nomic-embed-text` cosine gates (`>= 0.62` standalone / `>= 0.44` corroborating) with RRF ranking across documents, IMAP emails, and WhatsApp messages.
-4. Vicinae displays grouped hits inline (`Pending Email Drafts`, `Documents & Notes`, `Emails & WhatsApp`, `Recent Chats`) plus top `Ask` row with zero cloud API calls.
-5. User presses:
-   - **`Enter`** on a pure lookup query (*"do i have any recent emails from X?"*) → **`tryZeroLlmLookupAnswer`** renders an instant Markdown summary in **`< 20ms` (`0ms` LLM)**, OR **`Ctrl + R`** to synthesize deeper prose locally via `qwen2.5:3b` (`/api/chat`, KV-prefix pinned),
-   - **`Ctrl + Return`** to force web verification toggle, or
-   - **`Ctrl + Shift + G`** to escalate captured context straight into `agy`.
+1. User presses **`SUPER + SPACE`** → `omafind hud` launches `@deecube/ai-web-search:ask` in an enlarged Vicinae canvas (`~1040 × 660`) and fires non-blocking `warmOllamaModel` (`qwen2.5:3b`, `keep_alive: "15m"`).
+2. **Idle State (`query === ""`):** Following Omarchy's calm single-line menu navigation (`omarchy.menu`), the HUD displays **no noisy file/email dumps or dead placeholder rows** — only clean drill-down rows (**Menu:** `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`) and the top 3 **Recent** chats (`Enter` drills in, `Esc` pops back).
+3. **As the User Types (`query.length >= 2`):** `ask.tsx` queries `$XDG_RUNTIME_DIR/omafind.sock` (`unified_query`) **100% locally** against `omafind-d`. `omafind-d` runs stopword-free FTS5 prefix BM25 + calibrated `nomic-embed-text` cosine scoring across **Documents, IMAP Emails, WhatsApp messages, Pending Drafts, and Saved AI Chats / Artifacts**.
+4. Matching personal hits appear incrementally below **`Ask AI`** (only shown once typing begins!) so the user can open a file/thread/draft directly in **`< 25ms`**, OR press **`Enter`** on **`Ask AI`** to:
+   - Render an instant `< 20ms` zero-LLM answer via **`tryZeroLlmLookupAnswer`** for pure lookup queries (`Ctrl + R` for Ollama prose synthesis), or
+   - Synthesize privately via `qwen2.5:3b` (or hybrid split-synthesis / cloud when permitted).
+5. **Menu-Driven Observability (`Actions → Advanced` / `Ctrl+Shift+O`):** Pipeline traces (TTFT, retrieval ms, web search ms), hit relevance scores, sensitivity tiers, Ollama health, and vector index coverage live in the pushed **`ObservabilityView`** inspector rather than cluttering the default workflow.
 
 ---
 
@@ -355,15 +354,18 @@ CREATE TABLE IF NOT EXISTS drafts (
 
 Users should never have to think about which command to open or which LLM backend is safe for the data in front of them, nor should they suffer jarring window jumps between launcher, terminal, and mail dialogs.
 
-#### A. Unified Surface Principle (`SUPER + SPACE` Direct HUD + `SUPER + ALT + Q` Launcher + `SUPER + ALT + A` Screen)
-* **Direct `SUPER + SPACE` HUD (`omafind hud`):** Opens `@deecube/ai-web-search:ask` directly (toggling closed if already open), immediately surfacing `< 25ms` local matches (`Pending Email Drafts`, `Documents & Notes`, `Emails & WhatsApp`, `Recent Chats`) alongside `Ask` without an intermediate launcher hop. Native app/clipboard/calculator launching remains one chord away on **`SUPER + ALT + Q`** (`vicinae toggle`), whose fallback into `AI Web Search` also automatically hydrates `unifiedQuery` context before synthesis.
-* **Calm `SUPER + ALT + A` (`Ask Screen`):** Captures active window context quietly (`omafind context --json`) and shows one compact context pill (`foot · ~/Work` or `Chromium · page title`) rather than cluttering the main canvas with raw OCR dumps.
-* **In-Place Personal Workflows & Inline Draft Approval:** Multi-step personal queries (*local docs + screen diff + web verify + email draft*) run inline inside the same Vicinae `<Detail>` stream via `omafind-d` and render an **inline Draft Action Card** (`Enter` = Send Now with same-UID out-of-band confirmation nonce, `Ctrl+E` = Open in Mail Client, `Ctrl+X` = Discard) — zero forced terminal popup. `Continue in agy` (`Ctrl+Shift+G`) stays an optional escape hatch for heavy coding/shell automation.
+#### A. Omarchy-Inspired HUD Hierarchy, Window Sizing & Idle vs Active Search
+* **Separation of Responsibilities:** Vicinae Core (`SUPER + ALT + Q`) remains the authoritative OS launcher for apps, calculator, snippets, clipboard history, and quick filename picks (`files_search`). `omafind` (`SUPER + SPACE`) avoids rebuilding those primitives and focuses strictly on **local semantic/full-text recall across personal context & artifacts**, **Wayland screen awareness**, **private/hybrid synthesis**, and **out-of-band email drafting/sending**.
+* **Generous Spatial Allocation:** Because Vicinae's stock `launcher_window.size` (`770 × 480`) clips master-detail rows and squeezes answers/drafts, `omafind install` configures a roomier desktop footprint (default target `1040 × 660`, clamped to monitor resolution) while `ConversationDetailView` hides `<Detail.Metadata>` sidebars by default so answers and email previews span **100% of the canvas** with compact italicized prompt headers (`*query*`) rather than oversized `H2` banners.
+* **Idle vs Live Type-Ahead States:**
+  * *When Idle (`query === ""`):* Only clean Omarchy drill-down rows (**Menu:** `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`) and top 3 `Recent` chats are shown — zero unasked-for document/email spam and no dead placeholder `Ask AI` row.
+  * *While Typing (`query.length >= 2`):* `Ask AI` appears at the top alongside **100% local live matches** (`Documents & PDFs`, `Emails & WhatsApp`, `Drafts`, and `Saved Chats / Artifacts`) returned over `$XDG_RUNTIME_DIR/omafind.sock`. Every match can be opened/resumed directly without invoking an LLM, or fed directly into synthesis.
+* **In-Place Personal Workflows & Draft Editing:** Multi-step personal queries (*local docs + web verify + email draft*) render a clean inline draft card (`Review & Edit Draft` `Enter` → `EditDraftForm` modifying the same `draft_id` in-place; `Revise Draft with AI` `Ctrl+E`; `Send Draft As-Is` `Ctrl+Shift+Enter`; `Discard` `Ctrl+X`). `Continue in agy` (`Ctrl+Shift+G`) stays available in `Advanced` for heavy repo/terminal automation.
 
 #### B. Automatic Sensitivity-Tiered Cloud/Local Routing
 
 ```text
-User Query q + Retrieved Context C (documents, emails, WhatsApp, screen)
+User Query q + Retrieved Context C (documents, emails, WhatsApp, saved artifacts, screen)
   │
   ├──► Lookup Fast-Path Check (if personal-only & pure lookup & not Ctrl+R):
   │      └──► Instant Markdown summary straight from FTS5/hybrid hits (< 20ms, 0ms LLM)
@@ -384,9 +386,9 @@ User Query q + Retrieved Context C (documents, emails, WhatsApp, screen)
            [Show Local Excerpts Only] | [Setup Ollama Guide] | [Consent Cloud Once]
 ```
 
-#### C. Clean Metadata Indicator & MCP Private Distillation
-* Vicinae `<Detail.Metadata>` shows one quiet status label: **`Private · Local Ollama`**, **`Hybrid (Local + Anon Web)`**, or **`Cloud + Web`**.
-* For external cloud MCP clients (`agy`, Claude Code), raw `private_local` bodies stay blocked (`cloud_mcp_allow_private = false`); instead, `omafind_query_private(question)` delegates locally to Ollama inside `omafind-d` and returns only a redacted, minimized answer.
+#### C. Layered Observability (`Actions → Advanced`) & MCP Private Distillation
+* **Clean by Default, Observable on Demand:** Route tags, hit relevance scores, `sensitivity` labels, chunk line ranges, TTFT/retrieval latency waterfalls, and daemon/vector index counts are intentionally hidden from the default UI and surfaced cleanly inside **Actions (`Ctrl+K`) → Advanced → Observability Inspector (`Ctrl+Shift+O`)** (plus an optional **Show/Hide Inline Telemetry** toggle inside `ConversationDetailView`).
+* **MCP Private Distillation:** For external cloud MCP clients (`agy`, Claude Code), raw `private_local` bodies stay blocked (`cloud_mcp_allow_private = false`); instead, `omafind_query_private(question)` delegates locally to Ollama inside `omafind-d` and returns only a redacted, minimized answer.
 
 ---
 
@@ -490,12 +492,15 @@ exclude_chats = []                         # Optional chat names/JIDs to skip
 - [x] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` (`whatsapp-rust` `0.7` + `qr2term`) QR/pair-code pairing + `whatsapp.db` session store + passive live/history sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
 - [x] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, WhatsApp sync health, and updated Hyprland bindings.
 
-### Phase 5 (`v0.7.0`, Next) — Interactive Pairing, Ranking Polish & Multi-Account Sync
-- [ ] **Live Interactive Pairing & Verification:** Run `omafind auth add-whatsapp` QR pairing against a real device, verify `Ask Screen` (`SUPER + ALT + A`) on Chromium + incognito windows, and verify live WhatsApp/IMAP ingestion + inline draft send in the `SUPER + SPACE` HUD.
-- [x] **Document Title/Filename Ranking Boost (`db.rs`):** Merged `documents_fts` title/filename hits with `chunks_fts` body hits + broad `OR` fallback slots prior to `limit` slicing so multi-file queries (e.g., comparing `cloud_pricing_2026.csv` vs `q4_vendor_proposal.pdf`) rank named files at `#1` and `#2`.
-- [x] **Adaptive Embedder Pacing & Message Re-Sanitization:** Adaptive background `/api/embed` loop (`10s` when backlog exists, `60s` when idle) + `omafind reindex --messages` (`messages_fts` rebuild stripping legacy HTML preheaders across 192 rows).
-- [x] **Launcher Pivot (`Ctrl + L`):** Added quick-switch `Open App Launcher (SUPER+ALT+Q)` (`Ctrl + L`) in `ask.tsx`.
-- [ ] **Desktop Draft Notifications & XOAUTH2 / Multi-Account Mail:** Clickable desktop notifications for incoming drafts/messages, browser OAuth2 PKCE refresh via `SecretVault`, and array-based `[connectors.email]` profiles.
+### Phase 5 (`v0.7.0`, In Progress) — Spatial HUD, Live Type-Ahead Artifacts, Attachments & Multi-Account Sync
+- [x] **Document Title/Filename Ranking Boost (`db.rs`):** Merged `documents_fts` title/filename hits with `chunks_fts` body hits + broad `OR` fallback slots prior to `limit` slicing so multi-file queries rank named files accurately.
+- [x] **Adaptive Embedder Pacing & Message Re-Sanitization:** Adaptive background `/api/embed` loop (`10s` backlog / `60s` idle) + `omafind reindex --messages` (`messages_fts` rebuild across 192 rows).
+- [x] **Editable Draft UX & Programmatic E2E Verification (`40b54df`..`bcf287f`):** Inline `EditDraftForm` (`To`, `Cc`, `Subject`, `Body`), in-place AI revision (`Ctrl+E`), hardened `<omafind_draft>` parser, and zero-send live E2E test verification.
+- [x] **Omarchy-Inspired HUD & Layered Observability (`2ff441b`..`42f9fdd`):** Serene idle menu (`Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`), full-width answer layout (`Detail.Metadata` off by default, compact italicized prompt caption), hidden idle `Ask AI` placeholder, and `Actions → Advanced → Observability Inspector` (`Ctrl+Shift+O`).
+- [ ] **Generous Vicinae Window Canvas:** Configure `launcher_window.size` (`~1040 × 660`, display-scaled in `omafind install` / `~/.config/vicinae/settings.json`) so answers, drafts, and master-detail columns have adequate width and height vs Vicinae's `770 × 480` default.
+- [ ] **Live Type-Ahead Local Recall Across All Context & Artifacts:** Trigger `100%` local `unified_query` once `query.length >= 2` in `ask.tsx` to surface compact unclipped matches (files/PDFs, emails, WhatsApp, pending drafts, **and indexed past AI chats/artifacts** persisted in SQLite FTS5 + vectors) beneath `Ask AI`, keeping idle serene and never duplicating Vicinae Core's app/clipboard/filename primitives.
+- [ ] **End-to-End Email Draft Attachments:** Extend `update_draft` with `validate_attachment_paths`, add `Attachments` editing/picker in `EditDraftForm`, and expose `"attachments"` hints in `buildUserContextPrompt` (plus optional `~/Downloads` root + `.docx` extraction).
+- [ ] **Live Interactive Pairing & Multi-Account Mail:** Run `omafind auth add-whatsapp` QR pairing against a real device, verify `Ask Screen` (`SUPER + ALT + A`) on Chromium + incognito, add clickable draft notifications, and support XOAUTH2 / multi-account `[connectors.email]`.
 
 ---
 
