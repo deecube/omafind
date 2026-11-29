@@ -292,6 +292,7 @@ async fn call_search_messages(
         connector: connector.clone(),
         sender: sender.clone(),
         since_ts,
+        archived: None,
         allow_private,
         limit,
     };
@@ -397,7 +398,7 @@ async fn call_get_thread(
         max_messages,
     };
     let messages = match send_ipc_request(&req).await {
-        Ok(DaemonResponse::ThreadMessages { messages }) => messages,
+        Ok(DaemonResponse::ThreadMessages { messages, .. }) => messages,
         Ok(DaemonResponse::Error { message }) => return Err(message),
         _ => {
             let db = IndexDb::open(&db_path())?;

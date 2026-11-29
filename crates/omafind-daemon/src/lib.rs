@@ -1,5 +1,5 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use omafind_connectors::email::imap::sync_email_account;
+use omafind_connectors::email::imap::{run_email_idle_listener, sync_email_account};
 use omafind_connectors::email::smtp::send_draft_via_smtp;
 use omafind_connectors::whatsapp::run_whatsapp_listener;
 use omafind_core::chunker::chunk_text;
@@ -22,12 +22,12 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 const APPROVAL_WAIT_SECS: u64 = 180;
 const DRAFT_TTL_SECS: i64 = 86_400;
@@ -44,8 +44,10 @@ pub struct DaemonState {
     pub vault: SecretVault,
     pub ollama: OllamaClient,
     pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
-    email_sync_lock: AsyncMutex<()>,
+    email_sync_lock: Arc<AsyncMutex<()>>,
     embedding_busy: AtomicBool,
+    update_seq: AtomicU64,
+    update_tx: watch::Sender<(u64, String)>,
 }
 
 impl DaemonState {
@@ -57,6 +59,7 @@ impl DaemonState {
     ) -> Result<Self, String> {
         let policy = PolicyMatcher::from_config(&config)?;
         let ollama = OllamaClient::new(&config.ollama.url)?;
+        let (update_tx, _) = watch::channel((1u64, "init".to_string()));
         Ok(Self {
             config,
             policy,
@@ -65,9 +68,16 @@ impl DaemonState {
             vault,
             ollama,
             pending_approvals: Mutex::new(HashMap::new()),
-            email_sync_lock: AsyncMutex::new(()),
+            email_sync_lock: Arc::new(AsyncMutex::new(())),
             embedding_busy: AtomicBool::new(false),
+            update_seq: AtomicU64::new(1),
+            update_tx,
         })
+    }
+
+    pub fn notify_update(&self, kind: &str) {
+        let seq = self.update_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.update_tx.send((seq, kind.to_string()));
     }
 }
 
@@ -710,7 +720,11 @@ async fn sync_email_now(state: &DaemonState) -> Result<EmailSyncSummary, String>
         .load_email_credentials(&email_cfg.account_name)
         .await?
         .ok_or_else(|| "No email credentials stored in Secret Service (run: omafind auth add-email)".to_string())?;
-    sync_email_account(email_cfg, &creds, &state.db).await
+    let summary = sync_email_account(email_cfg, &creds, &state.db).await?;
+    if summary.messages_upserted > 0 {
+        state.notify_update("email");
+    }
+    Ok(summary)
 }
 
 fn spawn_desktop_prompt(draft_subject: &str, recipients: &[String]) {
@@ -1042,18 +1056,20 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             connector,
             sender,
             since_ts,
+            archived,
             allow_private,
             limit,
         }) => {
             let health = ollama_health(&state).await;
             let q_vec = embed_query_if_ready(&state, &query, &health).await;
             match state.db.lock() {
-                Ok(db) => match db.search_messages_hybrid(
+                Ok(db) => match db.search_messages_hybrid_filtered(
                     &query,
                     q_vec.as_deref(),
                     connector.as_deref(),
                     sender.as_deref(),
                     since_ts,
+                    archived,
                     allow_private,
                     limit,
                 ) {
@@ -1071,13 +1087,56 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             max_messages,
         }) => match state.db.lock() {
             Ok(db) => match db.get_thread(&thread_id, allow_private, max_messages) {
-                Ok(messages) => DaemonResponse::ThreadMessages { messages },
+                Ok(messages) => {
+                    let total_count = db.count_thread_messages(&thread_id, allow_private).ok();
+                    DaemonResponse::ThreadMessages {
+                        messages,
+                        total_count,
+                    }
+                }
                 Err(message) => DaemonResponse::Error { message },
             },
             Err(e) => DaemonResponse::Error {
                 message: e.to_string(),
             },
         },
+        Ok(DaemonRequest::WaitForUpdate {
+            since_seq,
+            timeout_ms,
+        }) => {
+            let mut rx = state.update_tx.subscribe();
+            let (cur_seq, cur_kind) = rx.borrow_and_update().clone();
+            if since_seq == 0 {
+                DaemonResponse::UpdateNotification {
+                    seq: cur_seq,
+                    changed: false,
+                    kind: cur_kind,
+                }
+            } else if cur_seq > since_seq {
+                DaemonResponse::UpdateNotification {
+                    seq: cur_seq,
+                    changed: true,
+                    kind: cur_kind,
+                }
+            } else {
+                let wait_dur = Duration::from_millis(timeout_ms.unwrap_or(20_000).clamp(500, 30_000));
+                match tokio::time::timeout(wait_dur, rx.changed()).await {
+                    Ok(Ok(())) => {
+                        let (new_seq, new_kind) = rx.borrow().clone();
+                        DaemonResponse::UpdateNotification {
+                            seq: new_seq,
+                            changed: new_seq > since_seq,
+                            kind: new_kind,
+                        }
+                    }
+                    _ => DaemonResponse::UpdateNotification {
+                        seq: cur_seq,
+                        changed: false,
+                        kind: "timeout".into(),
+                    },
+                }
+            }
+        }
         Ok(DaemonRequest::CreateDraft {
             to,
             cc,
@@ -1317,20 +1376,22 @@ pub async fn run_daemon(
         }
     });
 
-    if state.config.connectors.email.enabled {
-        let email_state = Arc::clone(&state);
-        let interval_secs = state.config.connectors.email.sync_interval_secs.max(30);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-            loop {
-                ticker.tick().await;
-                if let Err(err) = sync_email_now(&email_state).await {
-                    eprintln!("[omafind-d] email sync notice: {err}");
-                }
-            }
+    let (email_tx, email_rx) = oneshot::channel::<()>();
+    let email_handle = if state.config.connectors.email.enabled {
+        let email_cfg = state.config.connectors.email.clone();
+        let email_vault = state.vault.clone();
+        let email_db = Arc::clone(&state.db);
+        let email_lock = Arc::clone(&state.email_sync_lock);
+        let notify_state = Arc::clone(&state);
+        let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |kind| {
+            notify_state.notify_update(kind);
         });
-    }
+        Some(tokio::spawn(async move {
+            run_email_idle_listener(email_cfg, email_vault, email_db, email_lock, email_rx, Some(cb)).await;
+        }))
+    } else {
+        None
+    };
 
     // Async background Ollama dense-vector embedder (adaptive 10s while catching up, 60s when idle)
     if state.config.ollama.enabled {
@@ -1345,14 +1406,18 @@ pub async fn run_daemon(
         });
     }
 
-    // Read-only WhatsApp Multi-Device listener if linked & enabled
+    // Read-only WhatsApp Multi-Device listener if linked & enabled (Noise WebSocket push)
     let (wa_tx, wa_rx) = oneshot::channel::<()>();
     let wa_handle = if state.config.connectors.whatsapp.enabled {
         let wa_cfg = state.config.connectors.whatsapp.clone();
         let wa_db = whatsapp_db_path();
         let db_arc = Arc::clone(&state.db);
+        let notify_state = Arc::clone(&state);
+        let cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |kind| {
+            notify_state.notify_update(kind);
+        });
         Some(tokio::spawn(async move {
-            run_whatsapp_listener(wa_cfg, wa_db, db_arc, wa_rx).await;
+            run_whatsapp_listener(wa_cfg, wa_db, db_arc, wa_rx, Some(cb)).await;
         }))
     } else {
         None
@@ -1397,14 +1462,25 @@ pub async fn run_daemon(
 
             let batch: Vec<PathBuf> = pending.drain().collect();
             let st = Arc::clone(&watch_state);
-            let _ = tokio::task::spawn_blocking(move || {
+            let changed_fs = tokio::task::spawn_blocking(move || {
+                let mut any_changed = false;
                 if let Ok(mut db) = st.db.lock() {
                     for path in batch {
-                        let _ = index_file(&mut db, &st.config, &st.policy, &path);
+                        if matches!(
+                            index_file(&mut db, &st.config, &st.policy, &path),
+                            Ok(IndexFileOutcome::Indexed | IndexFileOutcome::Removed)
+                        ) {
+                            any_changed = true;
+                        }
                     }
                 }
+                any_changed
             })
-            .await;
+            .await
+            .unwrap_or(false);
+            if changed_fs {
+                watch_state.notify_update("files");
+            }
         }
     });
 
@@ -1431,6 +1507,10 @@ pub async fn run_daemon(
         }
     }
 
+    let _ = email_tx.send(());
+    if let Some(h) = email_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    }
     let _ = wa_tx.send(());
     if let Some(h) = wa_handle {
         let _ = tokio::time::timeout(Duration::from_secs(5), h).await;

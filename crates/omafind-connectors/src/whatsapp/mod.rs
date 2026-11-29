@@ -1,11 +1,12 @@
 use diesel::connection::SimpleConnection;
 use omafind_core::config::{ensure_secure_dir, ensure_secure_file, WhatsAppConnectorConfig};
 use omafind_core::db::{
-    migrate_sqlite_to_sqlcipher_if_plaintext, sqlcipher_key_pragma, unix_secs, IndexDb, MessageInput,
+    migrate_sqlite_to_sqlcipher_if_plaintext, read_wa_lid_mappings,
+    reset_wa_appstate_for_archive_sync, sqlcipher_key_pragma, unix_secs, IndexDb, MessageInput,
 };
 use omafind_core::redact::redact_secrets;
 use omafind_core::vault::SecretVault;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -23,42 +24,99 @@ use whatsapp_rust::Jid;
 
 const WA_UPSERT_BATCH_SIZE: usize = 200;
 const WA_MAX_QUOTED_CHARS: usize = 100;
+const WA_APPSTATE_RESYNC_KV: &str = "wa_appstate_resync_v2";
+
+pub type WaChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Default)]
 struct WaNameCache {
     chat_names: HashMap<String, String>,
     push_names: HashMap<String, String>,
     archived_chats: HashMap<String, bool>,
+    full_aliases: HashMap<String, Vec<String>>,
 }
 
 impl WaNameCache {
+    fn record_alias(&mut self, a: &str, b: &str) {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || b.is_empty() || a == b {
+            return;
+        }
+        let entry_a = self.full_aliases.entry(a.to_string()).or_default();
+        if !entry_a.iter().any(|x| x == b) {
+            entry_a.push(b.to_string());
+        }
+        let entry_b = self.full_aliases.entry(b.to_string()).or_default();
+        if !entry_b.iter().any(|x| x == a) {
+            entry_b.push(a.to_string());
+        }
+        if let Some(&arch) = self.archived_chats.get(a).or_else(|| self.archived_chats.get(&short_jid(a))) {
+            self.archived_chats.entry(b.to_string()).or_insert(arch);
+        } else if let Some(&arch) = self.archived_chats.get(b).or_else(|| self.archived_chats.get(&short_jid(b))) {
+            self.archived_chats.entry(a.to_string()).or_insert(arch);
+        }
+        if let Some(name) = self.chat_names.get(a).cloned() {
+            self.chat_names.entry(b.to_string()).or_insert(name);
+        } else if let Some(name) = self.chat_names.get(b).cloned() {
+            self.chat_names.entry(a.to_string()).or_insert(name);
+        }
+    }
+
+    fn all_full_jids(&self, jid: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if !jid.is_empty() && seen.insert(jid.to_string()) {
+            out.push(jid.to_string());
+        }
+        if let Some(list) = self.full_aliases.get(jid) {
+            for alias in list {
+                if seen.insert(alias.clone()) {
+                    out.push(alias.clone());
+                }
+            }
+        }
+        out
+    }
+
     fn record_archived(&mut self, jid: &str, archived: bool) {
         if jid.is_empty() {
             return;
         }
-        self.archived_chats.insert(jid.to_string(), archived);
-        let short = short_jid(jid);
-        if !short.is_empty() && !jid.ends_with("@g.us") {
-            self.archived_chats.insert(short, archived);
+        let candidates = self.all_full_jids(jid);
+        for cand in candidates {
+            self.archived_chats.insert(cand.clone(), archived);
+            let short = short_jid(&cand);
+            if !short.is_empty() && !cand.ends_with("@g.us") {
+                self.archived_chats.insert(short, archived);
+            }
         }
     }
 
     fn is_archived(&self, jid: &str) -> bool {
-        self.archived_chats
-            .get(jid)
-            .or_else(|| self.archived_chats.get(&short_jid(jid)))
-            .copied()
-            .unwrap_or(false)
+        for cand in self.all_full_jids(jid) {
+            if let Some(&val) = self
+                .archived_chats
+                .get(&cand)
+                .or_else(|| self.archived_chats.get(&short_jid(&cand)))
+            {
+                return val;
+            }
+        }
+        false
     }
+
     fn record_chat(&mut self, jid: &str, name: &str) {
         let trimmed = name.trim();
         if jid.is_empty() || trimmed.is_empty() {
             return;
         }
-        self.chat_names.insert(jid.to_string(), trimmed.to_string());
-        let short = short_jid(jid);
-        if !short.is_empty() && !jid.ends_with("@g.us") {
-            self.chat_names.insert(short, trimmed.to_string());
+        for cand in self.all_full_jids(jid) {
+            self.chat_names.insert(cand.clone(), trimmed.to_string());
+            let short = short_jid(&cand);
+            if !short.is_empty() && !cand.ends_with("@g.us") {
+                self.chat_names.insert(short, trimmed.to_string());
+            }
         }
     }
 
@@ -67,28 +125,42 @@ impl WaNameCache {
         if jid.is_empty() || trimmed.is_empty() {
             return;
         }
-        self.push_names.insert(jid.to_string(), trimmed.to_string());
-        let short = short_jid(jid);
-        if !short.is_empty() {
-            self.push_names.insert(short, trimmed.to_string());
+        for cand in self.all_full_jids(jid) {
+            self.push_names.insert(cand.clone(), trimmed.to_string());
+            let short = short_jid(&cand);
+            if !short.is_empty() {
+                self.push_names.insert(short, trimmed.to_string());
+            }
         }
     }
 
     fn chat_name(&self, jid: &str) -> Option<String> {
-        self.chat_names
-            .get(jid)
-            .or_else(|| self.chat_names.get(&short_jid(jid)))
-            .cloned()
+        for cand in self.all_full_jids(jid) {
+            if let Some(found) = self
+                .chat_names
+                .get(&cand)
+                .or_else(|| self.chat_names.get(&short_jid(&cand)))
+            {
+                return Some(found.clone());
+            }
+        }
+        None
     }
 
     fn sender_name(&self, jid: &str, alt_jid: Option<&str>) -> Option<String> {
         let try_lookup = |candidate: &str| {
-            self.push_names
-                .get(candidate)
-                .or_else(|| self.push_names.get(&short_jid(candidate)))
-                .or_else(|| self.chat_names.get(candidate))
-                .or_else(|| self.chat_names.get(&short_jid(candidate)))
-                .cloned()
+            for cand in self.all_full_jids(candidate) {
+                if let Some(found) = self
+                    .push_names
+                    .get(&cand)
+                    .or_else(|| self.push_names.get(&short_jid(&cand)))
+                    .or_else(|| self.chat_names.get(&cand))
+                    .or_else(|| self.chat_names.get(&short_jid(&cand)))
+                {
+                    return Some(found.clone());
+                }
+            }
+            None
         };
         try_lookup(jid).or_else(|| alt_jid.and_then(try_lookup))
     }
@@ -105,6 +177,15 @@ struct IngestContext {
     names: Arc<RwLock<WaNameCache>>,
     ingested_count: Arc<AtomicUsize>,
     activity: Arc<Notify>,
+    on_change: Option<WaChangeCallback>,
+}
+
+impl IngestContext {
+    fn emit_change(&self, kind: &str) {
+        if let Some(cb) = &self.on_change {
+            cb(kind);
+        }
+    }
 }
 
 fn short_jid(jid: &str) -> String {
@@ -463,7 +544,7 @@ fn build_wa_history_message_input(
         sensitivity: cfg.sensitivity,
         body_text: redact_secrets(&body),
         attachments,
-        archived: conv.archived.unwrap_or(false),
+        archived: conv.archived.unwrap_or_else(|| names.is_archived(chat_jid)),
     })
 }
 
@@ -539,6 +620,25 @@ async fn handle_wa_event(
     logged_out_flag: Option<&AtomicBool>,
 ) {
     match &*event {
+        Event::Connected(_) => {
+            eprintln!("[omafind-d] WhatsApp WebSocket connected (real-time push active).");
+            ctx.activity.notify_waiters();
+        }
+        Event::Disconnected(disc) => {
+            eprintln!("[omafind-d] WhatsApp WebSocket disconnected: {:?}", disc.reason);
+        }
+        Event::StreamError(err) => {
+            eprintln!("[omafind-d] WhatsApp stream notice: code={}", err.code);
+        }
+        Event::ConnectFailure(fail) => {
+            eprintln!("[omafind-d] WhatsApp connect notice: {:?}", fail.reason);
+        }
+        Event::OfflineSyncPreview(preview) => {
+            eprintln!(
+                "[omafind-d] WhatsApp offline catchup queued (messages={}, notifications={}).",
+                preview.messages, preview.notifications
+            );
+        }
         Event::LoggedOut(_) => {
             if let Some(flag) = logged_out_flag {
                 flag.store(true, Ordering::SeqCst);
@@ -553,6 +653,7 @@ async fn handle_wa_event(
             }
         }
         Event::ContactUpdate(cu) => {
+            let cu_jid = cu.jid.to_string();
             let best = cu
                 .action
                 .full_name
@@ -560,10 +661,21 @@ async fn handle_wa_event(
                 .or(cu.action.first_name.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            if let Ok(mut cache) = ctx.names.write() {
+                if let Some(pn) = cu.action.pn_jid.as_deref() {
+                    cache.record_alias(&cu_jid, pn);
+                }
+                if let Some(lid) = cu.action.lid_jid.as_deref() {
+                    cache.record_alias(&cu_jid, lid);
+                }
+                if let (Some(pn), Some(lid)) = (cu.action.pn_jid.as_deref(), cu.action.lid_jid.as_deref()) {
+                    cache.record_alias(pn, lid);
+                }
+            }
             if let Some(name) = best {
-                if let Ok(mut cache) = ctx.names.write() {
-                    cache.record_chat(&cu.jid.to_string(), name);
-                    cache.record_push_name(&cu.jid.to_string(), name);
+                let candidates = if let Ok(mut cache) = ctx.names.write() {
+                    cache.record_chat(&cu_jid, name);
+                    cache.record_push_name(&cu_jid, name);
                     if let Some(pn) = cu.action.pn_jid.as_deref() {
                         cache.record_chat(pn, name);
                         cache.record_push_name(pn, name);
@@ -571,6 +683,14 @@ async fn handle_wa_event(
                     if let Some(lid) = cu.action.lid_jid.as_deref() {
                         cache.record_chat(lid, name);
                         cache.record_push_name(lid, name);
+                    }
+                    cache.all_full_jids(&cu_jid)
+                } else {
+                    vec![cu_jid.clone()]
+                };
+                if let Ok(db) = ctx.db.lock() {
+                    for cand in candidates {
+                        let _ = db.update_whatsapp_chat_label(&cand, name);
                     }
                 }
             }
@@ -583,24 +703,58 @@ async fn handle_wa_event(
         Event::ArchiveUpdate(upd) => {
             let archived = upd.action.archived.unwrap_or(false);
             let jid_str = upd.jid.to_string();
-            if let Ok(mut cache) = ctx.names.write() {
-                cache.record_archived(&jid_str, archived);
+            if let Ok(Some(entry)) = client.get_lid_pn_entry(&upd.jid).await {
+                if let Ok(mut cache) = ctx.names.write() {
+                    cache.record_alias(&format!("{}@lid", entry.lid), &format!("{}@s.whatsapp.net", entry.phone_number));
+                }
             }
+            let candidates = if let Ok(mut cache) = ctx.names.write() {
+                cache.record_archived(&jid_str, archived);
+                cache.all_full_jids(&jid_str)
+            } else {
+                vec![jid_str.clone()]
+            };
+            let mut updated_rows = 0usize;
             if let Ok(db) = ctx.db.lock() {
-                let _ = db.set_thread_archived(&format!("wa:{jid_str}"), archived);
+                for cand in candidates {
+                    if let Ok(n) = db.set_thread_archived(&format!("wa:{cand}"), archived) {
+                        updated_rows += n;
+                    }
+                }
+            }
+            if updated_rows > 0 {
+                eprintln!(
+                    "[omafind-d] WhatsApp archive sync: marked {updated_rows} row(s) archived={archived}."
+                );
+                ctx.emit_change("whatsapp_archive");
             }
         }
         Event::Messages(_) => {
             let mut batch = Vec::new();
             for inbound in event.messages() {
+                let chat_jid_str = inbound.info.source.chat.to_string();
+                let alt_jid_str = if inbound.info.source.is_from_me {
+                    inbound.info.source.recipient_alt.as_ref().map(|j| j.to_string())
+                } else {
+                    inbound.info.source.sender_alt.as_ref().map(|j| j.to_string())
+                };
+                if let Some(ref alt) = alt_jid_str {
+                    if !inbound.info.source.is_group {
+                        if let Ok(mut cache) = ctx.names.write() {
+                            cache.record_alias(&chat_jid_str, alt);
+                        }
+                    }
+                }
                 let (chat_name, sender_name) =
                     resolve_chat_and_sender_names(&client, &ctx.names, &inbound.info).await;
-                let chat_jid_str = inbound.info.source.chat.to_string();
                 let is_archived = ctx
                     .names
                     .read()
                     .ok()
-                    .is_some_and(|c| c.is_archived(&chat_jid_str));
+                    .is_some_and(|c| {
+                        c.is_archived(&chat_jid_str)
+                            || alt_jid_str.as_deref().is_some_and(|a| c.is_archived(a))
+                    });
                 if let Some(input) = build_wa_message_input_resolved(
                     &inbound.message,
                     &inbound.info,
@@ -625,6 +779,7 @@ async fn handle_wa_event(
                 ctx.ingested_count.fetch_add(written, Ordering::Relaxed);
                 eprintln!("[omafind] Synced {written} live WhatsApp message(s).");
                 ctx.activity.notify_waiters();
+                ctx.emit_change("whatsapp_message");
             }
         }
         Event::HistorySync(lazy) => {
@@ -646,6 +801,15 @@ async fn handle_wa_event(
                     }
                 }
                 for c in &conversations {
+                    if let Some(pn) = c.pn_jid.as_deref() {
+                        cache.record_alias(&c.id, pn);
+                    }
+                    if let Some(new_jid) = c.new_jid.as_deref() {
+                        cache.record_alias(&c.id, new_jid);
+                    }
+                    if let Some(old_jid) = c.old_jid.as_deref() {
+                        cache.record_alias(&c.id, old_jid);
+                    }
                     if let Some(arch) = c.archived {
                         cache.record_archived(&c.id, arch);
                     }
@@ -692,7 +856,13 @@ async fn handle_wa_event(
                 let cache_guard = ctx.names.read().ok();
                 for c in &conversations {
                     if let Some(arch) = c.archived {
-                        let _ = db_guard.set_thread_archived(&format!("wa:{}", c.id), arch);
+                        let candidates = cache_guard
+                            .as_ref()
+                            .map(|cg| cg.all_full_jids(&c.id))
+                            .unwrap_or_else(|| vec![c.id.clone()]);
+                        for cand in candidates {
+                            let _ = db_guard.set_thread_archived(&format!("wa:{cand}"), arch);
+                        }
                     }
                     let label_opt = c
                         .name
@@ -733,11 +903,16 @@ async fn handle_wa_event(
             let written = upsert_wa_batches(&ctx.db, batch);
             if written > 0 {
                 let total = ctx.ingested_count.fetch_add(written, Ordering::Relaxed) + written;
-                eprintln!("[omafind] Indexed {written} WhatsApp history message(s) (session total: {total}).");
+                eprintln!(
+                    "[omafind] Indexed {written} WhatsApp history message(s) across {} chat(s) (session total: {total}).",
+                    conversations.len()
+                );
                 ctx.activity.notify_waiters();
+                ctx.emit_change("whatsapp_history");
             }
         }
         Event::OfflineSyncCompleted(_) => {
+            eprintln!("[omafind-d] WhatsApp offline catchup completed.");
             ctx.activity.notify_waiters();
         }
         _ => {}
@@ -745,12 +920,17 @@ async fn handle_wa_event(
 }
 
 const INGEST_EVENT_KINDS: &[EventKind] = &[
+    EventKind::Connected,
+    EventKind::Disconnected,
+    EventKind::StreamError,
+    EventKind::ConnectFailure,
     EventKind::Messages,
     EventKind::HistorySync,
     EventKind::ArchiveUpdate,
     EventKind::ContactUpdate,
     EventKind::PushNameUpdate,
     EventKind::GroupUpdate,
+    EventKind::OfflineSyncPreview,
     EventKind::OfflineSyncCompleted,
     EventKind::LoggedOut,
 ];
@@ -787,10 +967,12 @@ async fn open_encrypted_wa_store(wa_db_path: &Path) -> Result<SqliteStore, Strin
 }
 
 async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<IngestContext>) {
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Allow initial AppState bootstrap (ArchiveUpdate/ContactUpdate) and initial offline sync to settle first
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // 1. Resolve all joined/archived group subjects in a single IQ call and update existing rows
     if let Ok(groups) = client.groups().get_participating().await {
+        let count = groups.len();
         for (jid, meta) in groups {
             let subject = meta.subject.trim();
             if subject.is_empty() {
@@ -804,6 +986,10 @@ async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<Inge
                 let _ = db.update_whatsapp_chat_label(&jid_str, subject);
             }
         }
+        if count > 0 {
+            eprintln!("[omafind-d] Resolved metadata for {count} WhatsApp group(s).");
+            ctx.emit_change("whatsapp_metadata");
+        }
     }
 
     // 2. When sync_days == 0 (all history), gently page older messages via PDO HistorySyncOnDemand
@@ -811,7 +997,7 @@ async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<Inge
         return;
     }
 
-    for _round in 0..4 {
+    for _round in 0..8 {
         let targets = {
             let Ok(db) = ctx.db.lock() else { break };
             db.list_whatsapp_backfill_targets().unwrap_or_default()
@@ -819,14 +1005,15 @@ async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<Inge
         let mut requested_any = false;
 
         for (chat_jid, oldest_msg_id, from_me, oldest_sent_at) in targets {
-            let done_key = format!("wa_backfill_done:{chat_jid}");
-            let already_done = ctx
+            let done_key = format!("wa_backfill_v2_done:{chat_jid}");
+            let miss_count: u8 = ctx
                 .db
                 .lock()
                 .ok()
                 .and_then(|db| db.get_kv(&done_key).ok().flatten())
-                .is_some_and(|v| v == "1");
-            if already_done {
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            if miss_count >= 2 {
                 continue;
             }
 
@@ -844,13 +1031,20 @@ async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<Inge
                 .and_then(|db| db.count_whatsapp_messages_in_chat(&chat_jid).ok())
                 .unwrap_or(0);
 
+            let notified = ctx.activity.notified();
             if client
                 .fetch_message_history(&jid, &oldest_msg_id, from_me, oldest_sent_at * 1000, 50)
                 .await
                 .is_ok()
             {
                 requested_any = true;
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                tokio::select! {
+                    _ = notified => {
+                        // Brief settle so Event::HistorySync finishes committing before checking DB count
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(7)) => {}
+                }
                 let after_count = ctx
                     .db
                     .lock()
@@ -859,7 +1053,11 @@ async fn run_wa_metadata_and_history_backfill(client: Arc<Client>, ctx: Arc<Inge
                     .unwrap_or(before_count);
                 if after_count <= before_count {
                     if let Ok(db) = ctx.db.lock() {
-                        let _ = db.set_kv(&done_key, "1");
+                        let _ = db.set_kv(&done_key, &(miss_count + 1).to_string());
+                    }
+                } else if miss_count > 0 {
+                    if let Ok(db) = ctx.db.lock() {
+                        let _ = db.set_kv(&done_key, "0");
                     }
                 }
             } else {
@@ -893,6 +1091,7 @@ pub async fn pair_whatsapp_interactive(
             names: Arc::new(RwLock::new(WaNameCache::default())),
             ingested_count: Arc::clone(&ingested_count),
             activity: Arc::clone(&activity),
+            on_change: None,
         })
     });
 
@@ -988,17 +1187,60 @@ pub async fn run_whatsapp_listener(
     wa_db_path: PathBuf,
     db: Arc<Mutex<IndexDb>>,
     mut shutdown_rx: oneshot::Receiver<()>,
+    on_change: Option<WaChangeCallback>,
 ) {
     if !cfg.enabled || !wa_db_path.exists() {
         return;
     }
 
+    let mut initial_cache = WaNameCache::default();
+    if let Ok(key_hex) = SecretVault::Keyring.get_or_create_db_key().await {
+        let _ = migrate_sqlite_to_sqlcipher_if_plaintext(&wa_db_path, &key_hex);
+        let needs_resync = db
+            .lock()
+            .ok()
+            .and_then(|d| d.get_kv(WA_APPSTATE_RESYNC_KV).ok().flatten())
+            .as_deref()
+            != Some("1");
+        if needs_resync {
+            match reset_wa_appstate_for_archive_sync(&wa_db_path, &key_hex) {
+                Ok(true) => {
+                    eprintln!("[omafind-d] Reset WhatsApp AppState cursors for full archive/contact resync.");
+                    if let Ok(d) = db.lock() {
+                        let _ = d.delete_kv_prefix("wa_backfill_done:");
+                        let _ = d.delete_kv_prefix("wa_backfill_v2_done:");
+                        let _ = d.set_kv(WA_APPSTATE_RESYNC_KV, "1");
+                    }
+                }
+                Ok(false) => {
+                    if let Ok(d) = db.lock() {
+                        let _ = d.set_kv(WA_APPSTATE_RESYNC_KV, "1");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[omafind-d] WhatsApp AppState reset warning: {err}");
+                }
+            }
+        }
+        for (lid, pn) in read_wa_lid_mappings(&wa_db_path, &key_hex) {
+            initial_cache.record_alias(&format!("{lid}@lid"), &format!("{pn}@s.whatsapp.net"));
+        }
+    }
+    if let Ok(d) = db.lock() {
+        if let Ok(threads) = d.load_whatsapp_archived_threads() {
+            for (jid, arch) in threads {
+                initial_cache.record_archived(&jid, arch);
+            }
+        }
+    }
+
     let ctx = Arc::new(IngestContext {
         cfg,
         db,
-        names: Arc::new(RwLock::new(WaNameCache::default())),
+        names: Arc::new(RwLock::new(initial_cache)),
         ingested_count: Arc::new(AtomicUsize::new(0)),
         activity: Arc::new(Notify::new()),
+        on_change,
     });
     let mut backoff_secs = 5u64;
 
@@ -1180,5 +1422,22 @@ mod tests {
         };
         let (reply_text, _) = extract_wa_content(&reply);
         assert_eq!(reply_text.as_deref(), Some("Works for me\n> Meet at 3 PM?"));
+    }
+
+    #[test]
+    fn wa_name_cache_propagates_archive_and_names_across_lid_pn_aliases() {
+        let mut cache = WaNameCache::default();
+        let lid = "100000099887766@lid";
+        let pn = "15551234567@s.whatsapp.net";
+        cache.record_alias(lid, pn);
+        cache.record_chat(pn, "Alex Mercer");
+        cache.record_archived(pn, true);
+
+        assert_eq!(cache.chat_name(lid).as_deref(), Some("Alex Mercer"));
+        assert!(cache.is_archived(lid));
+        assert!(cache.is_archived(pn));
+        let jids = cache.all_full_jids(pn);
+        assert!(jids.contains(&lid.to_string()));
+        assert!(jids.contains(&pn.to_string()));
     }
 }

@@ -288,6 +288,73 @@ pub fn migrate_sqlite_to_sqlcipher_if_plaintext(path: &Path, key_hex: &str) -> R
     Ok(true)
 }
 
+/// Reads persisted `(lid, phone_number)` pairs from the encrypted `whatsapp.db` store.
+pub fn read_wa_lid_mappings(wa_db_path: &Path, key_hex: &str) -> Vec<(String, String)> {
+    if !wa_db_path.exists() {
+        return Vec::new();
+    }
+    let Ok(pragma) = sqlcipher_key_pragma(key_hex) else {
+        return Vec::new();
+    };
+    let Ok(conn) = Connection::open(wa_db_path) else {
+        return Vec::new();
+    };
+    if conn
+        .execute_batch(&format!("{pragma}\nPRAGMA busy_timeout = 3000;\nSELECT count(*) FROM sqlite_master;"))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare("SELECT lid, phone_number FROM lid_pn_mapping") else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+/// Resets WhatsApp AppState collection version cursors and cached `push_name` while preserving
+/// device identity, Signal sessions, and `app_state_keys` so `whatsapp-rust` performs a fresh
+/// AppState bootstrap (re-emitting `ArchiveUpdate`, `ContactUpdate`, and `push_name`).
+pub fn reset_wa_appstate_for_archive_sync(wa_db_path: &Path, key_hex: &str) -> Result<bool, String> {
+    if !wa_db_path.exists() {
+        return Ok(false);
+    }
+    let pragma = sqlcipher_key_pragma(key_hex)?;
+    let mut conn = Connection::open(wa_db_path)
+        .map_err(|e| format!("Failed opening whatsapp.db for AppState reset: {e}"))?;
+    conn.execute_batch(&format!(
+        "{pragma}\nPRAGMA busy_timeout = 3000;\nSELECT count(*) FROM sqlite_master;"
+    ))
+    .map_err(|e| format!("Failed unlocking whatsapp.db: {e}"))?;
+
+    let has_versions: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='app_state_versions'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_versions == 0 {
+        return Ok(false);
+    }
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM app_state_versions WHERE name IN ('regular', 'regular_low', 'regular_high', 'critical_block', 'critical_unblock_low')",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = tx.execute(
+        "DELETE FROM app_state_mutation_macs WHERE name IN ('regular', 'regular_low', 'regular_high', 'critical_block', 'critical_unblock_low')",
+        [],
+    );
+    let _ = tx.execute("UPDATE device SET push_name = ''", []);
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 impl IndexDb {
     pub fn open(path: &Path) -> Result<Self, String> {
         let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
@@ -968,14 +1035,49 @@ impl IndexDb {
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
+        self.search_messages_filtered(
+            query,
+            connector,
+            sender,
+            since_ts,
+            None,
+            allow_private,
+            limit,
+        )
+    }
+
+    pub fn search_messages_filtered(
+        &self,
+        query: &str,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        archived: Option<bool>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
         let clamped_limit = limit.clamp(1, 50);
 
         if query.trim().is_empty() {
-            return self.recent_messages(connector, sender, since_ts, allow_private, clamped_limit);
+            return self.recent_messages(
+                connector,
+                sender,
+                since_ts,
+                archived,
+                allow_private,
+                clamped_limit,
+            );
         }
 
         let Some(strict_match) = build_fts_match(query, false) else {
-            return self.recent_messages(connector, sender, since_ts, allow_private, clamped_limit);
+            return self.recent_messages(
+                connector,
+                sender,
+                since_ts,
+                archived,
+                allow_private,
+                clamped_limit,
+            );
         };
 
         let mut hits = self.run_msg_fts_query(
@@ -983,6 +1085,7 @@ impl IndexDb {
             connector,
             sender,
             since_ts,
+            archived,
             allow_private,
             clamped_limit,
         )?;
@@ -994,6 +1097,7 @@ impl IndexDb {
                         connector,
                         sender,
                         since_ts,
+                        archived,
                         allow_private,
                         clamped_limit,
                     )?;
@@ -1008,6 +1112,7 @@ impl IndexDb {
         connector: Option<&str>,
         sender: Option<&str>,
         since_ts: Option<i64>,
+        archived: Option<bool>,
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
@@ -1020,14 +1125,25 @@ impl IndexDb {
              WHERE 1=1",
         );
         let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut inner, &mut bind, connector, sender, since_ts, allow_private);
-        let sql = format!(
+        append_msg_filters(
+            &mut inner,
+            &mut bind,
+            connector,
+            sender,
+            since_ts,
+            None,
+            allow_private,
+        );
+        let mut sql = format!(
             "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, thread_archived
              FROM ({inner})
-             WHERE rn = 1
-             ORDER BY sent_at DESC
-             LIMIT ?"
+             WHERE rn = 1"
         );
+        if let Some(arch) = archived {
+            sql.push_str(" AND thread_archived = ?");
+            bind.push(Value::Integer(if arch { 1 } else { 0 }));
+        }
+        sql.push_str(" ORDER BY sent_at DESC LIMIT ?");
         bind.push(Value::Integer(limit as i64));
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -1062,6 +1178,7 @@ impl IndexDb {
         connector: Option<&str>,
         sender: Option<&str>,
         since_ts: Option<i64>,
+        archived: Option<bool>,
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
@@ -1076,7 +1193,15 @@ impl IndexDb {
              WHERE messages_fts MATCH ?",
         );
         let mut bind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
-        append_msg_filters(&mut sql, &mut bind, connector, sender, since_ts, allow_private);
+        append_msg_filters(
+            &mut sql,
+            &mut bind,
+            connector,
+            sender,
+            since_ts,
+            archived,
+            allow_private,
+        );
         sql.push_str(" ORDER BY rank ASC LIMIT ?");
         bind.push(Value::Integer(limit as i64));
 
@@ -1115,7 +1240,7 @@ impl IndexDb {
         allow_private: bool,
         max_messages: usize,
     ) -> Result<Vec<MessageRecord>, String> {
-        let clamped = max_messages.clamp(1, 50);
+        let clamped = max_messages.clamp(1, 2000);
         let mut inner = String::from(
             "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived
              FROM messages
@@ -1124,7 +1249,7 @@ impl IndexDb {
         if !allow_private {
             inner.push_str(" AND sensitivity != 'private_local'");
         }
-        inner.push_str(" ORDER BY sent_at DESC LIMIT ?2");
+        inner.push_str(" ORDER BY sent_at DESC, rowid DESC LIMIT ?2");
         let sql = format!("SELECT * FROM ({inner}) ORDER BY sent_at ASC");
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -1150,6 +1275,18 @@ impl IndexDb {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn count_thread_messages(&self, thread_id: &str, allow_private: bool) -> Result<usize, String> {
+        let sql = if allow_private {
+            "SELECT COUNT(*) FROM messages WHERE thread_id = ?1"
+        } else {
+            "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND sensitivity != 'private_local'"
+        };
+        self.conn
+            .query_row(sql, params![thread_id], |r| r.get::<_, i64>(0))
+            .map(|c| c as usize)
+            .map_err(|e| e.to_string())
     }
 
     pub fn set_thread_archived(&self, thread_id: &str, archived: bool) -> Result<usize, String> {
@@ -1290,6 +1427,33 @@ impl IndexDb {
             .execute(
                 "UPDATE messages SET chat_or_folder = ?1 WHERE connector = 'whatsapp' AND thread_id = ?2 AND chat_or_folder != ?1",
                 params![trimmed, tid],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_whatsapp_archived_threads(&self) -> Result<Vec<(String, bool)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_id, MAX(archived) FROM messages WHERE connector = 'whatsapp' GROUP BY thread_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let tid: String = r.get(0)?;
+                let arch: i64 = r.get(1)?;
+                Ok((tid.strip_prefix("wa:").unwrap_or(&tid).to_string(), arch != 0))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn delete_kv_prefix(&self, prefix: &str) -> Result<usize, String> {
+        let escaped = prefix.replace('%', "\\%").replace('_', "\\_");
+        self.conn
+            .execute(
+                "DELETE FROM kv_state WHERE key LIKE ?1 ESCAPE '\\'",
+                params![format!("{escaped}%")],
             )
             .map_err(|e| e.to_string())
     }
@@ -1658,8 +1822,39 @@ impl IndexDb {
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
+        self.search_messages_hybrid_filtered(
+            query,
+            query_vec,
+            connector,
+            sender,
+            since_ts,
+            None,
+            allow_private,
+            limit,
+        )
+    }
+
+    pub fn search_messages_hybrid_filtered(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        connector: Option<&str>,
+        sender: Option<&str>,
+        since_ts: Option<i64>,
+        archived: Option<bool>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
         let clamped_limit = limit.clamp(1, 50);
-        let fts_hits = self.search_messages(query, connector, sender, since_ts, allow_private, clamped_limit * 2)?;
+        let fts_hits = self.search_messages_filtered(
+            query,
+            connector,
+            sender,
+            since_ts,
+            archived,
+            allow_private,
+            clamped_limit * 2,
+        )?;
         let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
             return Ok(fts_hits.into_iter().take(clamped_limit).collect());
         };
@@ -1672,7 +1867,15 @@ impl IndexDb {
              FROM messages m WHERE m.embedding IS NOT NULL",
         );
         let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut vec_sql, &mut bind, connector, sender, since_ts, allow_private);
+        append_msg_filters(
+            &mut vec_sql,
+            &mut bind,
+            connector,
+            sender,
+            since_ts,
+            archived,
+            allow_private,
+        );
         vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
 
         let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
@@ -2066,10 +2269,15 @@ fn append_msg_filters(
     connector: Option<&str>,
     sender: Option<&str>,
     since_ts: Option<i64>,
+    archived: Option<bool>,
     allow_private: bool,
 ) {
     if !allow_private {
         sql.push_str(" AND m.sensitivity != 'private_local'");
+    }
+    if let Some(arch) = archived {
+        sql.push_str(" AND m.archived = ?");
+        bind.push(Value::Integer(if arch { 1 } else { 0 }));
     }
     if let Some(conn) = connector {
         let c = conn.trim();
@@ -2504,12 +2712,23 @@ mod tests {
         assert_eq!(latest.first().unwrap().body_text, "Message #41");
         assert_eq!(latest.last().unwrap().body_text, "Message #60");
 
+        let full = db.get_thread("wa:123@s.whatsapp.net", true, 150).unwrap();
+        assert_eq!(full.len(), 60);
+        assert_eq!(full.first().unwrap().body_text, "Message #1");
+        assert_eq!(full.last().unwrap().body_text, "Message #60");
+        assert_eq!(db.count_thread_messages("wa:123@s.whatsapp.net", true).unwrap(), 60);
+
         db.set_thread_archived("wa:123@s.whatsapp.net", true).unwrap();
-        let recent = db
-            .search_messages("", Some("whatsapp"), None, None, true, 10)
+        let archived_only = db
+            .search_messages_filtered("", Some("whatsapp"), None, None, Some(true), true, 10)
             .unwrap();
-        assert_eq!(recent.len(), 1);
-        assert!(recent[0].archived);
-        assert_eq!(recent[0].snippet, "Message #60");
+        assert_eq!(archived_only.len(), 1);
+        assert!(archived_only[0].archived);
+        assert_eq!(archived_only[0].snippet, "Message #60");
+
+        let active_only = db
+            .search_messages_filtered("", Some("whatsapp"), None, None, Some(false), true, 10)
+            .unwrap();
+        assert!(active_only.is_empty());
     }
 }

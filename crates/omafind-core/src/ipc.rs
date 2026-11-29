@@ -55,6 +55,8 @@ pub enum DaemonRequest {
         connector: Option<String>,
         sender: Option<String>,
         since_ts: Option<i64>,
+        #[serde(default)]
+        archived: Option<bool>,
         allow_private: bool,
         limit: usize,
     },
@@ -62,6 +64,14 @@ pub enum DaemonRequest {
         thread_id: String,
         allow_private: bool,
         max_messages: usize,
+    },
+    /// Pub/sub wait on the daemon's monotonic state sequence: returns when new emails, WhatsApp
+    /// messages, archive states, or local document changes commit (or on timeout).
+    WaitForUpdate {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
     CreateDraft {
         to: Vec<String>,
@@ -211,6 +221,13 @@ pub enum DaemonResponse {
     },
     ThreadMessages {
         messages: Vec<MessageRecord>,
+        #[serde(default)]
+        total_count: Option<usize>,
+    },
+    UpdateNotification {
+        seq: u64,
+        changed: bool,
+        kind: String,
     },
     DraftCreated {
         draft: DraftRecord,

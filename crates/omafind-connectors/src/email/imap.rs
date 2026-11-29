@@ -1,18 +1,22 @@
 use crate::email::sanitize::{html_to_text, normalize_subject_for_thread, normalize_whitespace};
+use async_imap::extensions::idle::IdleResponse;
 use async_imap::Session;
 use futures::TryStreamExt;
 use mail_parser::{Address, MessageParser, MimeHeaders};
 use omafind_core::config::EmailConnectorConfig;
 use omafind_core::db::{unix_secs, IndexDb, MessageInput};
 use omafind_core::ipc::EmailSyncSummary;
-use omafind_core::vault::EmailCredentials;
+use omafind_core::vault::{EmailCredentials, SecretVault};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+
+pub type EmailChangeCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 type ImapSession = Session<TlsStream<TcpStream>>;
 
@@ -315,23 +319,12 @@ fn parse_raw_email(
     })
 }
 
-pub async fn sync_email_account(
+async fn sync_email_session(
+    session: &mut ImapSession,
     cfg: &EmailConnectorConfig,
-    creds: &EmailCredentials,
     db: &Mutex<IndexDb>,
 ) -> Result<EmailSyncSummary, String> {
-    if !cfg.enabled {
-        return Err("Email connector is disabled in config.toml".into());
-    }
     let start = Instant::now();
-    let username = if cfg.username.trim().is_empty() {
-        cfg.email_address.trim()
-    } else {
-        cfg.username.trim()
-    };
-    let mut session =
-        connect_imap_session(&cfg.imap_host, cfg.imap_port, username, &creds.imap_password).await?;
-
     let server_folders: Vec<String> = match session.list(None, Some("*")).await {
         Ok(stream) => stream
             .try_collect::<Vec<_>>()
@@ -411,7 +404,7 @@ pub async fn sync_email_account(
             .unwrap_or(0);
         for chunk in uids.chunks(FETCH_BATCH_SIZE) {
             let (upserted, chunk_min, chunk_max) =
-                fetch_and_upsert_uid_batch(&mut session, folder, chunk, cfg, db).await?;
+                fetch_and_upsert_uid_batch(session, folder, chunk, cfg, db).await?;
             total_upserted += upserted;
             if chunk_max > max_uid_seen {
                 max_uid_seen = chunk_max;
@@ -448,7 +441,7 @@ pub async fn sync_email_account(
                 let slice = &older[start_idx..];
                 for chunk in slice.chunks(FETCH_BATCH_SIZE).rev() {
                     let (upserted, chunk_min, _) =
-                        fetch_and_upsert_uid_batch(&mut session, folder, chunk, cfg, db).await?;
+                        fetch_and_upsert_uid_batch(session, folder, chunk, cfg, db).await?;
                     total_upserted += upserted;
                     if chunk_min < lowest_fetched_in_folder {
                         lowest_fetched_in_folder = chunk_min;
@@ -470,10 +463,197 @@ pub async fn sync_email_account(
         }
     }
 
-    let _ = session.logout().await;
     Ok(EmailSyncSummary {
         folders_synced,
         messages_upserted: total_upserted,
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+pub async fn sync_email_account(
+    cfg: &EmailConnectorConfig,
+    creds: &EmailCredentials,
+    db: &Mutex<IndexDb>,
+) -> Result<EmailSyncSummary, String> {
+    if !cfg.enabled {
+        return Err("Email connector is disabled in config.toml".into());
+    }
+    let username = if cfg.username.trim().is_empty() {
+        cfg.email_address.trim()
+    } else {
+        cfg.username.trim()
+    };
+    let mut session =
+        connect_imap_session(&cfg.imap_host, cfg.imap_port, username, &creds.imap_password).await?;
+    let summary = sync_email_session(&mut session, cfg, db).await;
+    let _ = session.logout().await;
+    summary
+}
+
+/// Runs a persistent RFC 2177 IMAP `IDLE` push listener on `INBOX` so new emails index immediately
+/// without polling, falling back cleanly to bounded `sync_interval_secs` only if `IDLE` fails.
+pub async fn run_email_idle_listener(
+    cfg: EmailConnectorConfig,
+    vault: SecretVault,
+    db: Arc<Mutex<IndexDb>>,
+    sync_lock: Arc<AsyncMutex<()>>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    on_change: Option<EmailChangeCallback>,
+) {
+    if !cfg.enabled {
+        return;
+    }
+
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        _ = &mut shutdown_rx => return,
+    }
+
+    let idle_keepalive = Duration::from_secs(15 * 60);
+    let fallback_secs = cfg.sync_interval_secs.max(60);
+    let mut backoff_secs = 5u64;
+    let mut logged_idle_active = false;
+
+    loop {
+        let creds = match vault.load_email_credentials(&cfg.account_name).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
+                    _ = &mut shutdown_rx => return,
+                }
+            }
+            Err(err) => {
+                eprintln!("[omafind-d] email vault notice: {err}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
+                    _ = &mut shutdown_rx => return,
+                }
+            }
+        };
+
+        let username = if cfg.username.trim().is_empty() {
+            cfg.email_address.trim()
+        } else {
+            cfg.username.trim()
+        };
+
+        let mut session = match connect_imap_session(
+            &cfg.imap_host,
+            cfg.imap_port,
+            username,
+            &creds.imap_password,
+        )
+        .await
+        {
+            Ok(s) => {
+                backoff_secs = 5;
+                s
+            }
+            Err(err) => {
+                eprintln!("[omafind-d] email connect notice: {err}");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = &mut shutdown_rx => return,
+                }
+                backoff_secs = (backoff_secs * 2).min(120);
+                continue;
+            }
+        };
+
+        // Initial catchup / archive backfill upon connect
+        {
+            let _guard = sync_lock.lock().await;
+            match sync_email_session(&mut session, &cfg, &db).await {
+                Ok(summary) if summary.messages_upserted > 0 => {
+                    eprintln!(
+                        "[omafind-d] Email synced {} message(s) across {} folder(s) ({}ms).",
+                        summary.messages_upserted, summary.folders_synced, summary.duration_ms
+                    );
+                    if let Some(cb) = &on_change {
+                        cb("email");
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("[omafind-d] email sync notice: {err}");
+                    let _ = session.logout().await;
+                    continue;
+                }
+            }
+        }
+
+        // Enter RFC 2177 IMAP IDLE push loop on INBOX
+        loop {
+            if session.select("INBOX").await.is_err() {
+                let _ = session.logout().await;
+                break;
+            }
+            let mut idle = session.idle();
+            if idle.init().await.is_err() {
+                // Server rejected IDLE: fall back gracefully to periodic sync interval
+                eprintln!(
+                    "[omafind-d] IMAP IDLE unavailable; falling back to {}s sync interval.",
+                    fallback_secs
+                );
+                if let Ok(mut s) = idle.done().await {
+                    let _ = s.logout().await;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(fallback_secs)) => break,
+                    _ = &mut shutdown_rx => return,
+                }
+            }
+            if !logged_idle_active {
+                eprintln!("[omafind-d] Email IMAP IDLE push active on INBOX (RFC 2177 pub/sub).");
+                logged_idle_active = true;
+            }
+
+            let (wait_fut, stop_src) = idle.wait_with_timeout(idle_keepalive);
+            let idle_outcome = tokio::select! {
+                res = wait_fut => {
+                    drop(stop_src);
+                    res
+                }
+                _ = &mut shutdown_rx => {
+                    drop(stop_src);
+                    return;
+                }
+            };
+
+            session = match idle.done().await {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+
+            match idle_outcome {
+                Ok(IdleResponse::NewData(_)) | Ok(IdleResponse::Timeout) => {
+                    let _guard = sync_lock.lock().await;
+                    match sync_email_session(&mut session, &cfg, &db).await {
+                        Ok(summary) if summary.messages_upserted > 0 => {
+                            eprintln!(
+                                "[omafind-d] Email IDLE push indexed {} message(s) ({}ms).",
+                                summary.messages_upserted, summary.duration_ms
+                            );
+                            if let Some(cb) = &on_change {
+                                cb("email");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("[omafind-d] email IDLE sync notice: {err}");
+                            let _ = session.logout().await;
+                            break;
+                        }
+                    }
+                }
+                Ok(IdleResponse::ManualInterrupt) => {}
+                Err(err) => {
+                    eprintln!("[omafind-d] email IDLE connection notice: {err}");
+                    let _ = session.logout().await;
+                    break;
+                }
+            }
+        }
+    }
 }
