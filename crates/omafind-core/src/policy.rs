@@ -1,0 +1,206 @@
+//! Sensitivity tiers, hard-excluded secret paths, glob policy matching, and attachment validation.
+
+use crate::config::OmafindConfig;
+use crate::paths::expand_home;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Public,
+    #[default]
+    Workspace,
+    PrivateLocal,
+}
+
+impl Sensitivity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Workspace => "workspace",
+            Self::PrivateLocal => "private_local",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        match s {
+            "public" => Self::Public,
+            "private_local" => Self::PrivateLocal,
+            _ => Self::Workspace,
+        }
+    }
+}
+
+/// Hard-blocked sensitive directories & credential artifacts that must NEVER be
+/// indexed, read via MCP, or attached to outgoing emails regardless of config overrides.
+pub fn is_hard_excluded_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let Component::Normal(os_name) = comp {
+            let s = os_name.to_string_lossy();
+            if matches!(
+                s.as_ref(),
+                ".ssh" | ".gnupg" | ".aws" | ".git" | "node_modules" | ".venv" | "1password" | "bitwarden"
+            ) {
+                return true;
+            }
+            if s == ".env" || s.starts_with(".env.") {
+                return true;
+            }
+        }
+    }
+
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || lower == "id_rsa"
+            || lower == "id_ed25519"
+            || lower.contains("credentials.json")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+pub struct PolicyMatcher {
+    excludes: GlobSet,
+    roots: Vec<(PathBuf, Sensitivity)>,
+    default_sensitivity: Sensitivity,
+}
+
+impl PolicyMatcher {
+    pub fn from_config(cfg: &OmafindConfig) -> Result<Self, String> {
+        let mut builder = GlobSetBuilder::new();
+        for pat in &cfg.indexer.exclude_globs {
+            let glob = Glob::new(pat).map_err(|e| format!("Invalid exclude glob '{pat}': {e}"))?;
+            builder.add(glob);
+        }
+        let excludes = builder
+            .build()
+            .map_err(|e| format!("Failed building exclude set: {e}"))?;
+
+        let mut roots: Vec<(PathBuf, Sensitivity)> = cfg
+            .indexer
+            .roots
+            .iter()
+            .map(|r| {
+                let expanded = expand_home(&r.path);
+                let canon = fs::canonicalize(&expanded).unwrap_or(expanded);
+                (canon, r.sensitivity)
+            })
+            .collect();
+        // Longest prefix first so specific subfolders (e.g. ~/Documents/Taxes) override ~/Documents.
+        roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+
+        Ok(Self {
+            excludes,
+            roots,
+            default_sensitivity: cfg.privacy.default_sensitivity,
+        })
+    }
+
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        is_hard_excluded_path(path) || self.excludes.is_match(path)
+    }
+
+    pub fn sensitivity_for_path(&self, path: &Path) -> Sensitivity {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for (root, sens) in &self.roots {
+            if canon.starts_with(root) {
+                return *sens;
+            }
+        }
+        self.default_sensitivity
+    }
+
+    pub fn resolved_roots(&self) -> &[(PathBuf, Sensitivity)] {
+        &self.roots
+    }
+}
+
+/// Validates email attachment paths at both draft-creation time and send time
+/// so protected keys, dotfiles, or oversized blobs can never be attached.
+pub fn validate_attachment_paths(
+    policy: &PolicyMatcher,
+    raw_paths: &[String],
+    max_file_size_mb: u64,
+) -> Result<Vec<String>, String> {
+    let cap_mb = max_file_size_mb.min(25);
+    let max_bytes = cap_mb.saturating_mul(1024 * 1024);
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+
+    for raw in raw_paths {
+        let expanded = expand_home(raw.trim());
+        let canon = fs::canonicalize(&expanded)
+            .map_err(|_| format!("Attachment does not exist: {}", raw.trim()))?;
+        if !canon.is_file() {
+            return Err(format!(
+                "Attachment is not a regular file: {}",
+                canon.display()
+            ));
+        }
+        if policy.is_excluded(&canon) {
+            return Err(format!(
+                "Security block: '{}' is protected by exclusion rules and cannot be attached.",
+                canon.display()
+            ));
+        }
+        let meta = fs::metadata(&canon).map_err(|e| format!("Attachment stat failed: {e}"))?;
+        if max_bytes > 0 && meta.len() > max_bytes {
+            return Err(format!(
+                "Attachment '{}' exceeds {cap_mb} MB limit.",
+                canon.display()
+            ));
+        }
+        resolved.push(canon.to_string_lossy().into_owned());
+    }
+
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RootConfig;
+
+    #[test]
+    fn hard_blocks_ssh_and_env() {
+        assert!(is_hard_excluded_path(Path::new("/home/user/.ssh/id_ed25519")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/proj/.env.local")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/cert.pem")));
+        assert!(!is_hard_excluded_path(Path::new(
+            "/home/user/Documents/notes.md"
+        )));
+    }
+
+    #[test]
+    fn longest_root_sensitivity_wins() {
+        let mut cfg = OmafindConfig::default();
+        cfg.indexer.roots = vec![
+            RootConfig {
+                path: "/tmp/docs".into(),
+                sensitivity: Sensitivity::Workspace,
+            },
+            RootConfig {
+                path: "/tmp/docs/private".into(),
+                sensitivity: Sensitivity::PrivateLocal,
+            },
+        ];
+        let matcher = PolicyMatcher::from_config(&cfg).unwrap();
+        assert_eq!(
+            matcher.sensitivity_for_path(Path::new("/tmp/docs/private/tax.pdf")),
+            Sensitivity::PrivateLocal
+        );
+        assert_eq!(
+            matcher.sensitivity_for_path(Path::new("/tmp/docs/readme.md")),
+            Sensitivity::Workspace
+        );
+    }
+}

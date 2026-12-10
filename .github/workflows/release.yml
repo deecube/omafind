@@ -14,31 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: extension/package-lock.json
-
-      - name: Build extension bundle
-        working-directory: extension
-        run: |
-          npm ci --legacy-peer-deps
-          npm run lint
-          npx tsc --noEmit
-          npx vici build --out ../dist/ai-web-search
-
-      - name: Build Rust engine binary
-        run: cargo build --release --locked
+      - name: Build Rust binaries
+        run: cargo build --release --bins --locked
 
       - name: Package release archive
         run: |
           mkdir -p artifacts stage
-          cp -a README.md LICENSE PKGBUILD Cargo.toml Cargo.lock crates docs bin install.sh uninstall.sh integration extension scripts stage/
-          cp -f target/release/omafind-engine stage/bin/omafind-engine
-          rm -rf stage/extension/node_modules stage/extension/dist stage/extension/vicinae-env.d.ts
+          cp -a README.md LICENSE PKGBUILD Cargo.toml Cargo.lock crates docs bin install.sh uninstall.sh integration stage/
+          cp -f target/release/omafind-cli stage/bin/omafind-cli
+          cp -f target/release/omafind-d stage/bin/omafind-d
           tar -C stage -czf "artifacts/omafind-${GITHUB_REF_NAME}.tar.gz" .
-          tar -C dist -czf "artifacts/ai-web-search-${GITHUB_REF_NAME}.tar.gz" ai-web-search
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

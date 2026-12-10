@@ -1,40 +1,15 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
+//! Configuration schema (`~/.config/omafind/config.toml`) and atomic persistence.
+
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Sensitivity {
-    Public,
-    Workspace,
-    PrivateLocal,
-}
-
-impl Default for Sensitivity {
-    fn default() -> Self {
-        Self::Workspace
-    }
-}
-
-impl Sensitivity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Workspace => "workspace",
-            Self::PrivateLocal => "private_local",
-        }
-    }
-
-    pub fn from_str_loose(s: &str) -> Self {
-        match s {
-            "public" => Self::Public,
-            "private_local" => Self::PrivateLocal,
-            _ => Self::Workspace,
-        }
-    }
-}
+pub use crate::paths::{
+    config_path, data_dir, db_path, ensure_secure_dir, ensure_secure_file, expand_home, home_dir,
+    state_dir, whatsapp_db_path,
+};
+pub use crate::policy::{is_hard_excluded_path, PolicyMatcher, Sensitivity};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,6 +51,28 @@ impl Default for OllamaConfig {
     }
 }
 
+/// Cloud AI & web-search configuration (API keys live in Linux Secret Service or env vars).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// `"groq"` | `"openai"` | `"ollama"`
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub web_search_max_results: usize,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "groq".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            model: "llama-3.3-70b-versatile".to_string(),
+            web_search_max_results: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RootConfig {
     pub path: String,
@@ -101,6 +98,7 @@ impl Default for IndexerConfig {
             chunk_overlap: 200,
             exclude_globs: vec![
                 "**/.git/**".into(),
+                "**/.obsidian/**".into(),
                 "**/node_modules/**".into(),
                 "**/.venv/**".into(),
                 "**/target/**".into(),
@@ -125,17 +123,12 @@ impl Default for IndexerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SmtpSecurity {
+    #[default]
     Starttls,
     Tls,
-}
-
-impl Default for SmtpSecurity {
-    fn default() -> Self {
-        Self::Starttls
-    }
 }
 
 fn default_true() -> bool {
@@ -188,6 +181,22 @@ impl Default for EmailConnectorConfig {
 }
 
 impl EmailConnectorConfig {
+    pub fn imap_username(&self) -> &str {
+        if self.username.trim().is_empty() {
+            self.email_address.trim()
+        } else {
+            self.username.trim()
+        }
+    }
+
+    pub fn smtp_username(&self) -> &str {
+        if !self.smtp_username.trim().is_empty() {
+            self.smtp_username.trim()
+        } else {
+            self.imap_username()
+        }
+    }
+
     pub fn apply_provider_preset(&mut self, provider: &str) {
         match provider.trim().to_ascii_lowercase().as_str() {
             "gmail" => {
@@ -270,11 +279,21 @@ pub struct ConnectorsConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ContactsConfig {
+    /// Optional user-defined nickname/relation aliases, e.g.:
+    /// `father = ["Alex Rivera", "alexrivera99"]`
+    pub aliases: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OmafindConfig {
     pub privacy: PrivacyConfig,
     pub ollama: OllamaConfig,
+    pub ai: AiConfig,
     pub indexer: IndexerConfig,
     pub connectors: ConnectorsConfig,
+    pub contacts: ContactsConfig,
 }
 
 pub fn save_config(cfg: &OmafindConfig) -> Result<(), String> {
@@ -283,162 +302,12 @@ pub fn save_config(cfg: &OmafindConfig) -> Result<(), String> {
         ensure_secure_dir(parent).map_err(|e| format!("Failed preparing config dir: {e}"))?;
     }
     let body = toml::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("toml.tmp");
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
     fs::write(&tmp, body).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     fs::rename(&tmp, &path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
     let _ = ensure_secure_file(&path);
     Ok(())
-}
-
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    base.join("omafind").join("config.toml")
-}
-
-pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local").join("share"));
-    base.join("omafind")
-}
-
-pub fn state_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local").join("state"));
-    base.join("omafind")
-}
-
-pub fn db_path() -> PathBuf {
-    data_dir().join("index.db")
-}
-
-pub fn whatsapp_db_path() -> PathBuf {
-    data_dir().join("whatsapp.db")
-}
-
-pub fn expand_home(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(raw)
-}
-
-pub fn ensure_secure_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    Ok(())
-}
-
-pub fn ensure_secure_file(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_secure_dir(parent)?;
-    }
-    if path.exists() {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// Hard-blocked sensitive directories & credential artifacts that must NEVER be
-/// indexed or read via MCP regardless of user config overrides.
-pub fn is_hard_excluded_path(path: &Path) -> bool {
-    for comp in path.components() {
-        if let Component::Normal(os_name) = comp {
-            let s = os_name.to_string_lossy();
-            if matches!(
-                s.as_ref(),
-                ".ssh" | ".gnupg" | ".aws" | ".git" | "node_modules" | ".venv" | "1password" | "bitwarden"
-            ) {
-                return true;
-            }
-            if s == ".env" || s.starts_with(".env.") {
-                return true;
-            }
-        }
-    }
-
-    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.ends_with(".p12")
-            || lower.ends_with(".pfx")
-            || lower == "id_rsa"
-            || lower == "id_ed25519"
-            || lower.contains("credentials.json")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[derive(Clone)]
-pub struct PolicyMatcher {
-    excludes: GlobSet,
-    roots: Vec<(PathBuf, Sensitivity)>,
-    default_sensitivity: Sensitivity,
-}
-
-impl PolicyMatcher {
-    pub fn from_config(cfg: &OmafindConfig) -> Result<Self, String> {
-        let mut builder = GlobSetBuilder::new();
-        for pat in &cfg.indexer.exclude_globs {
-            let glob = Glob::new(pat).map_err(|e| format!("Invalid exclude glob '{pat}': {e}"))?;
-            builder.add(glob);
-        }
-        let excludes = builder.build().map_err(|e| format!("Failed building exclude set: {e}"))?;
-
-        let mut roots: Vec<(PathBuf, Sensitivity)> = cfg
-            .indexer
-            .roots
-            .iter()
-            .map(|r| {
-                let expanded = expand_home(&r.path);
-                let canon = fs::canonicalize(&expanded).unwrap_or(expanded);
-                (canon, r.sensitivity)
-            })
-            .collect();
-        // Sort longest-prefix first so specific subfolders like ~/Documents/Taxes win over ~/Documents
-        roots.sort_by(|a, b| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()));
-
-        Ok(Self {
-            excludes,
-            roots,
-            default_sensitivity: cfg.privacy.default_sensitivity,
-        })
-    }
-
-    pub fn is_excluded(&self, path: &Path) -> bool {
-        is_hard_excluded_path(path) || self.excludes.is_match(path)
-    }
-
-    pub fn sensitivity_for_path(&self, path: &Path) -> Sensitivity {
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        for (root, sens) in &self.roots {
-            if canon.starts_with(root) {
-                return *sens;
-            }
-        }
-        self.default_sensitivity
-    }
-
-    pub fn resolved_roots(&self) -> &[(PathBuf, Sensitivity)] {
-        &self.roots
-    }
 }
 
 pub fn load_or_init_config() -> Result<OmafindConfig, String> {
@@ -452,48 +321,6 @@ pub fn load_or_init_config() -> Result<OmafindConfig, String> {
     }
 
     let cfg = OmafindConfig::default();
-    if let Some(parent) = path.parent() {
-        let _ = ensure_secure_dir(parent);
-    }
-    let body = toml::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    let _ = fs::write(&path, body);
-    let _ = ensure_secure_file(&path);
+    let _ = save_config(&cfg);
     Ok(cfg)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hard_blocks_ssh_and_env() {
-        assert!(is_hard_excluded_path(Path::new("/home/user/.ssh/id_ed25519")));
-        assert!(is_hard_excluded_path(Path::new("/home/user/proj/.env.local")));
-        assert!(is_hard_excluded_path(Path::new("/home/user/cert.pem")));
-        assert!(!is_hard_excluded_path(Path::new("/home/user/Documents/notes.md")));
-    }
-
-    #[test]
-    fn longest_root_sensitivity_wins() {
-        let mut cfg = OmafindConfig::default();
-        cfg.indexer.roots = vec![
-            RootConfig {
-                path: "/tmp/docs".into(),
-                sensitivity: Sensitivity::Workspace,
-            },
-            RootConfig {
-                path: "/tmp/docs/private".into(),
-                sensitivity: Sensitivity::PrivateLocal,
-            },
-        ];
-        let matcher = PolicyMatcher::from_config(&cfg).unwrap();
-        assert_eq!(
-            matcher.sensitivity_for_path(Path::new("/tmp/docs/private/tax.pdf")),
-            Sensitivity::PrivateLocal
-        );
-        assert_eq!(
-            matcher.sensitivity_for_path(Path::new("/tmp/docs/readme.md")),
-            Sensitivity::Workspace
-        );
-    }
 }

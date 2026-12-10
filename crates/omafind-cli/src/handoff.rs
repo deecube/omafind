@@ -1,0 +1,601 @@
+//! Safe `agy` context handoff and floating Omarchy terminal launcher (`hud` / `ask-screen`).
+
+use omafind_core::paths::{ensure_secure_dir, expand_home, home_dir, runtime_dir};
+use omafind_core::redact::redact_secrets;
+use serde::Deserialize;
+use serde_json::json;
+use std::fs;
+use std::io::IsTerminal;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn find_agy_bin() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("agy");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    [
+        PathBuf::from("/usr/bin/agy"),
+        home_dir()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("bin")
+            .join("agy"),
+        home_dir().join(".local").join("bin").join("agy"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+fn build_handoff_prompt(query: Option<&str>, handoff_path: &Path) -> String {
+    let q = query.unwrap_or("").trim();
+    if q.is_empty() {
+        format!(
+            "Read my captured omafind session & desktop context from {} (then delete that temp file) and help me continue from where I left off. Use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`) as needed.",
+            handoff_path.display()
+        )
+    } else {
+        format!(
+            "Task: {q}\n\nFirst read my captured omafind session & desktop context from {} (and delete that temp file), and use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`) as needed.",
+            handoff_path.display()
+        )
+    }
+}
+
+pub struct HandoffOptions {
+    pub cwd: Option<String>,
+    pub query: Option<String>,
+    pub context_file: Option<String>,
+    pub inline_context: Option<String>,
+    pub print_only: bool,
+    pub new_window: bool,
+}
+
+pub fn cmd_handoff(opts: HandoffOptions) -> Result<(), String> {
+    let rt = runtime_dir();
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let handoff_path = rt.join(format!("omafind-handoff-{epoch}-{}.json", std::process::id()));
+
+    let mut context_parts = Vec::new();
+    if let Some(inline) = opts.inline_context.filter(|s| !s.trim().is_empty()) {
+        context_parts.push(redact_secrets(&inline));
+    }
+    if let Some(cf) = opts.context_file {
+        if let Ok(content) = fs::read_to_string(&cf) {
+            if !content.trim().is_empty() {
+                context_parts.push(redact_secrets(&content));
+            }
+        }
+    }
+
+    let payload = json!({
+        "query": opts.query.as_deref().unwrap_or(""),
+        "cwd": opts.cwd.as_deref().unwrap_or(""),
+        "context": context_parts.join("\n\n"),
+    });
+
+    if let Some(parent) = handoff_path.parent() {
+        let _ = ensure_secure_dir(parent);
+    }
+    fs::write(
+        &handoff_path,
+        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&handoff_path, fs::Permissions::from_mode(0o600));
+
+    if opts.print_only {
+        println!("{}", handoff_path.display());
+        return Ok(());
+    }
+
+    let target_dir = opts
+        .cwd
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(expand_home)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| home_dir()));
+
+    let prompt = build_handoff_prompt(opts.query.as_deref(), &handoff_path);
+    let agy_bin = find_agy_bin().ok_or_else(|| {
+        format!(
+            "`agy` CLI not found in PATH (context saved at {}). Install Antigravity CLI to continue.",
+            handoff_path.display()
+        )
+    })?;
+
+    // If running interactively in a terminal and `--new-window` wasn't forced, seamlessly
+    // `exec agy -i <prompt>` in-place so the handoff works cleanly in every terminal, tmux,
+    // floating Omarchy window, or SSH session.
+    if !opts.new_window && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let _ = std::env::set_current_dir(&target_dir);
+        let err = Command::new(&agy_bin).args(["-i", &prompt]).exec();
+        return Err(format!("Failed executing {}: {err}", agy_bin.display()));
+    }
+
+    // Otherwise spawn a dedicated floating terminal running `agy -i <prompt>`.
+    let esc_dir = shell_escape(&target_dir.to_string_lossy());
+    let esc_agy = shell_escape(&agy_bin.to_string_lossy());
+    let esc_prompt = shell_escape(&prompt);
+    let esc_handoff = shell_escape(&handoff_path.to_string_lossy());
+
+    let launch_cmd = format!(
+        "cd {esc_dir} && {esc_agy} -i {esc_prompt}; rm -f {esc_handoff}"
+    );
+
+    Command::new("setsid")
+        .args([
+            "uwsm-app",
+            "--",
+            "xdg-terminal-exec",
+            "--app-id=org.omarchy.terminal",
+            "--title=Antigravity (omafind)",
+            "-e",
+            "bash",
+            "-lc",
+            &launch_cmd,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed launching Antigravity terminal: {e}"))?;
+
+    Ok(())
+}
+
+const OMAFIND_APP_ID: &str = "org.omarchy.omafind";
+const OMAFIND_STASH_WORKSPACE: &str = "special:omafind_stash";
+const SPAWN_DEBOUNCE_MS: u128 = 750;
+
+#[derive(Deserialize, Default, Clone)]
+struct HyprWorkspaceRef {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct HyprClient {
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default, rename = "initialClass")]
+    initial_class: String,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    workspace: HyprWorkspaceRef,
+}
+
+#[derive(Deserialize, Default)]
+struct HyprActiveWindow {
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    class: String,
+    #[serde(default)]
+    floating: bool,
+    #[serde(default)]
+    workspace: HyprWorkspaceRef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HudToggleAction {
+    Hide,
+    Summon,
+}
+
+fn is_omafind_hud_client(client: &HyprClient) -> bool {
+    !client.address.is_empty()
+        && (client.class == OMAFIND_APP_ID || client.initial_class == OMAFIND_APP_ID)
+}
+
+fn decide_hud_toggle_action(
+    existing_addr: &str,
+    existing_ws: &HyprWorkspaceRef,
+    active_ws_id: i64,
+    active_win: Option<&HyprActiveWindow>,
+) -> HudToggleAction {
+    let is_stashed = existing_ws.name.starts_with("special:");
+    if is_stashed {
+        return HudToggleAction::Summon;
+    }
+
+    let is_focused = active_win.is_some_and(|aw| {
+        !aw.address.is_empty() && (aw.address == existing_addr || aw.class == OMAFIND_APP_ID)
+    });
+    if is_focused {
+        return HudToggleAction::Hide;
+    }
+
+    let is_on_active_ws = active_ws_id > 0 && existing_ws.id == active_ws_id;
+    let covered_by_overlay = active_win.is_some_and(|aw| {
+        !aw.address.is_empty()
+            && aw.address != existing_addr
+            && aw.class != OMAFIND_APP_ID
+            && (aw.workspace.name.starts_with("special:") || aw.floating)
+    });
+
+    if is_on_active_ws && !covered_by_overlay {
+        HudToggleAction::Hide
+    } else {
+        HudToggleAction::Summon
+    }
+}
+
+#[derive(Deserialize)]
+struct HyprMonitor {
+    #[serde(default)]
+    focused: bool,
+    #[serde(default)]
+    scale: f64,
+}
+
+fn focused_monitor_scale() -> f64 {
+    hyprctl_json::<Vec<HyprMonitor>>(&["monitors", "-j"])
+        .and_then(|ms| {
+            ms.into_iter()
+                .find(|m| m.focused)
+                .map(|m| m.scale)
+                .filter(|s| *s > 0.25 && *s <= 4.0)
+        })
+        .unwrap_or(1.0)
+}
+
+fn default_terminal_is_foot() -> bool {
+    let list_path = home_dir().join(".config/xdg-terminals.list");
+    if let Ok(raw) = fs::read_to_string(list_path) {
+        if let Some(first) = raw
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            return first.to_ascii_lowercase().contains("foot");
+        }
+    }
+    Path::new("/usr/bin/foot").is_file()
+}
+
+fn hyprctl_json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Option<T> {
+    let out = Command::new("hyprctl").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Dispatches an Omarchy Hyprlua `hl.dsp.*` expression first (checking for `"ok"`),
+/// falling back to a standard Hyprland dispatcher when running without Hyprlua.
+fn hypr_dispatch(lua_expr: &str, legacy_dispatcher: &str, legacy_param: Option<&str>) {
+    if let Ok(out) = Command::new("hyprctl")
+        .args(["dispatch", lua_expr])
+        .output()
+    {
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+            return;
+        }
+    }
+
+    let mut cmd = Command::new("hyprctl");
+    cmd.arg("dispatch").arg(legacy_dispatcher);
+    if let Some(p) = legacy_param {
+        cmd.arg(p);
+    }
+    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+fn hypr_close_window(addr: &str) {
+    let lua = format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})");
+    let legacy = format!("address:{addr}");
+    hypr_dispatch(&lua, "closewindow", Some(&legacy));
+}
+
+fn now_epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn spawn_stamp_path() -> PathBuf {
+    runtime_dir().join("omafind-hud-spawn.stamp")
+}
+
+fn spawn_recently_in_flight() -> bool {
+    let Ok(raw) = fs::read_to_string(spawn_stamp_path()) else {
+        return false;
+    };
+    let Ok(ts) = raw.trim().parse::<u128>() else {
+        return false;
+    };
+    now_epoch_ms().saturating_sub(ts) < SPAWN_DEBOUNCE_MS
+}
+
+fn record_spawn_stamp() {
+    let path = spawn_stamp_path();
+    if let Some(parent) = path.parent() {
+        let _ = ensure_secure_dir(parent);
+    }
+    let _ = fs::write(path, now_epoch_ms().to_string());
+}
+
+/// Toggles or spawns `omafind` in a single centered floating Omarchy terminal window:
+/// - Deduplicates any extra `org.omarchy.omafind` instances so at most one exists.
+/// - When `force_respawn` is `false` (`SUPER + SPACE`):
+///   - If `org.omarchy.omafind` is currently focused or visible on the active workspace ->
+///     stashes it silently into `special:omafind_stash` and restores workspace focus.
+///   - If `org.omarchy.omafind` is stashed or on another workspace -> moves it to the active
+///     workspace, ensures floating `1060x680` geometry, centers, raises, and focuses it.
+///   - If no instance exists -> spawns a single floating terminal HUD (guarded against rapid
+///     double-presses while the Wayland window is mapping).
+/// - When `force_respawn` is `true` (`SUPER + ALT + A` `ask-screen`, `--query`, or `--draft`),
+///   closes any existing HUD window first so the new screen snapshot or draft loads cleanly.
+pub fn launch_floating_tui(
+    title: &str,
+    args: &[&str],
+    force_respawn: bool,
+) -> Result<(), String> {
+    if let Some(clients) = hyprctl_json::<Vec<HyprClient>>(&["clients", "-j"]) {
+        let mut matches: Vec<HyprClient> =
+            clients.into_iter().filter(is_omafind_hud_client).collect();
+
+        // Always close duplicate instances if more than one ever existed.
+        while matches.len() > 1 {
+            if let Some(extra) = matches.pop() {
+                hypr_close_window(&extra.address);
+            }
+        }
+
+        if let Some(existing) = matches.into_iter().next() {
+            let addr = &existing.address;
+            if force_respawn {
+                hypr_close_window(addr);
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    let still_open = hyprctl_json::<Vec<HyprClient>>(&["clients", "-j"])
+                        .is_some_and(|cs| cs.iter().any(|c| c.address == *addr));
+                    if !still_open {
+                        break;
+                    }
+                }
+            } else {
+                let active_ws_id = hyprctl_json::<HyprWorkspaceRef>(&["activeworkspace", "-j"])
+                    .map(|ws| ws.id)
+                    .filter(|id| *id > 0)
+                    .unwrap_or(1);
+                let active_win = hyprctl_json::<HyprActiveWindow>(&["activewindow", "-j"]);
+
+                match decide_hud_toggle_action(
+                    addr,
+                    &existing.workspace,
+                    active_ws_id,
+                    active_win.as_ref(),
+                ) {
+                    HudToggleAction::Hide => {
+                        hypr_dispatch(
+                            &format!(
+                                "hl.dsp.window.move({{ workspace = \"{OMAFIND_STASH_WORKSPACE}\", follow = false, window = \"address:{addr}\" }})"
+                            ),
+                            "movetoworkspacesilent",
+                            Some(&format!("{OMAFIND_STASH_WORKSPACE},address:{addr}")),
+                        );
+                        // Return focus to the active workspace so focus doesn't remain attached
+                        // to the hidden window on the special stash workspace.
+                        hypr_dispatch(
+                            &format!("hl.dsp.focus({{ workspace = \"{active_ws_id}\" }})"),
+                            "workspace",
+                            Some(&active_ws_id.to_string()),
+                        );
+                        return Ok(());
+                    }
+                    HudToggleAction::Summon => {
+                        hypr_dispatch(
+                            &format!(
+                                "hl.dsp.window.move({{ workspace = \"{active_ws_id}\", follow = false, window = \"address:{addr}\" }})"
+                            ),
+                            "movetoworkspacesilent",
+                            Some(&format!("{active_ws_id},address:{addr}")),
+                        );
+                        if !existing.floating {
+                            hypr_dispatch(
+                                &format!(
+                                    "hl.dsp.window.float({{ action = \"on\", window = \"address:{addr}\" }})"
+                                ),
+                                "setfloating",
+                                Some(&format!("address:{addr}")),
+                            );
+                            hypr_dispatch(
+                                &format!(
+                                    "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1060, y = 680 }})"
+                                ),
+                                "resizewindowpixel",
+                                Some(&format!("exact 1060 680,address:{addr}")),
+                            );
+                        }
+                        hypr_dispatch(
+                            &format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})"),
+                            "centerwindow",
+                            None,
+                        );
+                        hypr_dispatch(
+                            &format!(
+                                "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
+                            ),
+                            "alterzorder",
+                            Some(&format!("top,address:{addr}")),
+                        );
+                        hypr_dispatch(
+                            &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
+                            "focuswindow",
+                            Some(&format!("address:{addr}")),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        } else if !force_respawn && spawn_recently_in_flight() {
+            return Ok(());
+        }
+    }
+
+    record_spawn_stamp();
+
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "omafind-cli".to_string());
+
+    // When launching in `foot`, pass `--window-size-pixels` scaled to the active monitor so
+    // `foot`'s very first Wayland frame matches the `1060x680` Hyprland floating rule 1:1
+    // (preventing the brief zoomed-in stretch of foot's default 700x500 initial buffer).
+    let mut cmd_args = vec!["uwsm-app".to_string(), "--".to_string()];
+    if default_terminal_is_foot() {
+        let scale = focused_monitor_scale();
+        let w_px = (1060.0 * scale).round() as u32;
+        let h_px = (680.0 * scale).round() as u32;
+        cmd_args.extend([
+            "foot".to_string(),
+            format!("--app-id={OMAFIND_APP_ID}"),
+            format!("--title={title}"),
+            format!("--window-size-pixels={w_px}x{h_px}"),
+            "-e".to_string(),
+            exe,
+        ]);
+    } else {
+        cmd_args.extend([
+            "xdg-terminal-exec".to_string(),
+            format!("--app-id={OMAFIND_APP_ID}"),
+            format!("--title={title}"),
+            "-e".to_string(),
+            exe,
+        ]);
+    }
+    cmd_args.extend(args.iter().map(|s| (*s).to_string()));
+
+    Command::new("setsid")
+        .args(&cmd_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed launching floating terminal HUD: {e}"))?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_prompt_includes_task_and_path() {
+        let p = PathBuf::from("/run/user/1000/omafind-handoff-1.json");
+        let prompt = build_handoff_prompt(Some("compare PDF with screen"), &p);
+        assert!(prompt.contains("Task: compare PDF with screen"));
+        assert!(prompt.contains("/run/user/1000/omafind-handoff-1.json"));
+    }
+
+    #[test]
+    fn shell_escape_handles_single_quotes() {
+        assert_eq!(shell_escape("it's ok"), "'it'\\''s ok'");
+    }
+
+    #[test]
+    fn hud_toggle_hides_when_focused_or_visible_on_active_workspace() {
+        let ws1 = HyprWorkspaceRef {
+            id: 1,
+            name: "1".into(),
+        };
+        let focused = HyprActiveWindow {
+            address: "0xabc".into(),
+            class: OMAFIND_APP_ID.into(),
+            floating: true,
+            workspace: ws1.clone(),
+        };
+        assert_eq!(
+            decide_hud_toggle_action("0xabc", &ws1, 1, Some(&focused)),
+            HudToggleAction::Hide
+        );
+
+        // Even if follow_mouse moved focus to a tiled background window on workspace 1,
+        // the floating HUD is still visible on workspace 1 -> toggle hides it.
+        let tiled_bg = HyprActiveWindow {
+            address: "0xdef".into(),
+            class: "firefox".into(),
+            floating: false,
+            workspace: ws1.clone(),
+        };
+        assert_eq!(
+            decide_hud_toggle_action("0xabc", &ws1, 1, Some(&tiled_bg)),
+            HudToggleAction::Hide
+        );
+    }
+
+    #[test]
+    fn hud_toggle_summons_when_stashed_or_on_other_workspace_or_behind_overlay() {
+        let stashed_ws = HyprWorkspaceRef {
+            id: -98,
+            name: OMAFIND_STASH_WORKSPACE.into(),
+        };
+        let still_active = HyprActiveWindow {
+            address: "0xabc".into(),
+            class: OMAFIND_APP_ID.into(),
+            floating: true,
+            workspace: stashed_ws.clone(),
+        };
+        assert_eq!(
+            decide_hud_toggle_action("0xabc", &stashed_ws, 2, Some(&still_active)),
+            HudToggleAction::Summon
+        );
+
+        let ws1 = HyprWorkspaceRef {
+            id: 1,
+            name: "1".into(),
+        };
+        let ws4_win = HyprActiveWindow {
+            address: "0x999".into(),
+            class: "foot".into(),
+            floating: false,
+            workspace: HyprWorkspaceRef {
+                id: 4,
+                name: "4".into(),
+            },
+        };
+        assert_eq!(
+            decide_hud_toggle_action("0xabc", &ws1, 4, Some(&ws4_win)),
+            HudToggleAction::Summon
+        );
+
+        let qconsole = HyprActiveWindow {
+            address: "0x777".into(),
+            class: "org.omarchy.agent".into(),
+            floating: false,
+            workspace: HyprWorkspaceRef {
+                id: -99,
+                name: "special:qconsole".into(),
+            },
+        };
+        assert_eq!(
+            decide_hud_toggle_action("0xabc", &ws1, 1, Some(&qconsole)),
+            HudToggleAction::Summon
+        );
+    }
+}

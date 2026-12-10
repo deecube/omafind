@@ -1,0 +1,672 @@
+//! Encrypted SQLite WAL + FTS5 + dense vector knowledge store.
+
+mod artifacts;
+mod contacts;
+mod documents;
+mod drafts;
+mod entity_index;
+mod hybrid;
+mod messages;
+mod query;
+mod schema;
+pub mod sqlcipher;
+mod state;
+
+pub use contacts::ContactSummary;
+pub use documents::DocumentUpsert;
+pub use drafts::DRAFT_TTL_SECS;
+pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
+pub use messages::MessageFilter;
+pub use query::{extract_priority_terms, extract_search_terms};
+pub use sqlcipher::{
+    is_encrypted_sqlite, is_plaintext_sqlite, migrate_sqlite_to_sqlcipher_if_plaintext,
+    open_encrypted_connection, open_readonly_encrypted_connection, sqlcipher_key_pragma,
+};
+pub use crate::util::{generate_random_hex, sha256_hex, unix_secs};
+
+use crate::paths::ensure_secure_file;
+use crate::policy::Sensitivity;
+use crate::vault::SecretVault;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentHit {
+    pub path: String,
+    pub title: String,
+    pub source_type: String,
+    pub sensitivity: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub snippet: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactHit {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub snippet: String,
+    pub sensitivity: String,
+    pub updated_at: i64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub document_count: usize,
+    pub chunk_count: usize,
+    pub message_count: usize,
+    pub email_count: usize,
+    pub whatsapp_count: usize,
+    pub pending_drafts_count: usize,
+    pub embedded_chunks_count: usize,
+    #[serde(default)]
+    pub artifact_count: usize,
+    pub db_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageInput {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: Sensitivity,
+    pub body_text: String,
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: String,
+    pub body_text: String,
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageHit {
+    pub id: String,
+    pub connector: String,
+    pub chat_or_folder: String,
+    pub thread_id: String,
+    pub sender: String,
+    pub subject: String,
+    pub sent_at: i64,
+    pub sensitivity: String,
+    pub snippet: String,
+    pub attachments: Vec<String>,
+    pub score: f64,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftInput {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub reply_to_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftRecord {
+    pub draft_id: String,
+    pub connector: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub reply_to_message_id: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub sent_message_id: Option<String>,
+}
+
+pub struct IndexDb {
+    pub(crate) conn: Connection,
+}
+
+impl IndexDb {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
+        Self::open_with_key(path, Some(&key_hex))
+    }
+
+    /// Opens a `(writer, readonly_wal_reader)` pair with a single Secret Service key lookup
+    /// so interactive queries never block behind background sync/index writes.
+    pub fn open_pair(path: &Path) -> Result<(Self, Self), String> {
+        let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
+        let writer = Self::open_with_key(path, Some(&key_hex))?;
+        let reader = Self::open_readonly_with_key(path, Some(&key_hex))?;
+        Ok((writer, reader))
+    }
+
+    pub fn open_with_key(path: &Path, key_hex: Option<&str>) -> Result<Self, String> {
+        if let Some(k) = key_hex {
+            let _ = migrate_sqlite_to_sqlcipher_if_plaintext(path, k)?;
+        }
+        ensure_secure_file(path).map_err(|e| format!("Failed preparing DB path: {e}"))?;
+        let conn = open_encrypted_connection(path, key_hex)?;
+        schema::init_schema(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_readonly_with_key(path: &Path, key_hex: Option<&str>) -> Result<Self, String> {
+        let conn = open_readonly_encrypted_connection(path, key_hex)?;
+        Ok(Self { conn })
+    }
+
+    pub fn stats(&self, db_file: Option<&Path>) -> Result<IndexStats, String> {
+        let count_query = |sql: &str| -> Result<usize, String> {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map(|c| c as usize)
+                .map_err(|e| e.to_string())
+        };
+
+        let db_size_bytes = db_file
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // Single covering-index scan over `messages(connector)` instead of 3 full table scans.
+        let mut email_count = 0usize;
+        let mut whatsapp_count = 0usize;
+        let mut message_count = 0usize;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT connector, COUNT(*) FROM messages GROUP BY connector")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (conn, cnt) = row.map_err(|e| e.to_string())?;
+                message_count += cnt;
+                match conn.as_str() {
+                    "email" => email_count = cnt,
+                    "whatsapp" => whatsapp_count = cnt,
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(IndexStats {
+            document_count: count_query("SELECT COUNT(*) FROM documents")?,
+            chunk_count: count_query("SELECT COUNT(*) FROM chunks")?,
+            embedded_chunks_count: count_query(
+                "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+            )?,
+            message_count,
+            email_count,
+            whatsapp_count,
+            pending_drafts_count: count_query(
+                "SELECT COUNT(*) FROM drafts WHERE status IN ('pending', 'awaiting_ui')",
+            )?,
+            artifact_count: count_query("SELECT COUNT(*) FROM artifacts")?,
+            db_size_bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunker::ChunkInput;
+    use rusqlite::params;
+    use tempfile::tempdir;
+
+    const TEST_KEY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const TEST_KEY_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn fts_search_respects_privacy_and_updates() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+        assert!(is_encrypted_sqlite(&db_file));
+
+        db.upsert_document(&DocumentUpsert {
+            path: "/home/user/Desktop/pricing.md",
+            source_type: "markdown",
+            sensitivity: Sensitivity::Workspace,
+            title: "Q4 Pricing Sheet",
+            mtime_ns: 100,
+            size_bytes: 250,
+            content_hash: "hash1",
+            chunks: &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 5,
+                text: "Enterprise seat rate is $42/month with annual discount.".into(),
+            }],
+        })
+        .unwrap();
+
+        db.upsert_document(&DocumentUpsert {
+            path: "/home/user/Documents/Taxes/return.pdf",
+            source_type: "pdf",
+            sensitivity: Sensitivity::PrivateLocal,
+            title: "Tax Return",
+            mtime_ns: 100,
+            size_bytes: 500,
+            content_hash: "hash2",
+            chunks: &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 3,
+                text: "Enterprise deduction summary and filing totals.".into(),
+            }],
+        })
+        .unwrap();
+
+        let public_hits = db.search_documents("Enterprise", None, None, false, 10).unwrap();
+        assert_eq!(public_hits.len(), 1);
+        assert_eq!(public_hits[0].path, "/home/user/Desktop/pricing.md");
+
+        let all_hits = db.search_documents("Enterprise", None, None, true, 10).unwrap();
+        assert_eq!(all_hits.len(), 2);
+
+        let punct = db
+            .search_documents("rate: $42/month --v2!", None, None, false, 10)
+            .unwrap();
+        assert_eq!(punct.len(), 1);
+    }
+
+    #[test]
+    fn messages_fts_threading_and_draft_nonce_gate() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "email:INBOX:1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "thr-cloudone".into(),
+                sender: "Alex Rivera <alex.rivera@example.com>".into(),
+                recipients: vec!["me@example.com".into()],
+                subject: "Q4 Pricing Update".into(),
+                sent_at: 1_700_000_000,
+                sensitivity: Sensitivity::Workspace,
+                body_text: "Updated pro-api rate is $68/month starting December.".into(),
+                attachments: vec!["proposal.pdf".into()],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:Sent:2".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent".into(),
+                thread_id: "thr-cloudone".into(),
+                sender: "me@example.com".into(),
+                recipients: vec!["alex.rivera@example.com".into()],
+                subject: "Re: Q4 Pricing Update".into(),
+                sent_at: 1_700_000_500,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text:
+                    "Private internal approval note with secret Bearer supersecrettoken999.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let hits = db
+            .search_messages_by_filter(
+                "pro-api",
+                &MessageFilter {
+                    connector: Some("email"),
+                    sender: Some("alex"),
+                    allow_private: false,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, "thr-cloudone");
+
+        let thread = db.get_thread("thr-cloudone", true, 10).unwrap();
+        assert_eq!(thread.len(), 2);
+        assert!(!thread[1].body_text.contains("supersecrettoken999"));
+
+        let draft = db
+            .create_draft(
+                &DraftInput {
+                    to: vec!["finance@example.com".into()],
+                    cc: vec![],
+                    subject: "CloudOne Rate Update".into(),
+                    body: "Please update pro-api to $68.".into(),
+                    attachments: vec![],
+                    reply_to_message_id: None,
+                },
+                900,
+            )
+            .unwrap();
+        assert_eq!(draft.status, "pending");
+
+        let nonce = generate_random_hex(32);
+        db.set_draft_awaiting_ui(&draft.draft_id, Some(&sha256_hex(&nonce)))
+            .unwrap();
+        assert!(db.verify_draft_nonce(&draft.draft_id, &nonce).unwrap());
+        assert!(!db.verify_draft_nonce(&draft.draft_id, "wrong-nonce").unwrap());
+
+        let edited = db
+            .update_draft(
+                &draft.draft_id,
+                &["updated@example.com".into()],
+                &["mgr@example.com".into()],
+                "Updated Subject",
+                "Updated body text.",
+                Some(&["/tmp/proposal.pdf".into()]),
+            )
+            .unwrap();
+        assert_eq!(edited.attachments, vec!["/tmp/proposal.pdf"]);
+
+        let edited_keep = db
+            .update_draft(
+                &draft.draft_id,
+                &["updated@example.com".into()],
+                &[],
+                "Updated Subject 2",
+                "Updated body text 2.",
+                None,
+            )
+            .unwrap();
+        assert_eq!(edited_keep.attachments, vec!["/tmp/proposal.pdf"]);
+
+        db.mark_draft_sent(&draft.draft_id, "<msg-1@example.com>")
+            .unwrap();
+        let saved = db.get_draft(&draft.draft_id).unwrap().unwrap();
+        assert_eq!(saved.status, "sent");
+        assert!(db
+            .update_draft(
+                &draft.draft_id,
+                &["x@example.com".into()],
+                &[],
+                "No",
+                "No",
+                None
+            )
+            .is_err());
+
+        db.upsert_messages_batch(&[MessageInput {
+            id: "email:INBOX:spam".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "thr-spam".into(),
+            sender: "Promo <deals@marketing.example>".into(),
+            recipients: vec!["me@example.com".into()],
+            subject: "Do you have recent email deals from stores?".into(),
+            sent_at: 1_700_001_000,
+            sensitivity: Sensitivity::Workspace,
+            body_text: "Unsubscribe from these emails at any time.".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .unwrap();
+
+        let zero_match = db
+            .search_messages_hybrid_by_filter(
+                "do i have any recent emails from AURORA?",
+                Some(&[1.0_f32, 0.0, 0.0]),
+                &MessageFilter {
+                    allow_private: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(zero_match.is_empty());
+
+        let alex_nl = db
+            .search_messages_hybrid_by_filter(
+                "do i have any recent emails from Alex?",
+                None,
+                &MessageFilter {
+                    connector: Some("email"),
+                    allow_private: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(alex_nl.len(), 1);
+        assert_eq!(alex_nl[0].id, "email:INBOX:1");
+    }
+
+    #[test]
+    fn title_boost_and_message_resanitize_work() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+
+        for (path, st, title, hash, text) in [
+            (
+                "/home/user/Documents/meeting_action_items.txt",
+                "text",
+                "meeting_action_items.txt",
+                "h1",
+                "Compare cloud_pricing_2026.csv with q4_vendor_proposal.pdf asap.",
+            ),
+            (
+                "/home/user/Documents/cloud_pricing_2026.csv",
+                "text",
+                "cloud_pricing_2026.csv",
+                "h2",
+                "plan,monthly_usd\npro-api,72.00",
+            ),
+            (
+                "/home/user/Documents/q4_vendor_proposal.pdf",
+                "pdf",
+                "q4_vendor_proposal.pdf",
+                "h3",
+                "Proposed pro-api rate $68.00/month.",
+            ),
+        ] {
+            db.upsert_document(&DocumentUpsert {
+                path,
+                source_type: st,
+                sensitivity: Sensitivity::Workspace,
+                title,
+                mtime_ns: 100,
+                size_bytes: 200,
+                content_hash: hash,
+                chunks: &[ChunkInput {
+                    chunk_index: 0,
+                    start_line: 1,
+                    end_line: 3,
+                    text: text.into(),
+                }],
+            })
+            .unwrap();
+        }
+
+        let hits = db
+            .search_documents(
+                "compare cloud_pricing_2026.csv with q4_vendor_proposal.pdf",
+                None,
+                None,
+                true,
+                3,
+            )
+            .unwrap();
+        let top2: Vec<&str> = hits.iter().take(2).map(|h| h.title.as_str()).collect();
+        assert!(top2.contains(&"cloud_pricing_2026.csv"), "top2={top2:?}");
+        assert!(top2.contains(&"q4_vendor_proposal.pdf"), "top2={top2:?}");
+
+        db.conn
+            .execute(
+                "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json)
+                 VALUES ('raw:1', 'email', 'INBOX', 't1', 'Sender', '[]', 'Subj', 1000, 'private_local', ?1, '[]')",
+                params!["Hello\u{034f}\u{200c} world\n\n\nSecond line"],
+            )
+            .unwrap();
+        let cleaned = db.resanitize_messages().unwrap();
+        assert_eq!(cleaned, 1);
+        let body: String = db
+            .conn
+            .query_row("SELECT body_text FROM messages WHERE id = 'raw:1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(body, "Hello world\nSecond line");
+
+        db.upsert_artifact(
+            "chat:thr-test",
+            "chat",
+            "Compare cloud pricing Q4",
+            "Answer: managed-postgres is $68/month in the Q4 proposal.",
+            2_000,
+            Sensitivity::Workspace,
+        )
+        .unwrap();
+        let art_hits = db
+            .search_artifacts_hybrid("managed-postgres Q4", None, 5)
+            .unwrap();
+        assert_eq!(art_hits.len(), 1);
+        assert_eq!(art_hits[0].id, "chat:thr-test");
+        assert_eq!(db.delete_artifact("chat:thr-test").unwrap(), 1);
+    }
+
+    #[test]
+    fn plaintext_db_migrates_to_sqlcipher_and_blocks_wrong_or_missing_key() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("legacy.db");
+
+        {
+            let mut plain = IndexDb::open_with_key(&db_file, None).unwrap();
+            plain
+                .upsert_messages_batch(&[MessageInput {
+                    id: "whatsapp:123@s.whatsapp.net:M1".into(),
+                    connector: "whatsapp".into(),
+                    chat_or_folder: "Archived Friend".into(),
+                    thread_id: "wa:123@s.whatsapp.net".into(),
+                    sender: "Archived Friend".into(),
+                    recipients: vec!["123@s.whatsapp.net".into()],
+                    subject: String::new(),
+                    sent_at: 1_700_000_000,
+                    sensitivity: Sensitivity::PrivateLocal,
+                    body_text: "Confidential historical archive payload".into(),
+                    attachments: vec![],
+                    archived: true,
+                }])
+                .unwrap();
+        }
+        assert!(is_plaintext_sqlite(&db_file));
+
+        let enc = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+        assert!(is_encrypted_sqlite(&db_file));
+        let hits = enc
+            .search_messages_by_filter(
+                "Confidential",
+                &MessageFilter {
+                    connector: Some("whatsapp"),
+                    allow_private: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].archived);
+        drop(enc);
+
+        assert!(IndexDb::open_with_key(&db_file, Some(TEST_KEY_B)).is_err());
+        assert!(IndexDb::open_with_key(&db_file, None).is_err());
+    }
+
+    #[test]
+    fn get_thread_returns_latest_messages_and_archived_flag() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("threads.db");
+        let mut db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+
+        let batch: Vec<MessageInput> = (1..=60)
+            .map(|i| MessageInput {
+                id: format!("whatsapp:123@s.whatsapp.net:M{i}"),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Friend".into(),
+                thread_id: "wa:123@s.whatsapp.net".into(),
+                sender: "Friend".into(),
+                recipients: vec!["123@s.whatsapp.net".into()],
+                subject: String::new(),
+                sent_at: 1_700_000_000 + i,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: format!("Message #{i}"),
+                attachments: vec![],
+                archived: false,
+            })
+            .collect();
+        db.upsert_messages_batch(&batch).unwrap();
+
+        let latest = db.get_thread("wa:123@s.whatsapp.net", true, 20).unwrap();
+        assert_eq!(latest.len(), 20);
+        assert_eq!(latest.first().unwrap().body_text, "Message #41");
+        assert_eq!(latest.last().unwrap().body_text, "Message #60");
+
+        let full = db.get_thread("wa:123@s.whatsapp.net", true, 150).unwrap();
+        assert_eq!(full.len(), 60);
+        assert_eq!(
+            db.count_thread_messages("wa:123@s.whatsapp.net", true)
+                .unwrap(),
+            60
+        );
+
+        db.set_thread_archived("wa:123@s.whatsapp.net", true).unwrap();
+        let archived_only = db
+            .search_messages_by_filter(
+                "",
+                &MessageFilter {
+                    connector: Some("whatsapp"),
+                    archived: Some(true),
+                    allow_private: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(archived_only.len(), 1);
+        assert!(archived_only[0].archived);
+        assert_eq!(archived_only[0].snippet, "Message #60");
+
+        let active_only = db
+            .search_messages_by_filter(
+                "",
+                &MessageFilter {
+                    connector: Some("whatsapp"),
+                    archived: Some(false),
+                    allow_private: true,
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(active_only.is_empty());
+    }
+}

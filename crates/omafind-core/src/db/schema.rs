@@ -1,0 +1,251 @@
+//! SQLite WAL + FTS5 schema definition and forward-compatible column migrations.
+
+use rusqlite::Connection;
+
+const BASE_SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 3000;
+
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    source_type TEXT NOT NULL,
+    sensitivity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    indexed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id INTEGER PRIMARY KEY,
+    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    embedding BLOB
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    text,
+    content='chunks',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+    title,
+    path,
+    content='documents',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+    INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
+    INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents BEGIN
+    INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
+    INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
+END;
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    connector TEXT NOT NULL,
+    chat_or_folder TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    recipients_json TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    sent_at INTEGER NOT NULL,
+    sensitivity TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    archived INTEGER NOT NULL DEFAULT 0,
+    embedding BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_thread_sent ON messages(thread_id, sent_at);
+CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject,
+    sender,
+    chat_or_folder,
+    body_text,
+    content='messages',
+    content_rowid='rowid',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+    VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+    VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+    VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+    INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+    VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+END;
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    folder_key TEXT PRIMARY KEY,
+    uid_validity INTEGER NOT NULL,
+    last_uid INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    draft_id TEXT PRIMARY KEY,
+    connector TEXT NOT NULL,
+    to_json TEXT NOT NULL,
+    cc_json TEXT NOT NULL DEFAULT '[]',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    reply_to_message_id TEXT,
+    status TEXT NOT NULL,
+    approval_nonce_hash TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    sent_message_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body_text TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    sensitivity TEXT NOT NULL DEFAULT 'workspace',
+    embedding BLOB
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON artifacts(updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS artifacts_fts USING fts5(
+    title,
+    body_text,
+    content='artifacts',
+    content_rowid='rowid',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS artifacts_ai AFTER INSERT ON artifacts BEGIN
+    INSERT INTO artifacts_fts(rowid, title, body_text)
+    VALUES (new.rowid, new.title, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS artifacts_ad AFTER DELETE ON artifacts BEGIN
+    INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
+    VALUES ('delete', old.rowid, old.title, old.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS artifacts_au AFTER UPDATE ON artifacts BEGIN
+    INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
+    VALUES ('delete', old.rowid, old.title, old.body_text);
+    INSERT INTO artifacts_fts(rowid, title, body_text)
+    VALUES (new.rowid, new.title, new.body_text);
+END;
+
+CREATE TABLE IF NOT EXISTS kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS contact_identities (
+    connector TEXT NOT NULL,
+    raw_value TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    email_addr TEXT NOT NULL DEFAULT '',
+    local_part TEXT NOT NULL DEFAULT '',
+    compact_key TEXT NOT NULL DEFAULT '',
+    msg_count INTEGER NOT NULL DEFAULT 1,
+    last_seen INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (connector, raw_value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_last_seen ON contact_identities(last_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_contacts_compact ON contact_identities(compact_key);
+CREATE INDEX IF NOT EXISTS idx_contacts_local_part ON contact_identities(local_part);
+";
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
+    let sql = format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1");
+    conn.query_row(&sql, [col], |r| r.get::<_, i64>(0))
+        .map(|c| c > 0)
+        .map_err(|e| format!("Failed inspecting schema for {table}.{col}: {e}"))
+}
+
+pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(BASE_SCHEMA)
+        .map_err(|e| format!("Failed initializing schema: {e}"))?;
+
+    if !table_has_column(conn, "drafts", "reply_to_message_id")? {
+        conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT", [])
+            .map_err(|e| format!("Failed migrating drafts schema: {e}"))?;
+    }
+
+    if !table_has_column(conn, "messages", "archived")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.archived column: {e}"))?;
+        let _ = conn.execute(
+            "UPDATE messages SET archived = 1
+             WHERE connector = 'email'
+               AND (LOWER(chat_or_folder) = 'archive'
+                    OR LOWER(chat_or_folder) = 'archives'
+                    OR LOWER(chat_or_folder) LIKE '%/archive'
+                    OR LOWER(chat_or_folder) = '[gmail]/all mail')",
+            [],
+        );
+    }
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+         CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_messages_connector ON messages(connector);
+         CREATE INDEX IF NOT EXISTS idx_messages_sender_lower ON messages(LOWER(sender));
+         CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));
+         CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;",
+    )
+    .map_err(|e| format!("Failed creating performance indexes: {e}"))?;
+
+    Ok(())
+}

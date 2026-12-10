@@ -3,6 +3,3 @@ target/
 *.tar.gz
 *.tgz
 .DS_Store
-extension/node_modules/
-extension/dist/
-extension/vicinae-env.d.ts

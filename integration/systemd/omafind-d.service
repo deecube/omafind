@@ -1,13 +1,15 @@
 [Unit]
-Description=omafind local context & FTS5 indexing daemon
-Documentation=https://github.com/deecube/omafind
+Description=omafind Local Knowledge Indexer & IPC Daemon
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/omafind-engine daemon
+ExecStart=%h/.local/bin/omafind-d
 Restart=on-failure
-RestartSec=2
+RestartSec=3
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
 UMask=0077
 
 [Install]

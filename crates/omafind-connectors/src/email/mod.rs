@@ -1,3 +1,25 @@
-pub mod imap;
-pub mod sanitize;
+//! Standard IMAP + SMTP email connector.
+
+pub mod idle;
+pub mod parse;
+mod sanitize;
 pub mod smtp;
+pub mod sync;
+pub mod transport;
+
+/// Compatibility facade re-exporting IMAP entrypoints cleanly.
+pub mod imap {
+    pub use super::idle::run_email_idle_listener;
+    pub use super::sync::sync_email_account;
+    pub use super::transport::verify_imap_login;
+    pub use crate::ChangeCallback as EmailChangeCallback;
+}
+
+/// Shared archive-folder heuristic used across IMAP folder discovery and message parsing.
+pub fn is_archive_folder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "archive"
+        || lower == "archives"
+        || lower.ends_with("/archive")
+        || lower == "[gmail]/all mail"
+}

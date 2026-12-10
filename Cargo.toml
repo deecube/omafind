@@ -3,9 +3,25 @@ members = [
     "crates/omafind-core",
     "crates/omafind-connectors",
     "crates/omafind-daemon",
+    "crates/omafind-tui",
     "crates/omafind-cli",
 ]
 resolver = "2"
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+codegen-units = 16
+incremental = true
+
+# External dependencies are I/O-bound (IPC, IMAP, HTTP, protobuf, ORM);
+# compiling them at opt-level = 1 cuts clean release builds 4-6x while keeping
+# bundled SQLCipher C code at opt-level = 2 for sub-ms queries.
+[profile.release.package."*"]
+opt-level = 1
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 2
 
 [workspace.package]
 version = "0.6.0"
@@ -15,6 +31,7 @@ license = "MIT"
 [workspace.dependencies]
 async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 futures = "0.3"
 globset = "0.4"
@@ -24,6 +41,7 @@ mail-parser = "0.9"
 notify = "7.0"
 qr2term = "0.3"
 rand = "0.8"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.39", features = ["bundled-sqlcipher"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

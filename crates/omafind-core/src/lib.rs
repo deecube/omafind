@@ -1,8 +1,17 @@
+pub mod agent;
+pub mod ai;
+pub mod audit;
 pub mod chunker;
 pub mod config;
 pub mod db;
 pub mod extract;
 pub mod ipc;
 pub mod ollama;
+pub mod paths;
+pub mod planner;
+pub mod policy;
+pub mod reader;
 pub mod redact;
+pub mod util;
 pub mod vault;
+pub mod vector;

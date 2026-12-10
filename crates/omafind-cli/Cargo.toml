@@ -5,14 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "omafind-engine"
+name = "omafind-cli"
 path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-omafind-connectors = { path = "../omafind-connectors" }
+libc.workspace = true
 omafind-core = { path = "../omafind-core" }
-omafind-daemon = { path = "../omafind-daemon" }
+omafind-tui = { path = "../omafind-tui" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

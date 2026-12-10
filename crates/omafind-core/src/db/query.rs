@@ -1,0 +1,266 @@
+//! Stopword-free FTS5 query tokenization, LIKE escaping, and query-centered snippet extraction.
+
+const SEARCH_STOPWORDS: &[&str] = &[
+    "do", "does", "did", "have", "has", "had", "are", "is", "was", "were", "be", "been", "being",
+    "there", "here", "any", "some", "the", "an", "and", "or", "but", "not", "no", "so", "if",
+    "in", "on", "at", "to", "of", "by", "as", "up", "it", "its", "we", "he", "she", "us", "out",
+    "off", "over", "under", "for", "with", "from", "about", "into", "onto", "between", "then",
+    "than", "just", "also", "only", "very", "much", "more", "most", "recent", "latest", "last",
+    "newest", "new", "my", "me", "your", "our", "their", "i", "find", "finding", "show", "list",
+    "search", "check", "checking", "get", "pull", "give", "look", "looking", "need", "want",
+    "what", "which", "when", "where", "who", "how", "why", "will", "should", "may", "might",
+    "must", "email", "emails", "mail", "inbox", "sent", "message", "messages", "whatsapp", "wa",
+    "chat", "chats", "file", "files", "document", "documents", "doc", "docs", "note", "notes",
+    "please", "tell", "telling", "can", "you", "could", "would", "this", "that", "these", "those",
+    "all", "everything", "anything", "compare", "vs", "versus", "difference", "discrepancy",
+    "machine", "laptop", "computer", "local", "device", "system", "disk", "drive", "folder",
+    "directory", "draft", "drafts", "reply", "respond", "response", "write", "compose", "send",
+    "say", "saying", "state", "stating", "ask", "asking", "summarize", "summary", "explain",
+    "analyze", "review", "help", "make", "create", "update", "follow", "followup", "forward",
+    "verify", "verifying", "verified", "online", "web", "internet", "google", "current",
+    "currently", "details", "detail", "info", "information", "regarding", "related", "mentioning",
+    "mentioned", "cross", "against", "based", "using",
+];
+
+/// Strips quoted user-supplied payload text (e.g. `saying "xyz"`) so literal reply text the user
+/// wants written does not pollute search terms when retrieving the target email or document.
+fn strip_quoted_payloads(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_double = false;
+    let mut in_curly = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' if !in_curly => in_double = !in_double,
+            '\u{201c}' if !in_double => in_curly = true,
+            '\u{201d}' if in_curly => in_curly = false,
+            _ if !in_double && !in_curly => out.push(ch),
+            _ => {}
+        }
+    }
+    if out.trim().is_empty() {
+        raw.to_string()
+    } else {
+        out
+    }
+}
+
+/// Extract meaningful non-stopword search terms from natural-language user queries.
+pub fn extract_search_terms(raw_query: &str) -> Vec<String> {
+    let cleaned = strip_quoted_payloads(raw_query);
+    let mut terms = Vec::new();
+    for raw in cleaned
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .map(str::trim)
+        .filter(|t| t.len() >= 2)
+    {
+        let lower = raw.to_ascii_lowercase();
+        if SEARCH_STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        if !terms.contains(&lower) {
+            terms.push(lower);
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    terms
+}
+
+/// Extract high-signal entity/proper-noun/acronym/identifier terms from a query
+/// (e.g. `AURORA`, `AcmeCare`, `Sarah`, `Pharmacology`, `2025_filing`) so multi-clause
+/// natural-language questions anchor local search on the named target first.
+pub fn extract_priority_terms(raw_query: &str) -> Vec<String> {
+    let cleaned = strip_quoted_payloads(raw_query);
+    let mut out = Vec::new();
+    for (idx, raw) in cleaned
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.' && c != '-')
+        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|t| t.len() >= 2)
+        .enumerate()
+    {
+        let lower = raw.to_ascii_lowercase();
+        if SEARCH_STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        let has_alpha = raw.chars().any(|c| c.is_alphabetic());
+        let is_all_caps = has_alpha
+            && raw
+                .chars()
+                .filter(|c| c.is_alphabetic())
+                .all(|c| c.is_uppercase());
+        let is_mid_sentence_proper =
+            idx > 0 && raw.chars().next().is_some_and(|c| c.is_uppercase());
+        let is_code_or_filename = raw.contains('_')
+            || raw.contains('.')
+            || (has_alpha && raw.chars().any(|c| c.is_ascii_digit()));
+
+        if is_all_caps || is_mid_sentence_proper || is_code_or_filename {
+            for sub in raw
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| s.len() >= 2)
+            {
+                let sl = sub.to_ascii_lowercase();
+                if !SEARCH_STOPWORDS.contains(&sl.as_str())
+                    && !matches!(sl.as_str(), "md" | "pdf" | "txt" | "csv" | "json" | "rs" | "ts")
+                    && !out.contains(&sl)
+                {
+                    out.push(sl);
+                    if out.len() >= 4 {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Converts a slice of extracted search terms into exact whole-word FTS5 tokens (Tier 2 — zero wildcards).
+pub(crate) fn build_fts_match_for_terms_exact(terms: &[String], use_or: bool) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let formatted: Vec<String> = terms
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    let joiner = if use_or { " OR " } else { " AND " };
+    Some(formatted.join(joiner))
+}
+
+/// Converts arbitrary user search text into exact whole-word FTS5 tokens (Tier 2 — zero wildcards).
+pub(crate) fn build_fts_match_exact(raw_query: &str, use_or: bool) -> Option<String> {
+    let terms = extract_search_terms(raw_query);
+    build_fts_match_for_terms_exact(&terms, use_or)
+}
+
+/// Converts a slice of extracted search terms into safe FTS5 tokens with prefix
+/// matching (`"term"*`) for tokens >= 4 chars (3-letter tokens like `"tea"` stay exact
+/// so they never explode into unrelated words like `"teamed"`, `"teaching"`, or `"tearing"`).
+pub(crate) fn build_fts_match_for_terms(terms: &[String], use_or: bool) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let formatted: Vec<String> = terms
+        .iter()
+        .map(|t| {
+            let escaped = t.replace('"', "");
+            if escaped.chars().count() >= 4 {
+                format!("\"{escaped}\"*")
+            } else {
+                format!("\"{escaped}\"")
+            }
+        })
+        .collect();
+    let joiner = if use_or { " OR " } else { " AND " };
+    Some(formatted.join(joiner))
+}
+
+/// Converts arbitrary user search text into safe stopword-free FTS5 tokens with prefix
+/// matching (`"term"*`) for tokens >= 3 chars so names/partials match reliably.
+pub(crate) fn build_fts_match(raw_query: &str, use_or: bool) -> Option<String> {
+    let terms = extract_search_terms(raw_query);
+    build_fts_match_for_terms(&terms, use_or)
+}
+
+/// Escapes `\`, `%`, and `_` for SQL `LIKE ... ESCAPE '\'` clauses.
+pub(crate) fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn center_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
+    let clean = text.trim();
+    if clean.chars().count() <= max_chars || terms.is_empty() {
+        return trim_snippet(clean, max_chars);
+    }
+    let lower = clean.to_ascii_lowercase();
+    let best_byte = terms.iter().filter_map(|t| lower.find(t.as_str())).min();
+    let Some(byte_pos) = best_byte else {
+        return trim_snippet(clean, max_chars);
+    };
+    let match_char = clean[..byte_pos].chars().count();
+    let total_chars = clean.chars().count();
+    let lead = (max_chars / 3).min(match_char);
+    let start_char = match_char.saturating_sub(lead);
+    let end_char = (start_char + max_chars).min(total_chars);
+    let slice: String = clean
+        .chars()
+        .skip(start_char)
+        .take(end_char - start_char)
+        .collect();
+    match (start_char > 0, end_char < total_chars) {
+        (true, true) => format!("...{}...", slice.trim()),
+        (true, false) => format!("...{}", slice.trim()),
+        (false, true) => format!("{}...", slice.trim()),
+        (false, false) => slice.trim().to_string(),
+    }
+}
+
+pub(crate) fn trim_snippet(text: &str, max_chars: usize) -> String {
+    let clean = text.trim();
+    if clean.chars().count() <= max_chars {
+        return clean.to_string();
+    }
+    let truncated: String = clean.chars().take(max_chars).collect();
+    format!("{truncated}...")
+}
+
+/// Counts how many distinct extracted search terms appear case-insensitively across `fields`.
+pub(crate) fn count_matched_terms(fields: &[&str], terms: &[String]) -> usize {
+    let combined = fields.join(" ").to_ascii_lowercase();
+    terms
+        .iter()
+        .filter(|t| combined.contains(t.as_str()))
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopwords_strip_common_fillers_and_device_words() {
+        assert_eq!(
+            extract_search_terms("can you find the lattice paper on my machine?"),
+            vec!["lattice", "paper"]
+        );
+        assert_eq!(
+            extract_search_terms("who was the first president of united states?"),
+            vec!["first", "president", "united", "states"]
+        );
+        assert_eq!(
+            extract_search_terms(
+                "can you find me the latest email from AURORA and a draft a reply saying \"xyz\""
+            ),
+            vec!["aurora"]
+        );
+        assert_eq!(
+            extract_priority_terms(
+                "Check my latest AURORA email and verify the current patient assistance program contact or eligibility details online"
+            ),
+            vec!["aurora"]
+        );
+        assert_eq!(
+            extract_search_terms(
+                "Check my latest AURORA email and verify the current patient assistance program contact or eligibility details online"
+            ),
+            vec!["aurora", "patient", "assistance", "program", "contact", "eligibility"]
+        );
+        // Short 3-letter words like `"tea"` must stay exact (no `"tea"*` explosion into `"teamed"`/`"teaching"`).
+        assert_eq!(
+            build_fts_match("tea group", false).as_deref(),
+            Some("\"tea\" AND \"group\"*")
+        );
+    }
+}

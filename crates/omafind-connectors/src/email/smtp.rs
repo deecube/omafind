@@ -1,11 +1,12 @@
+//! Outbound SMTP email dispatch with defense-in-depth attachment policy verification.
+
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use omafind_core::config::{EmailConnectorConfig, PolicyMatcher, SmtpSecurity};
+use omafind_core::config::{EmailConnectorConfig, SmtpSecurity};
 use omafind_core::db::DraftRecord;
-use omafind_core::ipc::validate_attachment_paths;
+use omafind_core::policy::{validate_attachment_paths, PolicyMatcher};
 use omafind_core::vault::EmailCredentials;
-use std::fs;
 use std::path::Path;
 
 pub async fn send_draft_via_smtp(
@@ -28,7 +29,7 @@ pub async fn send_draft_via_smtp(
         return Err("Draft has no recipients".into());
     }
 
-    // Re-validate attachment safety right before dispatch (defense in depth)
+    // Re-validate attachment safety right before dispatch (defense in depth).
     let safe_attachments = validate_attachment_paths(policy, &draft.attachments, max_attachment_mb)?;
 
     let from_mbox: Mailbox = cfg
@@ -45,7 +46,7 @@ pub async fn send_draft_via_smtp(
         let mbox: Mailbox = rcpt
             .trim()
             .parse()
-            .map_err(|e| format!("Invalid recipient '{}': {e}", rcpt))?;
+            .map_err(|e| format!("Invalid recipient '{rcpt}': {e}"))?;
         builder = builder.to(mbox);
     }
     for cc_rcpt in &draft.cc {
@@ -59,7 +60,7 @@ pub async fn send_draft_via_smtp(
     }
 
     if let Some(reply_id) = draft.reply_to_message_id.as_deref() {
-        let cleaned = reply_id.split(':').last().unwrap_or(reply_id).trim();
+        let cleaned = reply_id.split(':').next_back().unwrap_or(reply_id).trim();
         if cleaned.starts_with('<') && cleaned.ends_with('>') {
             builder = builder.in_reply_to(cleaned.to_string());
         }
@@ -73,7 +74,8 @@ pub async fn send_draft_via_smtp(
         let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()));
         for path_str in &safe_attachments {
             let p = Path::new(path_str);
-            let bytes = fs::read(p)
+            let bytes = tokio::fs::read(p)
+                .await
                 .map_err(|e| format!("Failed reading attachment {}: {e}", p.display()))?;
             let filename = p
                 .file_name()
@@ -91,17 +93,10 @@ pub async fn send_draft_via_smtp(
     let msg_id = message
         .headers()
         .get_raw("Message-ID")
-        .map(|s| s.to_string())
+        .map(str::to_string)
         .unwrap_or_else(|| format!("<{}.omafind@localhost>", draft.draft_id));
 
-    let smtp_user = if !cfg.smtp_username.trim().is_empty() {
-        cfg.smtp_username.trim().to_string()
-    } else if !cfg.email_address.trim().is_empty() {
-        cfg.email_address.trim().to_string()
-    } else {
-        cfg.username.trim().to_string()
-    };
-    let smtp_creds = Credentials::new(smtp_user, creds.smtp_password.to_string());
+    let smtp_creds = Credentials::new(cfg.smtp_username().to_string(), creds.smtp_password.clone());
 
     let transport = match cfg.smtp_security {
         SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(cfg.smtp_host.trim())
@@ -127,18 +122,19 @@ pub async fn send_draft_via_smtp(
 }
 
 fn guess_content_type(path: &Path) -> ContentType {
-    match path
+    let mime = match path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
-        Some("pdf") => ContentType::parse("application/pdf").unwrap(),
-        Some("txt") | Some("md") | Some("log") => ContentType::TEXT_PLAIN,
-        Some("csv") => ContentType::parse("text/csv").unwrap(),
-        Some("json") => ContentType::parse("application/json").unwrap(),
-        Some("png") => ContentType::parse("image/png").unwrap(),
-        Some("jpg") | Some("jpeg") => ContentType::parse("image/jpeg").unwrap(),
-        _ => ContentType::parse("application/octet-stream").unwrap(),
-    }
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "log") => return ContentType::TEXT_PLAIN,
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        _ => "application/octet-stream",
+    };
+    ContentType::parse(mime).unwrap_or(ContentType::TEXT_PLAIN)
 }

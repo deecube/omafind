@@ -3,49 +3,64 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
-EXT_DIR="$ROOT_DIR/extension"
 INT_DIR="$ROOT_DIR/integration"
 
 log() { printf '[omafind] %s\n' "$*"; }
 
 usage() {
   cat <<USAGE
-Usage: omafind <command> [options]
+Usage: omafind [command] [options]
 
-Spotlight + AI Context & Search layer for Omarchy Linux.
+Privacy-first personal knowledge engine, interactive Rust TUI, AI search CLI, and MCP server.
+Running 'omafind' with no arguments opens the interactive TUI.
 
-Commands:
-  install [--dry-run] [--keep-shortcuts] [--skip-extension] [--skip-engine] [--with-mcp]
-                   Install Vicinae, Omarchy theme/font sync, Hyprland shortcuts,
-                   omafind-engine daemon (systemd --user), and Vicinae extension.
-  update           Rebuild/reinstall the extension + engine and restart services.
-  doctor           Run health checks on Vicinae, omafind-d, AI backends, MCP, and tools.
-  context [--behind-vicinae] [--no-ocr] [--json]
-                   Capture on-demand active window, selection, clipboard, terminal,
-                   and OCR context (with sensitive-window blocking and redaction).
-  ask-screen       Snapshot screen context before focus changes, then open Ask Screen.
-  hud              Toggle the Unified omafind HUD (Drafts, Docs, Emails, WhatsApp & Ask AI).
-  search <query>   Full-text BM25 search across indexed ~/Desktop and ~/Documents files.
+Runtime Commands (native Rust binary):
+  hud [--floating] [--with-screen] [--query <q>] [--draft <id>]
+                   Launch or toggle the floating interactive omafind TUI HUD.
+  search <query> [--docs|--mail|--wa] [--from <sender>] [--since <days>] [--json|--tsv]
+                   Hybrid FTS5 + semantic search across docs, emails, WhatsApp, and saved chats.
+  ask <query> [--local|--web|--deep|--screen]
+                   Privacy-routed AI answer (zero-LLM fast-path, Ollama, or cloud + stdin pipe).
   read <path>      Safely inspect bounded text/PDF contents respecting secret exclusions.
-  status [--json]  Show omafind-d status, socket path, indexed files/messages & draft counts.
-  reindex [--json] Scan configured roots and refresh the local FTS5 database.
+  thread <id>      Read a chronological email or WhatsApp thread.
+  context [--behind] [--region] [--no-ocr] [--json]
+                   Zero-flash Wayland screen capture (exact doc/tmux, native buffer OCR, region).
+  ask-screen [--floating]
+                   Snapshot screen context before focus changes, then open Ask Screen.
+  drafts <subcmd>  List, show, edit (\$EDITOR), review, or discard pending email drafts.
+  roots <subcmd>   List, add, or remove indexed local folders ('list', 'add <path>', 'remove <path>').
+  auth <subcmd>    Configure credentials ('add-email', 'add-whatsapp', 'add-ai', 'status', 'remove-*').
+  status [--json]  Show omafind-d status, indexed counts, connectors, and Ollama health.
+  doctor           Verify omafind-d, Ollama, AI keys, MCP wiring, context tools, and bindings.
+  eval [queries]   Benchmark live search latency, contact resolution, and precision.
+  reindex [--messages] [--json]
+                   Scan configured roots and refresh the encrypted SQLCipher FTS5 index.
   sync [--json]    Trigger incremental IMAP email sync now.
-  auth <subcmd>    Configure connectors ('add-email', 'add-whatsapp', 'status', 'remove-email', 'remove-whatsapp').
-  drafts <subcmd>  List, confirm, or discard pending email drafts from terminal.
-  mcp              Run stdio MCP server (complementing 'vicinae mcp') for agy/agents.
-  mcp-setup        Configure vicinae + omafind MCP servers in ~/.gemini/config/mcp_config.json.
+  mcp              Run concurrent stdio MCP server for Antigravity CLI (agy) and compatible agents.
+  mcp-setup        Register the omafind MCP server in ~/.gemini/config/mcp_config.json.
   handoff          Hand off captured desktop/search context to a floating agy session.
+  daemon           Run the background omafind-d Unix-socket daemon.
+
+Setup & Provisioning Commands:
+  install [--dry-run] [--keep-shortcuts] [--cli-only] [--no-whatsapp] [--skip-engine] [--with-mcp]
+                   Install omafind-cli, omafind-d, systemd user service, and Hyprland bindings.
+  update [--cli-only] [--no-whatsapp]
+                   Fast incremental rebuild of omafind-cli (+ omafind-d unless --cli-only) and restart services.
   uninstall [--dry-run]
-                   Remove omafind hooks, systemd service, CLI symlinks, and Hyprland bindings.
+                   Remove omafind systemd service, CLI symlinks, and managed Hyprland bindings.
 USAGE
 }
 
-find_engine_bin() {
+find_cli_bin() {
+  if [[ -x "$HOME/.local/bin/omafind-cli" && ! "$ROOT_DIR/target/release/omafind-cli" -nt "$HOME/.local/bin/omafind-cli" ]]; then
+    printf '%s\n' "$HOME/.local/bin/omafind-cli"
+    return 0
+  fi
   for cand in \
-    "$HOME/.local/bin/omafind-engine" \
-    "$ROOT_DIR/bin/omafind-engine" \
-    "$ROOT_DIR/target/release/omafind-engine" \
-    "$(command -v omafind-engine 2>/dev/null || true)"; do
+    "$ROOT_DIR/target/release/omafind-cli" \
+    "$HOME/.local/bin/omafind-cli" \
+    "$ROOT_DIR/bin/omafind-cli" \
+    "$(command -v omafind-cli 2>/dev/null || true)"; do
     if [[ -n $cand && -x $cand ]]; then
       printf '%s\n' "$cand"
       return 0
@@ -54,394 +69,186 @@ find_engine_bin() {
   return 1
 }
 
-exec_engine() {
+find_daemon_bin() {
+  if [[ -x "$HOME/.local/bin/omafind-d" && ! "$ROOT_DIR/target/release/omafind-d" -nt "$HOME/.local/bin/omafind-d" ]]; then
+    printf '%s\n' "$HOME/.local/bin/omafind-d"
+    return 0
+  fi
+  for cand in \
+    "$ROOT_DIR/target/release/omafind-d" \
+    "$HOME/.local/bin/omafind-d" \
+    "$ROOT_DIR/bin/omafind-d" \
+    "$(command -v omafind-d 2>/dev/null || true)"; do
+    if [[ -n $cand && -x $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+exec_cli() {
   local bin
-  if ! bin="$(find_engine_bin)"; then
-    echo "omafind-engine binary not found. Run 'omafind install' or 'cargo build --release --locked'." >&2
+  if ! bin="$(find_cli_bin)"; then
+    echo "omafind-cli binary not found. Run 'omafind update --cli-only' or 'cargo build --release --bin omafind-cli'." >&2
     exit 1
   fi
   exec "$bin" "$@"
 }
 
-jsonc_merge_settings() {
-  local target="$1"
-  local overlay="$2"
-  local font_family="$3"
+install_systemd_unit() {
+  local dry_run="$1"
+  local daemon_resolved="$2"
+  local unit_tpl="$INT_DIR/systemd/omafind-d.service"
+  local unit_dst="$HOME/.config/systemd/user/omafind-d.service"
+  [[ -f $unit_tpl ]] || return 0
 
-  python3 - "$target" "$overlay" "$font_family" <<'PY'
-import json, pathlib, sys
-
-target_path = pathlib.Path(sys.argv[1])
-overlay_path = pathlib.Path(sys.argv[2])
-font_family = sys.argv[3].strip() or "JetBrainsMono Nerd Font"
-
-def strip_jsonc(raw: str) -> str:
-    out = []
-    i = 0
-    n = len(raw)
-    in_str = False
-    escape = False
-    while i < n:
-        ch = raw[i]
-        nxt = raw[i + 1] if i + 1 < n else ""
-        if in_str:
-            out.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-        else:
-            if ch == '"':
-                in_str = True
-                out.append(ch)
-                i += 1
-            elif ch == "/" and nxt == "/":
-                i += 2
-                while i < n and raw[i] != "\n":
-                    i += 1
-            elif ch == "/" and nxt == "*":
-                i += 2
-                while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
-                    i += 1
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-
-    cleaned = []
-    s = "".join(out)
-    i = 0
-    n = len(s)
-    in_str = False
-    escape = False
-    while i < n:
-        ch = s[i]
-        if in_str:
-            cleaned.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-            i += 1
-        else:
-            if ch == '"':
-                in_str = True
-                cleaned.append(ch)
-                i += 1
-            elif ch == ",":
-                j = i + 1
-                while j < n and s[j] in " \t\r\n":
-                    j += 1
-                if j < n and s[j] in "}]":
-                    i += 1
-                    continue
-                cleaned.append(ch)
-                i += 1
-            else:
-                cleaned.append(ch)
-                i += 1
-    return "".join(cleaned).strip()
-
-def load_jsonc(path: pathlib.Path) -> dict:
-    if not path.exists():
-        return {}
-    raw = strip_jsonc(path.read_text())
-    return json.loads(raw) if raw else {}
-
-def deep_merge(base: dict, over: dict) -> dict:
-    out = dict(base)
-    for k, v in over.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = deep_merge(out[k], v)
-        else:
-            out[k] = v
-    return out
-
-current = load_jsonc(target_path)
-overlay = json.loads(overlay_path.read_text())
-overlay.setdefault("font", {}).setdefault("normal", {})["family"] = font_family
-
-# Size launcher_window proportionally to active display (~54% logical width, 1.6:1 ratio)
-try:
-    import subprocess
-    mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL))
-    focused = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
-    if focused:
-        scale = float(focused.get("scale") or 1.0)
-        logical_w = float(focused.get("width", 1920)) / max(scale, 0.5)
-        logical_h = float(focused.get("height", 1080)) / max(scale, 0.5)
-        win_w = int(max(920, min(1160, round(logical_w * 0.54))))
-        win_h = int(max(580, min(round(logical_h * 0.62), round(win_w / 1.6))))
-        overlay.setdefault("launcher_window", {})["size"] = {"width": win_w, "height": win_h}
-except Exception:
-    pass
-
-existing_fallbacks = current.get("fallbacks")
-if isinstance(existing_fallbacks, list) and existing_fallbacks:
-    merged_fallbacks = list(existing_fallbacks)
-    if "@deecube/ai-web-search:ask" not in merged_fallbacks:
-        merged_fallbacks.insert(0, "@deecube/ai-web-search:ask")
-    overlay["fallbacks"] = merged_fallbacks
-
-merged = deep_merge(current, overlay)
-merged.setdefault("$schema", "https://vicinae.com/schemas/config.json")
-target_path.write_text(json.dumps(merged, indent=3) + "\n")
-PY
+  log "Installing systemd user service -> $unit_dst"
+  if $dry_run; then
+    printf '[dry-run] write %s (ExecStart=%s) and enable omafind-d.service\n' "$unit_dst" "$daemon_resolved"
+    return 0
+  fi
+  mkdir -p "$(dirname "$unit_dst")"
+  local content
+  content="$(<"$unit_tpl")"
+  printf '%s\n' "${content//%h\/.local\/bin\/omafind-d/$daemon_resolved}" >"$unit_dst"
+  chmod 644 "$unit_dst"
+  systemctl --user daemon-reload
+  systemctl --user enable --now omafind-d.service
+  systemctl --user restart omafind-d.service
 }
 
-render_active_theme() {
-  local tpl="$INT_DIR/themed/vicinae.toml.tpl"
-  local colors_toml="$HOME/.local/state/omarchy/current/theme/colors.toml"
-  local state_out="$HOME/.local/state/omarchy/current/theme/vicinae.toml"
-  local vic_out="$HOME/.local/share/vicinae/themes/omarchy.toml"
-
-  [[ -f $colors_toml ]] || return 0
-
-  python3 - "$tpl" "$colors_toml" "$state_out" "$vic_out" <<'PY'
-import pathlib, re, subprocess, sys
-
-tpl_path, colors_path, state_out, vic_out = map(pathlib.Path, sys.argv[1:5])
-out = subprocess.check_output(
-    ["omarchy-theme-color", "--file", str(colors_path), "--all"], text=True
-)
-colors = {}
-for line in out.splitlines():
-    if "\t" in line:
-        k, v = line.split("\t", 1)
-        colors[k.strip()] = v.strip()
-
-rendered = re.sub(
-    r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}",
-    lambda m: colors.get(m.group(1), m.group(0)),
-    tpl_path.read_text(),
-)
-
-state_out.parent.mkdir(parents=True, exist_ok=True)
-vic_out.parent.mkdir(parents=True, exist_ok=True)
-state_out.write_text(rendered)
-vic_out.write_text(rendered)
-PY
+cargo_build_fast() {
+  local extra_args=("$@")
+  # Prefer --offline --locked when the dependency graph is already cached locally
+  # so Cargo skips crates.io index checks while still showing build progress.
+  if [[ -f "$ROOT_DIR/Cargo.lock" ]] && (cd "$ROOT_DIR" && cargo metadata --offline --locked --format-version 1 >/dev/null 2>&1); then
+    (cd "$ROOT_DIR" && cargo build --release --offline --locked "${extra_args[@]}")
+    return $?
+  fi
+  (cd "$ROOT_DIR" && (cargo build --release --locked "${extra_args[@]}" || cargo build --release "${extra_args[@]}"))
 }
 
 cmd_install() {
-  local dry_run=false
-  local keep_shortcuts=false
-  local skip_extension=false
-  local skip_engine=false
-  local with_mcp=false
+  local dry_run=false keep_shortcuts=false skip_engine=false with_mcp=false cli_only=false no_whatsapp=false
 
   for arg in "$@"; do
     case "$arg" in
       --dry-run) dry_run=true ;;
       --keep-shortcuts) keep_shortcuts=true ;;
-      --skip-extension) skip_extension=true ;;
       --skip-engine) skip_engine=true ;;
+      --cli-only) cli_only=true ;;
+      --no-whatsapp) no_whatsapp=true ;;
       --with-mcp) with_mcp=true ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
   done
 
-  for cmd in omarchy python3 systemctl; do
-    command -v "$cmd" >/dev/null 2>&1 || { echo "Missing required command: $cmd" >&2; exit 1; }
-  done
+  local t_start="$SECONDS"
 
   run() {
-    if $dry_run; then
-      printf '[dry-run] %s\n' "$*"
-    else
-      "$@"
-    fi
+    if $dry_run; then printf '[dry-run] %s\n' "$*"; else "$@"; fi
   }
 
-  # 1. Install Vicinae from AUR if missing
-  if pacman -Q vicinae >/dev/null 2>&1 || pacman -Q vicinae-bin >/dev/null 2>&1; then
-    log "Vicinae is already installed."
-  else
-    log "Installing vicinae-bin via omarchy pkg aur add..."
-    run omarchy pkg aur add vicinae-bin
+  # 1. Link CLI wrapper into ~/.local/bin (skip if already installed system-wide in /usr/bin)
+  if [[ $SCRIPT_PATH != /usr/* ]]; then
+    log "Linking omafind CLI -> ~/.local/bin/omafind"
+    run mkdir -p "$HOME/.local/bin"
+    run ln -sf "$SCRIPT_PATH" "$HOME/.local/bin/omafind"
   fi
 
-  # 2. Install omafind CLI symlink and native Rust omafind-engine into ~/.local/bin
-  log "Linking omafind CLI -> ~/.local/bin/omafind"
-  run mkdir -p "$HOME/.local/bin"
-  run ln -sf "$SCRIPT_PATH" "$HOME/.local/bin/omafind"
-
+  # 2. Build/install native Rust binaries (`omafind-cli` + `omafind-d`)
   if ! $skip_engine; then
-    local built_engine=""
-    if [[ -x "$ROOT_DIR/bin/omafind-engine" ]]; then
-      built_engine="$ROOT_DIR/bin/omafind-engine"
-    elif [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-      log "Building native Rust engine (omafind-engine)..."
-      if $dry_run; then
-        printf '[dry-run] (cd %s && cargo build --release --locked)\n' "$ROOT_DIR"
+    local targets=(omafind-cli)
+    local cargo_args=(--bin omafind-cli)
+    if ! $cli_only; then
+      targets=(omafind-cli omafind-d)
+      if $no_whatsapp; then
+        cargo_args=(--bin omafind-cli)
       else
-        (
-          cd "$ROOT_DIR"
-          if [[ -f Cargo.lock ]]; then
-            cargo build --release --locked
-          else
-            cargo build --release
-          fi
-        )
-        built_engine="$ROOT_DIR/target/release/omafind-engine"
+        cargo_args=(--bins)
       fi
-    elif command -v omafind-engine >/dev/null 2>&1; then
-      built_engine="$(command -v omafind-engine)"
-    else
-      log "Note: cargo/prebuilt omafind-engine not found; skipping native daemon build."
     fi
 
-    if [[ -n $built_engine && -x $built_engine && $built_engine != "$HOME/.local/bin/omafind-engine" ]]; then
-      log "Installing omafind-engine -> ~/.local/bin/omafind-engine"
-      run cp -f "$built_engine" "$HOME/.local/bin/omafind-engine"
-      run chmod 755 "$HOME/.local/bin/omafind-engine"
-    fi
-  fi
-
-  # 3. Install Omarchy theme template and theme-set / font-set hooks
-  local themed_dir="$HOME/.config/omarchy/themed"
-  log "Installing theme template -> $themed_dir/vicinae.toml.tpl"
-  run mkdir -p "$themed_dir"
-  run cp -f "$INT_DIR/themed/vicinae.toml.tpl" "$themed_dir/vicinae.toml.tpl"
-
-  log "Installing theme-set and font-set hooks..."
-  run omarchy hook install theme-set "$INT_DIR/hooks/20-vicinae-sync"
-  run omarchy hook install font-set "$INT_DIR/hooks/20-vicinae-font"
-
-  # 4. Render active Omarchy theme
-  if [[ -f "$HOME/.local/state/omarchy/current/theme/colors.toml" ]]; then
-    log "Rendering active Omarchy theme..."
-    if $dry_run; then
-      printf '[dry-run] render active Omarchy theme to vicinae.toml\n'
-    else
-      render_active_theme
-    fi
-  fi
-
-  # 5. Merge Omarchy UI settings into ~/.config/vicinae/settings.json
-  local vic_settings="$HOME/.config/vicinae/settings.json"
-  local active_font
-  active_font="$(omarchy font current 2>/dev/null || echo 'JetBrainsMono Nerd Font')"
-  log "Merging Omarchy UI settings into $vic_settings (font: $active_font)..."
-  if $dry_run; then
-    printf '[dry-run] backup and merge %s into %s\n' "$INT_DIR/config/settings.omarchy.json" "$vic_settings"
-  else
-    mkdir -p "$(dirname "$vic_settings")"
-    [[ -f $vic_settings ]] && cp -f "$vic_settings" "${vic_settings}.bak.$(date +%s)"
-    jsonc_merge_settings "$vic_settings" "$INT_DIR/config/settings.omarchy.json" "$active_font"
-  fi
-
-  # 6. Build and install Vicinae extension
-  if ! $skip_extension && [[ -f "$EXT_DIR/package.json" ]]; then
-    log "Building Vicinae extension..."
-    if $dry_run; then
-      printf '[dry-run] (cd %s && npm install && npm run lint && npm run build)\n' "$EXT_DIR"
-    else
-      (
-        cd "$EXT_DIR"
-        if [[ -f package-lock.json ]]; then
-          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
-        else
-          npm install --legacy-peer-deps
+    if [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+      log "Building native Rust binaries (${targets[*]})..."
+      if $dry_run; then
+        printf '[dry-run] (cd %s && cargo build --release %s)\n' "$ROOT_DIR" "${cargo_args[*]}"
+      else
+        cargo_build_fast "${cargo_args[@]}"
+        if ! $cli_only && $no_whatsapp; then
+          cargo_build_fast -p omafind-daemon --no-default-features --bin omafind-d
         fi
-        npm run lint
-        npm run build
-      )
-    fi
-  fi
-
-  # 7. Enable/restart Vicinae daemon and omafind-d user service
-  log "Enabling and starting vicinae.service..."
-  run systemctl --user daemon-reload
-  run systemctl --user enable --now vicinae.service
-  if ! $dry_run; then
-    systemctl --user restart vicinae.service
-    sleep 1
-    vicinae theme set omarchy >/dev/null 2>&1 || true
-  fi
-
-  local systemd_user_dir="$HOME/.config/systemd/user"
-  if [[ -f "$INT_DIR/systemd/omafind-d.service" ]] && find_engine_bin >/dev/null 2>&1; then
-    local engine_resolved
-    engine_resolved="$(find_engine_bin)"
-    log "Installing systemd user service -> $systemd_user_dir/omafind-d.service"
-    if $dry_run; then
-      printf '[dry-run] install %s and enable omafind-d.service\n' "$systemd_user_dir/omafind-d.service"
-    else
-      mkdir -p "$systemd_user_dir"
-      sed "s|%h/.local/bin/omafind-engine|$engine_resolved|g" "$INT_DIR/systemd/omafind-d.service" > "$systemd_user_dir/omafind-d.service"
-      chmod 644 "$systemd_user_dir/omafind-d.service"
-      systemctl --user daemon-reload
-      systemctl --user enable --now omafind-d.service
-      systemctl --user restart omafind-d.service
-    fi
-  fi
-
-  if $with_mcp || [[ -d "$HOME/.gemini/config" ]]; then
-    if find_engine_bin >/dev/null 2>&1; then
-      if $dry_run; then
-        printf '[dry-run] omafind mcp-setup\n'
-      else
-        "$(find_engine_bin)" mcp-setup || true
       fi
     fi
+
+    for name in "${targets[@]}"; do
+      local src=""
+      if [[ -x "$ROOT_DIR/bin/$name" ]]; then
+        src="$ROOT_DIR/bin/$name"
+      elif [[ -x "$ROOT_DIR/target/release/$name" ]]; then
+        src="$ROOT_DIR/target/release/$name"
+      fi
+      if [[ -n $src && $src != /usr/* && $src != "$HOME/.local/bin/$name" ]]; then
+        log "Installing $name -> ~/.local/bin/$name"
+        run install -Dm755 "$src" "$HOME/.local/bin/$name"
+      fi
+    done
   fi
 
-  # 8. Update Hyprland bindings (using explicit ~/.local/bin/omafind path & conflict-free SUPER+ALT+A)
+  # 3. Install and start omafind-d systemd user service
+  local daemon_resolved=""
+  if daemon_resolved="$(find_daemon_bin)"; then
+    install_systemd_unit "$dry_run" "$daemon_resolved"
+  fi
+
+  # 4. Configure MCP server for agy
+  local cli_resolved=""
+  if ($with_mcp || [[ -d "$HOME/.gemini/config" ]]) && cli_resolved="$(find_cli_bin)"; then
+    if $dry_run; then
+      printf '[dry-run] %s mcp-setup\n' "$cli_resolved"
+    else
+      "$cli_resolved" mcp-setup || true
+    fi
+  fi
+
+  # 5. Update Hyprland bindings
   local bindings_file="$HOME/.config/hypr/bindings.lua"
-  local start_mark="-- >>> omafind >>>"
-  local end_mark="-- <<< omafind <<<"
+  local bin_ref
+  if [[ -x "$HOME/.local/bin/omafind" ]]; then
+    bin_ref='os.getenv("HOME") .. "/.local/bin/omafind'
+  else
+    bin_ref='"/usr/bin/omafind'
+  fi
 
   if ! $keep_shortcuts && [[ -f $bindings_file ]]; then
     if $dry_run; then
-      printf '[dry-run] update managed block in %s\n' "$bindings_file"
+      printf '[dry-run] update managed omafind bindings block in %s\n' "$bindings_file"
     else
-      cp -f "$bindings_file" "${bindings_file}.bak.$(date +%s)"
-      python3 - "$bindings_file" "$start_mark" "$end_mark" <<'PY'
+      cp -f "$bindings_file" "${bindings_file}.bak"
+      python3 - "$bindings_file" "$bin_ref" <<'PY'
 import pathlib, sys
-
-path = pathlib.Path(sys.argv[1])
-start_mark, end_mark = sys.argv[2], sys.argv[3]
+path, bin_ref = pathlib.Path(sys.argv[1]), sys.argv[2]
+start_mark, end_mark = "-- >>> omafind >>>", "-- <<< omafind <<<"
 lines = path.read_text().splitlines()
-
-out = []
-skip = False
+out, skip = [], False
 for line in lines:
     s = line.strip()
     if s == start_mark:
-        skip = True
-        continue
+        skip = True; continue
     if skip and s == end_mark:
-        skip = False
-        continue
-    if skip:
-        continue
-    if s in {
-        '-- Replace SUPER+SPACE (was: Omarchy menu) with Vicinae launcher.',
-        'o.rebind("SUPER + SPACE", "Vicinae", "vicinae toggle")',
-        '-- Replace SUPER+ALT+SPACE (was: Apps dock grid) with Omarchy menu.',
-        'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
-        'o.bind("SUPER + CTRL + A", "Ask Screen (omafind)", "omafind ask-screen")',
-    }:
-        continue
-    out.append(line)
-
+        skip = False; continue
+    if not skip:
+        out.append(line)
 while out and out[-1] == "":
     out.pop()
-
 block = [
     "",
     start_mark,
-    'o.rebind("SUPER + SPACE", "omafind Unified HUD", os.getenv("HOME") .. "/.local/bin/omafind hud")',
-    'o.bind("SUPER + ALT + Q", "Vicinae Launcher", "vicinae toggle")',
+    f'o.rebind("SUPER + SPACE", "omafind Unified HUD", {bin_ref} hud")',
     'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
-    'o.bind("SUPER + ALT + A", "Ask Screen (omafind)", os.getenv("HOME") .. "/.local/bin/omafind ask-screen")',
+    f'o.bind("SUPER + ALT + A", "Ask Screen (omafind)", {bin_ref} ask-screen")',
     end_mark,
 ]
 path.write_text("\n".join(out + block) + "\n")
@@ -453,29 +260,84 @@ PY
     fi
   fi
 
-  log "Done! Press SUPER+SPACE for Unified HUD, SUPER+ALT+Q for Vicinae Launcher, SUPER+ALT+A for Ask Screen."
+  local hyprland_file="$HOME/.config/hypr/hyprland.lua"
+  if [[ -f $hyprland_file ]]; then
+    if $dry_run; then
+      printf '[dry-run] update managed org.omarchy.omafind floating rule in %s\n' "$hyprland_file"
+    else
+      cp -f "$hyprland_file" "${hyprland_file}.bak"
+      python3 - "$hyprland_file" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+start_mark, end_mark = "-- >>> omafind >>>", "-- <<< omafind <<<"
+lines = path.read_text().splitlines()
+out, skip = [], False
+for line in lines:
+    s = line.strip()
+    if s == start_mark:
+        skip = True; continue
+    if skip and s == end_mark:
+        skip = False; continue
+    if not skip:
+        out.append(line)
+while out and out[-1] == "":
+    out.pop()
+block = [
+    "",
+    start_mark,
+    'o.window("org.omarchy.omafind", { float = true, center = true, size = { 1060, 680 } })',
+    end_mark,
+]
+path.write_text("\n".join(out + block) + "\n")
+PY
+      if command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null
+        hyprctl configerrors || true
+      fi
+    fi
+  fi
+
+  log "Install complete in $((SECONDS - t_start))s. Run 'omafind doctor' to verify or 'omafind' to launch the TUI."
 }
 
 cmd_update() {
+  local cli_only=false
+  local no_whatsapp=false
+  for arg in "$@"; do
+    case "$arg" in
+      --cli-only) cli_only=true ;;
+      --no-whatsapp) no_whatsapp=true ;;
+      -h|--help) echo "Usage: omafind update [--cli-only] [--no-whatsapp]"; exit 0 ;;
+      *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+  done
+
+  local t_start="$SECONDS"
+
   if [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
-    log "Rebuilding omafind-engine (Rust)..."
-    (cd "$ROOT_DIR" && (cargo build --release --locked 2>/dev/null || cargo build --release))
-    if [[ -x "$ROOT_DIR/target/release/omafind-engine" ]]; then
-      mkdir -p "$HOME/.local/bin"
-      cp -f "$ROOT_DIR/target/release/omafind-engine" "$HOME/.local/bin/omafind-engine"
-      chmod 755 "$HOME/.local/bin/omafind-engine"
+    if $cli_only; then
+      log "Rebuilding omafind-cli (fast CLI + TUI only)..."
+      cargo_build_fast --bin omafind-cli
+      install -Dm755 "$ROOT_DIR/target/release/omafind-cli" "$HOME/.local/bin/omafind-cli"
+    else
+      log "Rebuilding omafind-cli + omafind-d (Rust)..."
+      if $no_whatsapp; then
+        cargo_build_fast --bin omafind-cli
+        cargo_build_fast -p omafind-daemon --no-default-features --bin omafind-d
+      else
+        cargo_build_fast --bins
+      fi
+      for name in omafind-cli omafind-d; do
+        if [[ -x "$ROOT_DIR/target/release/$name" ]]; then
+          install -Dm755 "$ROOT_DIR/target/release/$name" "$HOME/.local/bin/$name"
+        fi
+      done
+      if daemon_resolved="$(find_daemon_bin)"; then
+        install_systemd_unit false "$daemon_resolved"
+      fi
     fi
   fi
-  if [[ -f "$EXT_DIR/package.json" ]]; then
-    log "Rebuilding omafind extension..."
-    (cd "$EXT_DIR" && npm run lint && npm run build)
-  fi
-  render_active_theme
-  systemctl --user restart vicinae.service
-  systemctl --user try-restart omafind-d.service >/dev/null 2>&1 || true
-  sleep 1
-  vicinae theme set omarchy >/dev/null 2>&1 || true
-  log "Updated and restarted Vicinae & omafind-d."
+  log "Update complete in $((SECONDS - t_start))s."
 }
 
 cmd_uninstall() {
@@ -491,73 +353,43 @@ cmd_uninstall() {
   remove_path() {
     local p="$1"
     if [[ -e $p || -L $p ]]; then
-      if $dry_run; then
-        printf '[dry-run] rm -f %s\n' "$p"
-      else
-        rm -f "$p"
-        log "Removed $p"
-      fi
+      if $dry_run; then printf '[dry-run] rm -f %s\n' "$p"; else rm -f "$p"; log "Removed $p"; fi
     fi
   }
 
-  if ! $dry_run && systemctl --user is-enabled omafind-d.service >/dev/null 2>&1; then
-    systemctl --user disable --now omafind-d.service >/dev/null 2>&1 || true
-    log "Stopped and disabled omafind-d.service"
-  fi
-  remove_path "$HOME/.config/systemd/user/omafind-d.service"
-  remove_path "$HOME/.config/omarchy/themed/vicinae.toml.tpl"
-  remove_path "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync"
-  remove_path "$HOME/.config/omarchy/hooks/font-set.d/20-vicinae-font"
-  remove_path "$HOME/.local/share/vicinae/themes/omarchy.toml"
-  remove_path "$HOME/.local/bin/omafind"
-  remove_path "$HOME/.local/bin/omafind-engine"
-
-  local vic_settings="$HOME/.config/vicinae/settings.json"
-  if [[ -f $vic_settings ]]; then
+  if systemctl --user is-enabled omafind-d.service >/dev/null 2>&1; then
     if $dry_run; then
-      printf '[dry-run] reset omarchy theme in %s to vicinae-dark/vicinae-light\n' "$vic_settings"
+      printf '[dry-run] systemctl --user disable --now omafind-d.service\n'
     else
-      python3 - "$vic_settings" <<'PY'
-import json, pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-lines = [l for l in p.read_text().splitlines() if not re.match(r"^\s*//", l)]
-try:
-    data = json.loads("\n".join(lines) or "{}")
-except Exception:
-    sys.exit(0)
-theme = data.get("theme")
-if isinstance(theme, dict):
-    if isinstance(theme.get("dark"), dict) and theme["dark"].get("name") == "omarchy":
-        theme["dark"]["name"] = "vicinae-dark"
-    if isinstance(theme.get("light"), dict) and theme["light"].get("name") == "omarchy":
-        theme["light"]["name"] = "vicinae-light"
-p.write_text(json.dumps(data, indent=3) + "\n")
-PY
-      log "Reset Vicinae theme in $vic_settings"
+      systemctl --user disable --now omafind-d.service >/dev/null 2>&1 || true
+      log "Stopped and disabled omafind-d.service"
     fi
   fi
 
+  remove_path "$HOME/.config/systemd/user/omafind-d.service"
+  if ! $dry_run; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  remove_path "$HOME/.local/bin/omafind"
+  remove_path "$HOME/.local/bin/omafind-cli"
+  remove_path "$HOME/.local/bin/omafind-d"
+  remove_path "$HOME/.local/bin/omafind-engine"
+
   local bindings_file="$HOME/.config/hypr/bindings.lua"
-  local start_mark="-- >>> omafind >>>"
-  local end_mark="-- <<< omafind <<<"
-  if [[ -f $bindings_file ]] && grep -Fq -e "$start_mark" "$bindings_file"; then
+  if [[ -f $bindings_file ]] && grep -Fq -e "-- >>> omafind >>>" "$bindings_file"; then
     if $dry_run; then
       printf '[dry-run] remove managed block from %s\n' "$bindings_file"
     else
-      cp -f "$bindings_file" "${bindings_file}.bak.$(date +%s)"
-      python3 - "$bindings_file" "$start_mark" "$end_mark" <<'PY'
+      cp -f "$bindings_file" "${bindings_file}.bak"
+      python3 - "$bindings_file" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-s_mark, e_mark = sys.argv[2], sys.argv[3]
-lines = p.read_text().splitlines()
 out, skip = [], False
-for l in lines:
-    if l.strip() == s_mark:
-        skip = True
-        continue
-    if skip and l.strip() == e_mark:
-        skip = False
-        continue
+for l in p.read_text().splitlines():
+    if l.strip() == "-- >>> omafind >>>":
+        skip = True; continue
+    if skip and l.strip() == "-- <<< omafind <<<":
+        skip = False; continue
     if not skip:
         out.append(l)
 while out and out[-1] == "":
@@ -569,432 +401,45 @@ PY
     fi
   fi
 
-  log "Uninstall complete. Personal Vicinae settings and chat history were preserved."
-}
-
-cmd_context() {
-  local behind_vicinae=false
-  local do_ocr=true
-  for arg in "$@"; do
-    case "$arg" in
-      --behind-vicinae) behind_vicinae=true ;;
-      --no-ocr) do_ocr=false ;;
-      --json) ;;
-      *) ;;
-    esac
-  done
-
-  python3 - "$behind_vicinae" "$do_ocr" <<'PY'
-import json, os, pathlib, re, shutil, subprocess, sys, time
-
-behind_vicinae = sys.argv[1] == "true"
-do_ocr = sys.argv[2] == "true"
-
-SENSITIVE_RE = re.compile(
-    r"(1password|bitwarden|keepassxc|polkit|pinentry|seahorse|private browsing|incognito|inprivate)",
-    re.I,
-)
-TERMINAL_RE = re.compile(
-    r"^(foot|footclient|alacritty|kitty|com\.mitchellh\.ghostty|ghostty|org\.wezfurlong\.wezterm|org\.omarchy\.agent)$",
-    re.I,
-)
-SECRET_PATTERNS = [
-    re.compile(r"\btvly-[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bgsk_[A-Za-z0-9]{12,}\b"),
-    re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z\-_]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*\b", re.I),
-]
-
-def redact(text: str) -> str:
-    for pat in SECRET_PATTERNS:
-        text = pat.sub("[REDACTED]", text)
-    return text
-
-def run_cmd(cmd: list[str], timeout: float = 3.0) -> str:
-    try:
-        return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=timeout)
-    except Exception:
-        return ""
-
-def run_json(cmd: list[str]):
-    raw = run_cmd(cmd)
-    if not raw:
-        return None
-    try:
-        return json.loads(raw)
-    except Exception:
-        return None
-
-def inspect_terminal(pid: int) -> dict | None:
-    if not pid or pid <= 1:
-        return None
-    children_map: dict[int, list[int]] = {}
-    try:
-        for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
-                continue
-            p = int(entry.name)
-            try:
-                stat = pathlib.Path(f"/proc/{p}/stat").read_text()
-                rparen = stat.rfind(")")
-                fields = stat[rparen + 2:].split()
-                ppid = int(fields[1])
-                children_map.setdefault(ppid, []).append(p)
-            except Exception:
-                continue
-    except Exception:
-        return None
-
-    # Walk down to deepest child (BFS/DFS preferring newest pid)
-    cur = pid
-    visited = {cur}
-    for _ in range(10):
-        kids = [k for k in children_map.get(cur, []) if k not in visited]
-        if not kids:
-            break
-        cur = max(kids)
-        visited.add(cur)
-
-    info: dict[str, str] = {}
-    try:
-        info["cwd"] = os.readlink(f"/proc/{cur}/cwd")
-    except Exception:
-        try:
-            info["cwd"] = os.readlink(f"/proc/{pid}/cwd")
-        except Exception:
-            pass
-    try:
-        cmdline = pathlib.Path(f"/proc/{cur}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
-        if cmdline:
-            info["command"] = redact(cmdline[:200])
-    except Exception:
-        pass
-    return info or None
-
-monitors = run_json(["hyprctl", "monitors", "-j"]) or []
-clients = run_json(["hyprctl", "clients", "-j"]) or []
-active_win = run_json(["hyprctl", "activewindow", "-j"])
-
-focused_mon = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
-visible_ws_ids: set[int] = set()
-special_ws_id = 0
-if focused_mon:
-    aws = (focused_mon.get("activeWorkspace") or {}).get("id")
-    sws = (focused_mon.get("specialWorkspace") or {}).get("id") or 0
-    if isinstance(aws, int) and aws != 0:
-        visible_ws_ids.add(aws)
-    if isinstance(sws, int) and sws != 0:
-        visible_ws_ids.add(sws)
-        special_ws_id = sws
-
-visible_clients = [
-    c for c in clients
-    if c.get("mapped")
-    and not c.get("hidden")
-    and "vicinae" not in str(c.get("class", "")).lower()
-    and (not visible_ws_ids or (c.get("workspace") or {}).get("id") in visible_ws_ids)
-]
-
-def sort_key(c: dict) -> tuple[int, int]:
-    ws_id = (c.get("workspace") or {}).get("id")
-    # If a special workspace (e.g. quake console / scratchpad) is open, prefer its window first
-    in_special = 0 if (special_ws_id and ws_id == special_ws_id) else 1
-    return (in_special, int(c.get("focusHistoryID", 9999)))
-
-visible_clients.sort(key=sort_key)
-
-target = None
-if not behind_vicinae and isinstance(active_win, dict) and active_win.get("address"):
-    act_cls = str(active_win.get("class") or "")
-    if "vicinae" not in act_cls.lower():
-        target = active_win
-
-if target is None and visible_clients:
-    target = visible_clients[0]
-
-cls = str((target or {}).get("class") or (target or {}).get("initialClass") or "")
-title = str((target or {}).get("title") or (target or {}).get("initialTitle") or "")
-
-if SENSITIVE_RE.search(cls) or SENSITIVE_RE.search(title):
-    print(json.dumps({
-        "blocked": True,
-        "reason": f"Sensitive window protected ({cls or title})",
-        "window": {"className": cls, "title": title},
-        "capturedAt": int(time.time() * 1000),
-    }))
-    sys.exit(0)
-
-selection = run_cmd(["wl-paste", "-p", "--no-newline"], timeout=1.0).strip()
-if selection:
-    selection = redact(selection)[:2000]
-
-clipboard = run_cmd(["wl-paste", "--no-newline"], timeout=1.0).strip()
-if clipboard:
-    clipboard = redact(clipboard)[:2000]
-if clipboard == selection:
-    clipboard = ""
-
-terminal_info = None
-if cls and TERMINAL_RE.match(cls):
-    pid = int((target or {}).get("pid") or 0)
-    terminal_info = inspect_terminal(pid)
-
-ocr_text = ""
-if do_ocr and target and isinstance(target.get("at"), list) and isinstance(target.get("size"), list) and shutil.which("grim") and shutil.which("tesseract"):
-    x, y = int(target["at"][0]), int(target["at"][1])
-    w, h = int(target["size"][0]), int(target["size"][1])
-
-    # Clamp crop to focused monitor logical bounds so edge/negative coordinates never fail grim
-    if focused_mon:
-        mx = int(focused_mon.get("x", 0))
-        my = int(focused_mon.get("y", 0))
-        scale = float(focused_mon.get("scale", 1.0) or 1.0)
-        mw = int(round(float(focused_mon.get("width", w)) / scale))
-        mh = int(round(float(focused_mon.get("height", h)) / scale))
-        x2 = min(x + w, mx + mw)
-        y2 = min(y + h, my + mh)
-        x = max(x, mx)
-        y = max(y, my)
-        w = max(0, x2 - x)
-        h = max(0, y2 - y)
-
-    if w > 10 and h > 10:
-        geom = f"{x},{y} {w}x{h}"
-        lang = os.environ.get("OMARCHY_OCR_LANGS", "eng")
-        try:
-            png_bytes = subprocess.check_output(
-                ["grim", "-g", geom, "-"],
-                stderr=subprocess.DEVNULL,
-                timeout=3.0,
-            )
-            ocr_input = png_bytes
-            if shutil.which("magick"):
-                try:
-                    mean_str = subprocess.check_output(
-                        ["magick", "-", "-colorspace", "Gray", "-format", "%[fx:mean]", "info:"],
-                        input=png_bytes,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.0,
-                    ).decode("utf-8", "ignore").strip()
-                    mean_luma = float(mean_str) if mean_str else 1.0
-                    magick_cmd = ["magick", "-", "-colorspace", "Gray", "-resize", "150%"]
-                    if mean_luma < 0.5:
-                        magick_cmd.append("-negate")
-                    magick_cmd.extend(["-normalize", "png:-"])
-                    ocr_input = subprocess.check_output(
-                        magick_cmd,
-                        input=png_bytes,
-                        stderr=subprocess.DEVNULL,
-                        timeout=3.0,
-                    )
-                except Exception:
-                    ocr_input = png_bytes
-
-            tess_out = subprocess.check_output(
-                ["tesseract", "stdin", "stdout", "--oem", "1", "--psm", "3", "-l", lang],
-                input=ocr_input,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-            ).decode("utf-8", "ignore")
-            cleaned = "\n".join(line.rstrip() for line in tess_out.splitlines() if line.strip())
-            ocr_text = redact(cleaned)[:4000]
-        except Exception:
-            ocr_text = ""
-
-target_addr = (target or {}).get("address")
-other_windows = [
-    {
-        "className": str(c.get("class") or ""),
-        "title": str(c.get("title") or ""),
-    }
-    for c in visible_clients
-    if c.get("address") != target_addr and not SENSITIVE_RE.search(str(c.get("class") or "") + " " + str(c.get("title") or ""))
-][:5]
-
-payload: dict = {
-    "blocked": False,
-    "capturedAt": int(time.time() * 1000),
-}
-if cls or title:
-    payload["window"] = {
-        "className": cls,
-        "title": title,
-        "workspace": str((target or {}).get("workspace", {}).get("name", "")),
-    }
-if other_windows:
-    payload["visibleWindows"] = other_windows
-if terminal_info:
-    payload["terminal"] = terminal_info
-if selection:
-    payload["selection"] = selection
-if clipboard:
-    payload["clipboard"] = clipboard
-if ocr_text:
-    payload["ocrText"] = ocr_text
-
-print(json.dumps(payload))
-PY
-}
-
-cmd_hud() {
-  if vicinae state open >/dev/null 2>&1; then
-    exec vicinae close
-  fi
-  exec vicinae cmd launch @deecube/ai-web-search:ask
-}
-
-cmd_ask_screen() {
-  local runtime_file="${XDG_RUNTIME_DIR:-/tmp}/omafind-screen-context.json"
-  local tmp_file="${runtime_file}.$$"
-  umask 077
-  cmd_context --json >"$tmp_file" && mv -f "$tmp_file" "$runtime_file"
-  exec vicinae cmd launch @deecube/ai-web-search:screen
-}
-
-cmd_doctor() {
-  local fails=0
-  ok()   { printf '  [OK]   %s\n' "$*"; }
-  warn() { printf '  [WARN] %s\n' "$*"; }
-  fail() { printf '  [FAIL] %s\n' "$*"; fails=$((fails + 1)); }
-
-  echo "omafind doctor"
-  echo "--------------"
-
-  if command -v vicinae >/dev/null 2>&1; then
-    ok "vicinae CLI present ($(command -v vicinae))"
-  else
-    fail "vicinae not installed (run: omafind install)"
-  fi
-
-  if systemctl --user is-active vicinae.service >/dev/null 2>&1 && vicinae ping >/dev/null 2>&1; then
-    ok "vicinae.service active & responding"
-  else
-    fail "vicinae.service not active (run: systemctl --user enable --now vicinae.service)"
-  fi
-
-  local cmds
-  cmds="$(vicinae cmd ls 2>/dev/null || true)"
-  for ep in "@deecube/ai-web-search:ask" "@deecube/ai-web-search:history" "@deecube/ai-web-search:screen" "@deecube/ai-web-search:personal" "@deecube/ai-web-search:drafts"; do
-    if grep -Fq "$ep" <<<"$cmds"; then
-      ok "Extension command registered: $ep"
+  local hyprland_file="$HOME/.config/hypr/hyprland.lua"
+  if [[ -f $hyprland_file ]] && grep -Fq -e "-- >>> omafind >>>" "$hyprland_file"; then
+    if $dry_run; then
+      printf '[dry-run] remove managed block from %s\n' "$hyprland_file"
     else
-      fail "Missing extension command: $ep (run: omafind update)"
-    fi
-  done
-
-  local eng_bin=""
-  if eng_bin="$(find_engine_bin)"; then
-    ok "Native Rust engine present ($eng_bin)"
-    if systemctl --user is-active omafind-d.service >/dev/null 2>&1; then
-      local st_json
-      st_json="$("$eng_bin" status --json 2>/dev/null || true)"
-      if grep -Fq '"daemonRunning":true' <<<"$st_json"; then
-        local docs_cnt chunks_cnt
-        docs_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["document_count"])' "$st_json" 2>/dev/null || echo "?")"
-        chunks_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["chunk_count"])' "$st_json" 2>/dev/null || echo "?")"
-        msgs_cnt="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["stats"]["message_count"])' "$st_json" 2>/dev/null || echo "0")"
-        ok "omafind-d active & indexing ($docs_cnt docs, $chunks_cnt chunks, $msgs_cnt messages)"
-        if grep -Fq '"reachable":true' <<<"$st_json"; then
-          ok "Local Ollama privacy router reachable (private_local synthesis + hybrid vectors enabled)"
-        else
-          warn "Local Ollama offline/uninstalled (install ollama for local private_local synthesis & vectors)"
-        fi
-      else
-        warn "omafind-d.service active, but IPC socket not responding yet"
-      fi
-    else
-      warn "omafind-d.service inactive (run: systemctl --user enable --now omafind-d.service)"
-    fi
-  else
-    warn "omafind-engine binary not installed (run: omafind install)"
-  fi
-
-  local mcp_cfg="$HOME/.gemini/config/mcp_config.json"
-  if [[ -f $mcp_cfg ]] && grep -Fq '"omafind"' "$mcp_cfg"; then
-    ok "MCP integration configured ($mcp_cfg)"
-  else
-    warn "MCP integration not configured for agy (run: omafind mcp-setup)"
-  fi
-
-  if [[ -x "$HOME/.config/omarchy/hooks/theme-set.d/20-vicinae-sync" ]] && [[ -f "$HOME/.local/share/vicinae/themes/omarchy.toml" ]]; then
-    ok "Omarchy theme sync hook & omarchy.toml installed"
-  else
-    warn "Omarchy theme sync incomplete (run: omafind install)"
-  fi
-
-  if [[ -x "$HOME/.config/omarchy/hooks/font-set.d/20-vicinae-font" ]]; then
-    ok "Omarchy font sync hook installed"
-  else
-    warn "Omarchy font sync hook missing (run: omafind install)"
-  fi
-
-  local ai_status
-  ai_status="$(python3 - "$HOME/.config/vicinae/settings.json" <<'PY'
-import json, pathlib, re, sys
+      cp -f "$hyprland_file" "${hyprland_file}.bak"
+      python3 - "$hyprland_file" <<'PY'
+import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-if not p.exists():
-    print("missing")
-    sys.exit(0)
-lines = [l for l in p.read_text().splitlines() if not re.match(r"^\s*//", l)]
-try:
-    d = json.loads("\n".join(lines) or "{}")
-except Exception:
-    print("missing")
-    sys.exit(0)
-providers = d.get("providers") or {}
-ai_prefs = (providers.get("ai") or {}).get("preferences") or {}
-ext_prefs = (providers.get("@deecube/ai-web-search") or {}).get("preferences") or {}
-model = ai_prefs.get("defaultModel")
-has_groq = bool(ext_prefs.get("groqApiKey"))
-if model:
-    print(f"model:{model}")
-elif has_groq:
-    print("groq:extension")
-else:
-    print("none")
+out, skip = [], False
+for l in p.read_text().splitlines():
+    if l.strip() == "-- >>> omafind >>>":
+        skip = True; continue
+    if skip and l.strip() == "-- <<< omafind <<<":
+        skip = False; continue
+    if not skip:
+        out.append(l)
+while out and out[-1] == "":
+    out.pop()
+p.write_text("\n".join(out) + "\n")
 PY
-)"
-  if [[ -n "$(vicinae ai models 2>/dev/null || true)" ]]; then
-    ok "Vicinae AI model(s) active via 'vicinae ai models'"
-  elif [[ $ai_status == model:* || $ai_status == groq:* ]]; then
-    ok "AI model configured in settings (${ai_status#*:})"
-  else
-    warn "No AI model configured (set Antigravity/Groq in Settings -> AI or Groq key in Extension Preferences)"
-  fi
-
-  for tool in hyprctl grim magick tesseract wl-paste pdftotext fd rg; do
-    if command -v "$tool" >/dev/null 2>&1; then
-      ok "Context tool available: $tool"
-    else
-      warn "Optional context tool missing: $tool"
+      log "Removed Hyprland window rules block from $hyprland_file"
+      command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null || true
     fi
-  done
-
-  if [[ -f "$HOME/.config/hypr/bindings.lua" ]] && grep -Fq "SUPER + ALT + A" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind hud" "$HOME/.config/hypr/bindings.lua" && grep -Fq "omafind ask-screen" "$HOME/.config/hypr/bindings.lua"; then
-    ok "Hyprland bindings configured (SUPER+SPACE Unified HUD, SUPER+ALT+Q Launcher, SUPER+ALT+SPACE Menu, SUPER+ALT+A Ask Screen)"
-  else
-    warn "Hyprland bindings out of date (run: omafind install)"
   fi
 
-  return $((fails > 0 ? 1 : 0))
+  log "Uninstall complete. Encrypted personal index and credentials were preserved."
 }
 
 subcmd="${1:-}"
+if [[ -z $subcmd ]]; then
+  exec_cli
+fi
 shift || true
 
 case "$subcmd" in
-  install)    cmd_install "$@" ;;
-  update)     cmd_update "$@" ;;
-  uninstall)  cmd_uninstall "$@" ;;
-  doctor)     cmd_doctor "$@" ;;
-  context)    cmd_context "$@" ;;
-  hud)        cmd_hud "$@" ;;
-  ask-screen) cmd_ask_screen "$@" ;;
-  daemon|search|read|status|reindex|sync|auth|drafts|mcp|mcp-setup|handoff)
-              exec_engine "$subcmd" "$@" ;;
-  -h|--help|"") usage ;;
-  *) echo "Unknown command: $subcmd" >&2; usage >&2; exit 2 ;;
+  install)   cmd_install "$@" ;;
+  update)    cmd_update "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  -h|--help) usage ;;
+  *)         exec_cli "$subcmd" "$@" ;;
 esac

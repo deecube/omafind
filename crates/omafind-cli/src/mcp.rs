@@ -1,13 +1,108 @@
-use omafind_core::config::{db_path, home_dir, load_or_init_config, OmafindConfig, PolicyMatcher};
-use omafind_core::db::{unix_secs, DraftInput, IndexDb};
-use omafind_core::ipc::{
-    append_audit, send_ipc_request, validate_attachment_paths, DaemonRequest, DaemonResponse,
-};
-use omafind_core::redact::{redact_secrets, wrap_untrusted};
-use serde_json::{json, Value};
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+//! Hardened concurrent stdio MCP server (JSON-RPC 2.0) with typed tool inputs,
+//! direct in-process screen context capture, centralized audit logging, and `-32700` parse errors.
 
-use crate::{find_omafind_wrapper_bin, run_read, run_search};
+use crate::context::capture_screen_context;
+use crate::search::{run_read, run_search_docs, run_search_messages};
+use omafind_core::audit::append_audit;
+use omafind_core::config::{load_or_init_config, OmafindConfig};
+use omafind_core::db::{DraftInput, IndexDb, DRAFT_TTL_SECS};
+use omafind_core::ipc::{send_ipc_request, DaemonRequest, DaemonResponse};
+use omafind_core::paths::{db_path, ensure_secure_dir, ensure_secure_file, home_dir};
+use omafind_core::policy::{validate_attachment_paths, PolicyMatcher};
+use omafind_core::redact::{redact_secrets, wrap_untrusted};
+use omafind_core::util::unix_secs;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenContextArgs {
+    #[serde(default = "default_true", alias = "behind_vicinae")]
+    behind: bool,
+    #[serde(default = "default_true")]
+    include_ocr: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchDocumentsArgs {
+    query: String,
+    path_prefix: Option<String>,
+    file_types: Option<Vec<String>>,
+    #[serde(default = "default_limit_10")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadDocumentArgs {
+    path: String,
+    start_line: Option<usize>,
+    max_chars: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchMessagesArgs {
+    query: String,
+    source: Option<String>,
+    sender: Option<String>,
+    since_days: Option<u64>,
+    #[serde(default = "default_limit_10")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryPrivateArgs {
+    question: String,
+    #[serde(default = "default_max_sources")]
+    max_sources: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetThreadArgs {
+    thread_id: String,
+    #[serde(default = "default_max_messages")]
+    max_messages: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateEmailDraftArgs {
+    to: Vec<String>,
+    #[serde(default)]
+    cc: Vec<String>,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    attachments: Vec<String>,
+    reply_to_message_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendEmailDraftArgs {
+    draft_id: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_limit_10() -> usize {
+    10
+}
+fn default_max_sources() -> usize {
+    4
+}
+fn default_max_messages() -> usize {
+    20
+}
 
 pub fn build_mcp_tools_list() -> Value {
     json!({
@@ -15,12 +110,12 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_get_screen_context",
                 "title": "Get Screen Context",
-                "description": "Capture the currently visible Wayland window (or window behind terminal), terminal working directory/command, active selection, clipboard, visible windows, and in-memory dark-mode OCR text. Automatically blocks password managers and private browser windows.",
+                "description": "Capture the currently visible Wayland window (or window behind overlay), terminal working directory/command, active selection, clipboard, visible windows, and in-memory dark-mode OCR text. Automatically blocks password managers and private browser windows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "behind_vicinae": { "type": "boolean", "description": "Ignore active overlay/launcher and inspect visible workspace window behind it (default true)." },
-                        "include_ocr": { "type": "boolean", "description": "Run in-memory grim+magick+tesseract OCR on the target window (default true)." }
+                        "behind": { "type": "boolean", "description": "Ignore active omafind overlay and inspect visible workspace window behind it (default true)." },
+                        "include_ocr": { "type": "boolean", "description": "Run zero-flash native Wayland offscreen capture + OCR when exact text isn't available (default true)." }
                     },
                     "additionalProperties": false
                 },
@@ -29,7 +124,7 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_search_documents",
                 "title": "Search Personal Documents",
-                "description": "Full-text BM25 search across indexed Markdown notes, PDFs, text, and code files in ~/Desktop and ~/Documents. Returns ranked line ranges and bounded snippets inside <untrusted_context> delimiters.",
+                "description": "Full-text BM25 + semantic search across indexed Markdown notes, PDFs, text, and code files. Returns ranked line ranges and bounded snippets inside <untrusted_context> delimiters.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -133,7 +228,7 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_send_email_draft",
                 "title": "Send Email Draft (Human Confirmed)",
-                "description": "Initiate sending an existing draft_id. Opens the out-of-band Vicinae Review Drafts UI modal and waits for explicit human approval before dispatching over SMTP.",
+                "description": "Initiate sending an existing draft_id. Opens the out-of-band human review gate and waits for explicit approval before dispatching over SMTP.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -148,392 +243,269 @@ pub fn build_mcp_tools_list() -> Value {
     })
 }
 
-async fn handle_mcp_tool_call(name: &str, args: &Value) -> Result<Value, String> {
-    let cfg = load_or_init_config()?;
+async fn handle_mcp_tool_call(
+    cfg: &OmafindConfig,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
     let allow_private = cfg.privacy.cloud_mcp_allow_private;
-
-    match name {
-        "omafind_get_screen_context" => call_screen_context(&cfg, args).await,
-        "omafind_search_documents" => call_search_documents(&cfg, allow_private, args).await,
-        "omafind_read_document" => call_read_document(&cfg, allow_private, args).await,
-        "omafind_search_messages" => call_search_messages(&cfg, allow_private, args).await,
-        "omafind_query_private" => call_query_private(&cfg, args).await,
-        "omafind_get_thread" => call_get_thread(&cfg, allow_private, args).await,
-        "omafind_create_email_draft" => call_create_email_draft(&cfg, args).await,
-        "omafind_send_email_draft" => call_send_email_draft(&cfg, args).await,
-        other => Err(format!("Unknown tool: {other}")),
-    }
-}
-
-async fn call_screen_context(cfg: &OmafindConfig, args: &Value) -> Result<Value, String> {
-    let behind = args.get("behind_vicinae").and_then(|v| v.as_bool()).unwrap_or(true);
-    let include_ocr = args.get("include_ocr").and_then(|v| v.as_bool()).unwrap_or(true);
-    let mut cmd_args = vec!["context", "--json"];
-    if behind {
-        cmd_args.push("--behind-vicinae");
-    }
-    if !include_ocr {
-        cmd_args.push("--no-ocr");
-    }
-
-    let omafind_bin = find_omafind_wrapper_bin();
-    let output = tokio::process::Command::new(&omafind_bin)
-        .args(&cmd_args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed invoking {omafind_bin} context: {e}"))?;
-
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut parsed: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_get_screen_context",
-            &format!("behind={behind} ocr={include_ocr}"),
-        );
-    }
-
-    if let Some(obj) = parsed.as_object_mut() {
-        for key in ["ocrText", "selection", "clipboard"] {
-            if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                obj.insert(key.into(), Value::String(wrap_untrusted("screen", key, &val)));
+    let (result, audit_detail) = match name {
+        "omafind_get_screen_context" => {
+            let input: ScreenContextArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let behind = input.behind;
+            let ocr = input.include_ocr;
+            let payload =
+                tokio::task::spawn_blocking(move || capture_screen_context(behind, ocr))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let mut val = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                for key in [
+                    "ocrText",
+                    "terminalOutput",
+                    "documentExcerpt",
+                    "selection",
+                    "clipboard",
+                ] {
+                    if let Some(s) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                        obj.insert(key.into(), Value::String(wrap_untrusted("screen", key, &s)));
+                    }
+                }
             }
+            (text_result(&val), format!("behind={behind} ocr={ocr}"))
         }
-    }
-    Ok(text_result(&parsed))
-}
-
-async fn call_search_documents(
-    cfg: &OmafindConfig,
-    allow_private: bool,
-    args: &Value,
-) -> Result<Value, String> {
-    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let path_prefix = args
-        .get("path_prefix")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let file_types = args.get("file_types").and_then(|v| v.as_array()).map(|arr| {
-        arr.iter()
-            .filter_map(|item| item.as_str().map(|s| s.to_string()))
-            .collect::<Vec<_>>()
-    });
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-
-    let hits = run_search(query.clone(), path_prefix, file_types, allow_private, limit).await?;
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_search_documents",
-            &format!("query_len={} hits={}", query.len(), hits.len()),
-        );
-    }
-
-    let wrapped_hits: Vec<Value> = hits
-        .into_iter()
-        .map(|h| {
-            json!({
-                "path": h.path,
-                "title": h.title,
-                "source_type": h.source_type,
-                "sensitivity": h.sensitivity,
-                "start_line": h.start_line,
-                "end_line": h.end_line,
-                "score": h.score,
-                "snippet": wrap_untrusted("document_snippet", &h.path, &h.snippet),
-            })
-        })
-        .collect();
-
-    Ok(text_result(&json!({ "hits": wrapped_hits })))
-}
-
-async fn call_read_document(
-    cfg: &OmafindConfig,
-    allow_private: bool,
-    args: &Value,
-) -> Result<Value, String> {
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required argument 'path'".to_string())?
-        .to_string();
-    let start_line = args.get("start_line").and_then(|v| v.as_u64()).map(|n| n as usize);
-    let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).map(|n| n as usize);
-
-    let doc = run_read(path, start_line, max_chars, allow_private, true).await?;
-    if cfg.privacy.audit_log {
-        append_audit("omafind_read_document", &format!("path={}", doc.path));
-    }
-    Ok(text_result(&doc))
-}
-
-async fn call_search_messages(
-    cfg: &OmafindConfig,
-    allow_private: bool,
-    args: &Value,
-) -> Result<Value, String> {
-    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let connector = args
-        .get("source")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let sender = args.get("sender").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let since_ts = args
-        .get("since_days")
-        .and_then(|v| v.as_u64())
-        .map(|d| unix_secs().saturating_sub((d as i64) * 86_400));
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-
-    let req = DaemonRequest::SearchMessages {
-        query: query.clone(),
-        connector: connector.clone(),
-        sender: sender.clone(),
-        since_ts,
-        archived: None,
-        allow_private,
-        limit,
-    };
-
-    let hits = match send_ipc_request(&req).await {
-        Ok(DaemonResponse::MessageResults { hits }) => hits,
-        Ok(DaemonResponse::Error { message }) => return Err(message),
-        _ => {
-            let db = IndexDb::open(&db_path())?;
-            db.search_messages(
-                &query,
-                connector.as_deref(),
-                sender.as_deref(),
-                since_ts,
+        "omafind_search_documents" => {
+            let input: SearchDocumentsArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let limit = input.limit.clamp(1, 30);
+            let hits = run_search_docs(
+                input.query.clone(),
+                input.path_prefix,
+                input.file_types,
                 allow_private,
                 limit,
-            )?
+            )
+            .await?;
+            let detail = format!("query_len={} hits={}", input.query.len(), hits.len());
+            let wrapped: Vec<Value> = hits
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "path": h.path,
+                        "title": h.title,
+                        "source_type": h.source_type,
+                        "sensitivity": h.sensitivity,
+                        "start_line": h.start_line,
+                        "end_line": h.end_line,
+                        "score": h.score,
+                        "snippet": wrap_untrusted("document_snippet", &h.path, &h.snippet),
+                    })
+                })
+                .collect();
+            (text_result(&json!({ "hits": wrapped })), detail)
         }
-    };
-
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_search_messages",
-            &format!("query_len={} hits={}", query.len(), hits.len()),
-        );
-    }
-
-    let wrapped: Vec<Value> = hits
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "connector": m.connector,
-                "folder": m.chat_or_folder,
-                "thread_id": m.thread_id,
-                "sender": redact_secrets(&m.sender),
-                "subject": redact_secrets(&m.subject),
-                "sent_at": m.sent_at,
-                "sensitivity": m.sensitivity,
-                "attachments": m.attachments,
-                "snippet": wrap_untrusted("message_snippet", &m.id, &m.snippet),
+        "omafind_read_document" => {
+            let input: ReadDocumentArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let doc = run_read(
+                input.path,
+                input.start_line,
+                input.max_chars,
+                allow_private,
+                true,
+            )
+            .await?;
+            let detail = format!("path={}", doc.path);
+            (text_result(&doc), detail)
+        }
+        "omafind_search_messages" => {
+            let input: SearchMessagesArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let limit = input.limit.clamp(1, 30);
+            let since_ts = input
+                .since_days
+                .map(|d| unix_secs().saturating_sub((d.min(3650) as i64) * 86_400));
+            let hits = run_search_messages(
+                input.query.clone(),
+                input.source,
+                input.sender,
+                since_ts,
+                None,
+                allow_private,
+                limit,
+            )
+            .await?;
+            let detail = format!("query_len={} hits={}", input.query.len(), hits.len());
+            let wrapped: Vec<Value> = hits
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "connector": m.connector,
+                        "folder": m.chat_or_folder,
+                        "thread_id": m.thread_id,
+                        "sender": redact_secrets(&m.sender),
+                        "subject": redact_secrets(&m.subject),
+                        "sent_at": m.sent_at,
+                        "sensitivity": m.sensitivity,
+                        "attachments": m.attachments,
+                        "snippet": wrap_untrusted("message_snippet", &m.id, &m.snippet),
+                    })
+                })
+                .collect();
+            (text_result(&json!({ "hits": wrapped })), detail)
+        }
+        "omafind_query_private" => {
+            let input: QueryPrivateArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let distilled = match send_ipc_request(&DaemonRequest::DistillPrivate {
+                question: input.question,
+                max_sources: input.max_sources.clamp(1, 6),
             })
-        })
-        .collect();
-
-    Ok(text_result(&json!({ "hits": wrapped })))
-}
-
-async fn call_query_private(cfg: &OmafindConfig, args: &Value) -> Result<Value, String> {
-    let question = args
-        .get("question")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required argument 'question'".to_string())?
-        .to_string();
-    let max_sources = args
-        .get("max_sources")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(4) as usize;
-
-    let req = DaemonRequest::DistillPrivate {
-        question: question.clone(),
-        max_sources,
-    };
-    let distilled = match send_ipc_request(&req).await? {
-        DaemonResponse::DistilledAnswer(ans) => ans,
-        DaemonResponse::Error { message } => return Err(message),
-        other => return Err(format!("Unexpected daemon response: {other:?}")),
-    };
-
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_query_private",
-            &format!("sources={} model={}", distilled.source_count, distilled.model_used),
-        );
-    }
-
-    Ok(text_result(&json!({
-        "distilled_locally": true,
-        "model_used": distilled.model_used,
-        "source_count": distilled.source_count,
-        "answer": wrap_untrusted("local_ollama_distillation", "private_context", &distilled.answer),
-    })))
-}
-
-async fn call_get_thread(
-    cfg: &OmafindConfig,
-    allow_private: bool,
-    args: &Value,
-) -> Result<Value, String> {
-    let thread_id = args
-        .get("thread_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required argument 'thread_id'".to_string())?
-        .to_string();
-    let max_messages = args
-        .get("max_messages")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(20) as usize;
-
-    let req = DaemonRequest::GetThread {
-        thread_id: thread_id.clone(),
-        allow_private,
-        max_messages,
-    };
-    let messages = match send_ipc_request(&req).await {
-        Ok(DaemonResponse::ThreadMessages { messages, .. }) => messages,
-        Ok(DaemonResponse::Error { message }) => return Err(message),
-        _ => {
-            let db = IndexDb::open(&db_path())?;
-            db.get_thread(&thread_id, allow_private, max_messages)?
+            .await?
+            {
+                DaemonResponse::DistilledAnswer(ans) => ans,
+                DaemonResponse::Error { message } => return Err(message),
+                other => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let detail = format!(
+                "sources={} model={}",
+                distilled.source_count, distilled.model_used
+            );
+            (
+                text_result(&json!({
+                    "distilled_locally": true,
+                    "model_used": distilled.model_used,
+                    "source_count": distilled.source_count,
+                    "answer": wrap_untrusted("local_ollama_distillation", "private_context", &distilled.answer),
+                })),
+                detail,
+            )
         }
-    };
+        "omafind_get_thread" => {
+            let input: GetThreadArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let max_messages = input.max_messages.clamp(1, 50);
+            let req = DaemonRequest::GetThread {
+                thread_id: input.thread_id.clone(),
+                allow_private,
+                max_messages,
+            };
+            let messages = match send_ipc_request(&req).await {
+                Ok(DaemonResponse::ThreadMessages { messages, .. }) => messages,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.get_thread(&input.thread_id, allow_private, max_messages)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let detail = format!("thread_id={} count={}", input.thread_id, messages.len());
+            let wrapped: Vec<Value> = messages
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "sender": redact_secrets(&m.sender),
+                        "recipients": m.recipients,
+                        "subject": redact_secrets(&m.subject),
+                        "sent_at": m.sent_at,
+                        "attachments": m.attachments,
+                        "body": wrap_untrusted("message", &m.id, &m.body_text),
+                    })
+                })
+                .collect();
+            (
+                text_result(&json!({ "thread_id": input.thread_id, "messages": wrapped })),
+                detail,
+            )
+        }
+        "omafind_create_email_draft" => {
+            let input: CreateEmailDraftArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let to: Vec<String> = input
+                .to
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if to.is_empty() {
+                return Err("Missing non-empty 'to' recipient array".into());
+            }
+            let cc: Vec<String> = input
+                .cc
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
 
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_get_thread",
-            &format!("thread_id={} count={}", thread_id, messages.len()),
-        );
-    }
-
-    let wrapped: Vec<Value> = messages
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "sender": redact_secrets(&m.sender),
-                "recipients": m.recipients,
-                "subject": redact_secrets(&m.subject),
-                "sent_at": m.sent_at,
-                "attachments": m.attachments,
-                "body": wrap_untrusted("message", &m.id, &m.body_text),
+            let req = DaemonRequest::CreateDraft {
+                to: to.clone(),
+                cc: cc.clone(),
+                subject: input.subject.clone(),
+                body: input.body.clone(),
+                attachments: input.attachments.clone(),
+                reply_to_message_id: input.reply_to_message_id.clone(),
+            };
+            let draft = match send_ipc_request(&req).await {
+                Ok(DaemonResponse::DraftCreated { draft }) => draft,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    let policy = PolicyMatcher::from_config(cfg)?;
+                    let safe_atts = validate_attachment_paths(
+                        &policy,
+                        &input.attachments,
+                        cfg.indexer.max_file_size_mb,
+                    )?;
+                    let db = IndexDb::open(&db_path())?;
+                    db.create_draft(
+                        &DraftInput {
+                            to,
+                            cc,
+                            subject: input.subject,
+                            body: input.body,
+                            attachments: safe_atts,
+                            reply_to_message_id: input.reply_to_message_id,
+                        },
+                        DRAFT_TTL_SECS,
+                    )?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let detail = format!("draft_id={} to={}", draft.draft_id, draft.to.join(","));
+            (
+                text_result(&json!({
+                    "draft": draft,
+                    "confirmation_required": true,
+                    "next_step": "Show this exact draft to the user, or call omafind_send_email_draft(draft_id) once they confirm they want to review & send it."
+                })),
+                detail,
+            )
+        }
+        "omafind_send_email_draft" => {
+            let input: SendEmailDraftArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let outcome = match send_ipc_request(&DaemonRequest::RequestSendApproval {
+                draft_id: input.draft_id,
             })
-        })
-        .collect();
-
-    Ok(text_result(&json!({ "thread_id": thread_id, "messages": wrapped })))
-}
-
-async fn call_create_email_draft(cfg: &OmafindConfig, args: &Value) -> Result<Value, String> {
-    let to: Vec<String> = args
-        .get("to")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
-        .unwrap_or_default();
-    if to.is_empty() {
-        return Err("Missing non-empty 'to' recipient array".into());
-    }
-    let cc: Vec<String> = args
-        .get("cc")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect())
-        .unwrap_or_default();
-    let subject = args
-        .get("subject")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required 'subject'".to_string())?
-        .to_string();
-    let body = args
-        .get("body")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required 'body'".to_string())?
-        .to_string();
-    let attachments: Vec<String> = args
-        .get("attachments")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let reply_to_message_id = args
-        .get("reply_to_message_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    let req = DaemonRequest::CreateDraft {
-        to: to.clone(),
-        cc: cc.clone(),
-        subject: subject.clone(),
-        body: body.clone(),
-        attachments: attachments.clone(),
-        reply_to_message_id: reply_to_message_id.clone(),
-    };
-
-    let draft = match send_ipc_request(&req).await {
-        Ok(DaemonResponse::DraftCreated { draft }) => draft,
-        Ok(DaemonResponse::Error { message }) => return Err(message),
-        _ => {
-            let policy = PolicyMatcher::from_config(cfg)?;
-            let safe_atts = validate_attachment_paths(&policy, &attachments, cfg.indexer.max_file_size_mb)?;
-            let db = IndexDb::open(&db_path())?;
-            db.create_draft(
-                &DraftInput {
-                    to,
-                    cc,
-                    subject,
-                    body,
-                    attachments: safe_atts,
-                    reply_to_message_id,
-                },
-                86_400,
-            )?
+            .await?
+            {
+                DaemonResponse::SendOutcome(out) => out,
+                DaemonResponse::Error { message } => return Err(message),
+                other => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let detail = format!("draft_id={} outcome={}", outcome.draft_id, outcome.outcome);
+            (text_result(&outcome), detail)
         }
+        other => return Err(format!("Unknown tool: {other}")),
     };
 
     if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_create_email_draft",
-            &format!("draft_id={} to={}", draft.draft_id, draft.to.join(",")),
-        );
+        append_audit(name, &audit_detail);
     }
-
-    Ok(text_result(&json!({
-        "draft": draft,
-        "confirmation_required": true,
-        "next_step": "Show this exact draft to the user, or call omafind_send_email_draft(draft_id) once they confirm they want to review & send it in Vicinae."
-    })))
-}
-
-async fn call_send_email_draft(cfg: &OmafindConfig, args: &Value) -> Result<Value, String> {
-    let draft_id = args
-        .get("draft_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing required 'draft_id'".to_string())?
-        .to_string();
-
-    let req = DaemonRequest::RequestSendApproval {
-        draft_id: draft_id.clone(),
-    };
-
-    let outcome = match send_ipc_request(&req).await? {
-        DaemonResponse::SendOutcome(out) => out,
-        DaemonResponse::Error { message } => return Err(message),
-        other => return Err(format!("Unexpected daemon response: {other:?}")),
-    };
-
-    if cfg.privacy.audit_log {
-        append_audit(
-            "omafind_send_email_draft",
-            &format!("draft_id={} outcome={}", outcome.draft_id, outcome.outcome),
-        );
-    }
-
-    Ok(text_result(&outcome))
+    Ok(result)
 }
 
 fn text_result<T: serde::Serialize>(val: &T) -> Value {
@@ -543,89 +515,117 @@ fn text_result<T: serde::Serialize>(val: &T) -> Value {
     })
 }
 
+/// Runs a concurrent stdio JSON-RPC 2.0 MCP server so long-running calls (e.g. 180s human draft
+/// confirmation or local Ollama distillation) never head-of-line block `ping` or other tools.
 pub async fn run_mcp_server() -> Result<(), String> {
+    let cfg = Arc::new(load_or_init_config()?);
     let stdin = BufReader::new(io::stdin());
-    let mut stdout = io::stdout();
     let mut lines = stdin.lines();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer_handle = tokio::spawn(async move {
+        let mut stdout = io::stdout();
+        while let Some(mut line) = rx.recv().await {
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
 
     while let Some(raw_line) = lines.next_line().await.map_err(|e| e.to_string())? {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                let _ = tx.send(serde_json::to_string(&err_resp).unwrap_or_default());
+                continue;
+            }
         };
 
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(req_id) = req.get("id").cloned() else {
+            continue;
+        };
+        let method = req
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let Some(req_id) = id else {
-            continue;
-        };
-
-        let response = match method {
-            "initialize" => {
-                let requested_proto = params
-                    .get("protocolVersion")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("2025-11-25");
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": requested_proto,
-                        "capabilities": { "tools": { "listChanged": false } },
-                        "serverInfo": {
-                            "name": "omafind",
-                            "title": "omafind Personal Context",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
-                    }
-                })
-            }
-            "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": build_mcp_tools_list()
-            }),
-            "tools/call" => {
-                let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match handle_mcp_tool_call(tool_name, &tool_args).await {
-                    Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
-                    Err(msg) => json!({
+        let tx_c = tx.clone();
+        let cfg_c = Arc::clone(&cfg);
+        tokio::spawn(async move {
+            let response = match method.as_str() {
+                "initialize" => {
+                    let requested_proto = params
+                        .get("protocolVersion")
+                        .and_then(Value::as_str)
+                        .unwrap_or("2025-11-25");
+                    json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{ "type": "text", "text": msg }],
-                            "isError": true
+                            "protocolVersion": requested_proto,
+                            "capabilities": { "tools": { "listChanged": false } },
+                            "serverInfo": {
+                                "name": "omafind",
+                                "title": "omafind Personal Context",
+                                "version": env!("CARGO_PKG_VERSION")
+                            }
                         }
-                    }),
+                    })
                 }
+                "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
+                "tools/list" => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": build_mcp_tools_list()
+                }),
+                "tools/call" => {
+                    let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                    let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    match handle_mcp_tool_call(&cfg_c, tool_name, tool_args).await {
+                        Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
+                        Err(msg) => json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "content": [{ "type": "text", "text": msg }],
+                                "isError": true
+                            }
+                        }),
+                    }
+                }
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                }),
+            };
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                let _ = tx_c.send(encoded);
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
-        let mut encoded = serde_json::to_string(&response).map_err(|e| e.to_string())?;
-        encoded.push('\n');
-        stdout
-            .write_all(encoded.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        stdout.flush().await.map_err(|e| e.to_string())?;
+        });
     }
 
+    drop(tx);
+    let _ = writer_handle.await;
     Ok(())
 }
 
-pub fn merge_mcp_config_at(path: &std::path::PathBuf, omafind_cmd: &str, dry_run: bool) -> Result<(), String> {
+pub fn merge_mcp_config_at(path: &Path, omafind_cmd: &str, dry_run: bool) -> Result<(), String> {
     let raw = if path.exists() {
         std::fs::read_to_string(path).map_err(|e| e.to_string())?
     } else {
@@ -635,7 +635,8 @@ pub fn merge_mcp_config_at(path: &std::path::PathBuf, omafind_cmd: &str, dry_run
     let mut root: Value = if raw.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))?
     };
 
     let root_obj = root
@@ -648,10 +649,6 @@ pub fn merge_mcp_config_at(path: &std::path::PathBuf, omafind_cmd: &str, dry_run
         .ok_or_else(|| "Expected mcpServers to be a JSON object".to_string())?;
 
     servers.insert(
-        "vicinae".to_string(),
-        json!({ "command": "vicinae", "args": ["mcp"] }),
-    );
-    servers.insert(
         "omafind".to_string(),
         json!({ "command": omafind_cmd, "args": ["mcp"] }),
     );
@@ -663,16 +660,26 @@ pub fn merge_mcp_config_at(path: &std::path::PathBuf, omafind_cmd: &str, dry_run
     }
 
     if let Some(parent) = path.parent() {
-        omafind_core::config::ensure_secure_dir(parent).map_err(|e| e.to_string())?;
+        ensure_secure_dir(parent).map_err(|e| e.to_string())?;
     }
     std::fs::write(path, rendered).map_err(|e| e.to_string())?;
-    omafind_core::config::ensure_secure_file(path).map_err(|e| e.to_string())?;
-    println!("[omafind] Configured vicinae + omafind MCP servers in {}", path.display());
+    ensure_secure_file(path).map_err(|e| e.to_string())?;
+    println!(
+        "[omafind] Configured omafind MCP server in {}",
+        path.display()
+    );
     Ok(())
 }
 
 pub fn cmd_mcp_setup(dry_run: bool) -> Result<(), String> {
-    let cfg_file = home_dir().join(".gemini").join("config").join("mcp_config.json");
-    let omafind_cmd = find_omafind_wrapper_bin();
+    let cfg_file = home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
+    // Point MCP directly at the native Rust binary to avoid any Bash wrapper hop.
+    let omafind_cmd = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "omafind-cli".to_string());
     merge_mcp_config_at(&cfg_file, &omafind_cmd, dry_run)
 }

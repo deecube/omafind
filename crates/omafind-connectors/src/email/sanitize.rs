@@ -1,4 +1,6 @@
-/// Safe HTML-to-text sanitization and subject normalization for indexed emails.
+//! Safe HTML-to-text sanitization and subject normalization for indexed emails.
+
+use omafind_core::redact::is_zero_width_filler;
 
 const MAX_BODY_CHARS: usize = 16_000;
 
@@ -28,25 +30,33 @@ fn decode_html_entity(entity: &str) -> String {
 }
 
 /// Converts HTML email bodies into clean readable text while dropping `<script>`,
-/// `<style>`, `<head>`, and tracking tags.
-pub fn html_to_text(html: &str) -> String {
+/// `<style>`, `<head>`, and tracking tags in O(N) time without mid-UTF8 slicing.
+pub(crate) fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(MAX_BODY_CHARS));
+    let mut out_chars = 0usize;
     let mut chars = html.char_indices().peekable();
     let mut skip_tag_depth: Option<&'static str> = None;
 
     while let Some((idx, ch)) = chars.next() {
-        if out.chars().count() >= MAX_BODY_CHARS {
+        if out_chars >= MAX_BODY_CHARS {
             break;
         }
         if ch == '<' {
-            let mut end = idx + 1;
-            while let Some((j, c)) = chars.next() {
-                end = j + c.len_utf8();
+            let mut inner_end = idx + 1;
+            let mut closed = false;
+            for (j, c) in chars.by_ref() {
                 if c == '>' {
+                    inner_end = j;
+                    closed = true;
                     break;
                 }
+                inner_end = j + c.len_utf8();
             }
-            let raw_tag = &html[idx + 1..end.saturating_sub(1)];
+            if !closed {
+                // Unclosed trailing `<...` at EOF — treat safely without panicking on multi-byte UTF-8.
+                continue;
+            }
+            let raw_tag = &html[idx + 1..inner_end];
             let tag_trimmed = raw_tag.trim();
             let tag_name = tag_trimmed
                 .trim_start_matches('/')
@@ -63,7 +73,9 @@ pub fn html_to_text(html: &str) -> String {
                 continue;
             }
 
-            if !is_closing && matches!(tag_name.as_str(), "script" | "style" | "head" | "noscript") {
+            if !is_closing
+                && matches!(tag_name.as_str(), "script" | "style" | "head" | "noscript")
+            {
                 if !tag_trimmed.ends_with('/') {
                     skip_tag_depth = Some(match tag_name.as_str() {
                         "script" => "script",
@@ -77,13 +89,25 @@ pub fn html_to_text(html: &str) -> String {
 
             if matches!(
                 tag_name.as_str(),
-                "p" | "br" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+                "p" | "br"
+                    | "div"
+                    | "tr"
+                    | "li"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
             ) {
                 if !out.ends_with('\n') && !out.is_empty() {
                     out.push('\n');
+                    out_chars += 1;
                 }
                 if tag_name == "li" && !is_closing {
                     out.push_str("- ");
+                    out_chars += 2;
                 }
             }
             continue;
@@ -115,7 +139,9 @@ pub fn html_to_text(html: &str) -> String {
                 for _ in 0..=entity.chars().count() {
                     chars.next();
                 }
-                out.push_str(&decode_html_entity(&entity));
+                let decoded = decode_html_entity(&entity);
+                out_chars += decoded.chars().count();
+                out.push_str(&decoded);
                 continue;
             }
         }
@@ -125,19 +151,13 @@ pub fn html_to_text(html: &str) -> String {
         }
 
         out.push(ch);
+        out_chars += 1;
     }
 
     normalize_whitespace(&out)
 }
 
-fn is_zero_width_filler(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{034f}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
-    )
-}
-
-pub fn normalize_whitespace(text: &str) -> String {
+pub(crate) fn normalize_whitespace(text: &str) -> String {
     let mut lines = Vec::new();
     let mut blank_run = 0usize;
     for line in text.replace("\r\n", "\n").lines() {
@@ -161,7 +181,7 @@ pub fn normalize_whitespace(text: &str) -> String {
     }
 }
 
-pub fn normalize_subject_for_thread(subject: &str) -> String {
+pub(crate) fn normalize_subject_for_thread(subject: &str) -> String {
     let mut s = subject.trim();
     loop {
         let lower = s.to_ascii_lowercase();
@@ -193,6 +213,12 @@ mod tests {
         assert!(!txt.contains('\u{200c}'));
         assert!(txt.contains("Hi & Welcome \"Team\"!"));
         assert!(txt.contains("- Item 1"));
+    }
+
+    #[test]
+    fn handles_unclosed_tag_with_multibyte_utf8_at_eof() {
+        let html = "<p>Hello</p><é";
+        assert_eq!(html_to_text(html), "Hello");
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use std::fs;
+//! Document text extraction for Markdown, PDF (`pdftotext`), plain text, and source code.
+
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
@@ -83,11 +86,17 @@ pub fn extract_document_text(
         }
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
-        let bytes = fs::read(path).map_err(|e| format!("read failed: {e}"))?;
-        // Reject binary payloads containing NUL bytes
-        if bytes.iter().take(8192).any(|&b| b == 0) {
+        // Sniff the first 8 KiB for NUL bytes before reading large files into RAM.
+        let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+        let mut head = [0u8; 8192];
+        let n = file.read(&mut head).map_err(|e| format!("read failed: {e}"))?;
+        if head[..n].contains(&0) {
             return Ok(None);
         }
+        let mut bytes = Vec::with_capacity(meta.len().min(max_bytes.max(64 * 1024)) as usize);
+        bytes.extend_from_slice(&head[..n]);
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("read failed: {e}"))?;
         String::from_utf8_lossy(&bytes).into_owned()
     };
 

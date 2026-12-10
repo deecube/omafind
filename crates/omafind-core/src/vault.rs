@@ -1,4 +1,7 @@
-use rand::RngCore;
+//! Linux Secret Service (`org.freedesktop.secrets`) vault with in-memory test backend,
+//! email & AI provider credential helpers, and device-bound SQLCipher master key derivation.
+
+use crate::util::{generate_random_hex, hex_encode, is_valid_hex_key};
 use secret_service::{EncryptionType, SecretService};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,16 +16,31 @@ pub struct EmailCredentials {
     pub smtp_password: String,
 }
 
-#[derive(Clone)]
-pub enum SecretVault {
-    Keyring,
-    Memory(Arc<Mutex<HashMap<(String, String), String>>>),
+#[derive(Debug, Clone, Default)]
+pub struct AiCredentials {
+    pub tavily_api_key: Option<String>,
+    pub groq_api_key: Option<String>,
+    pub openai_api_key: Option<String>,
 }
 
-impl Default for SecretVault {
-    fn default() -> Self {
-        Self::Keyring
+impl AiCredentials {
+    pub fn api_key_for_provider(&self, provider: &str) -> Option<&str> {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "groq" => self.groq_api_key.as_deref(),
+            "openai" => self.openai_api_key.as_deref(),
+            _ => self
+                .groq_api_key
+                .as_deref()
+                .or(self.openai_api_key.as_deref()),
+        }
     }
+}
+
+#[derive(Clone, Default)]
+pub enum SecretVault {
+    #[default]
+    Keyring,
+    Memory(Arc<Mutex<HashMap<(String, String), String>>>),
 }
 
 impl SecretVault {
@@ -62,7 +80,10 @@ impl SecretVault {
                     .await
                     .map_err(|e| format!("Failed opening default keyring collection: {e}"))?;
                 if collection.is_locked().await.unwrap_or(false) {
-                    let _ = collection.unlock().await;
+                    collection
+                        .unlock()
+                        .await
+                        .map_err(|e| format!("Failed unlocking keyring collection: {e}"))?;
                 }
                 let attrs = HashMap::from([
                     ("service", APP_LABEL_PREFIX),
@@ -72,13 +93,7 @@ impl SecretVault {
                 ]);
                 let label = format!("{APP_LABEL_PREFIX} ({connector}: {account} · {kind})");
                 collection
-                    .create_item(
-                        &label,
-                        attrs,
-                        value.as_bytes(),
-                        true,
-                        "text/plain",
-                    )
+                    .create_item(&label, attrs, value.as_bytes(), true, "text/plain")
                     .await
                     .map_err(|e| format!("Failed saving secret into keyring: {e}"))?;
                 Ok(())
@@ -111,11 +126,18 @@ impl SecretVault {
                     .search_items(attrs)
                     .await
                     .map_err(|e| format!("Failed querying keyring: {e}"))?;
-                let Some(item) = items.unlocked.into_iter().next().or_else(|| items.locked.into_iter().next()) else {
+                let Some(item) = items
+                    .unlocked
+                    .into_iter()
+                    .next()
+                    .or_else(|| items.locked.into_iter().next())
+                else {
                     return Ok(None);
                 };
                 if item.is_locked().await.unwrap_or(false) {
-                    let _ = item.unlock().await;
+                    item.unlock()
+                        .await
+                        .map_err(|e| format!("Failed unlocking keyring item: {e}"))?;
                 }
                 let raw = item
                     .get_secret()
@@ -153,7 +175,7 @@ impl SecretVault {
                     .await
                     .map_err(|e| format!("Failed querying keyring: {e}"))?;
                 let mut removed = 0usize;
-                for item in items.unlocked.into_iter().chain(items.locked.into_iter()) {
+                for item in items.unlocked.into_iter().chain(items.locked) {
                     if item.delete().await.is_ok() {
                         removed += 1;
                     }
@@ -192,6 +214,39 @@ impl SecretVault {
         }))
     }
 
+    pub async fn store_ai_key(&self, kind: &str, value: &str) -> Result<(), String> {
+        self.store_secret("ai", "default", kind, value).await
+    }
+
+    pub async fn delete_ai_keys(&self) -> Result<usize, String> {
+        self.delete_account_secrets("ai", "default").await
+    }
+
+    /// Resolves AI / web-search API keys with environment variables taking precedence over
+    /// Linux Secret Service entries (`TAVILY_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`).
+    pub async fn load_ai_credentials(&self) -> AiCredentials {
+        let env_or_vault = |env_name: &'static str, kind: &'static str| async move {
+            if let Ok(val) = std::env::var(env_name) {
+                let trimmed = val.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            self.get_secret("ai", "default", kind)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
+        AiCredentials {
+            tavily_api_key: env_or_vault("TAVILY_API_KEY", "tavily_api_key").await,
+            groq_api_key: env_or_vault("GROQ_API_KEY", "groq_api_key").await,
+            openai_api_key: env_or_vault("OPENAI_API_KEY", "openai_api_key").await,
+        }
+    }
+
     pub async fn get_or_create_db_key(&self) -> Result<String, String> {
         if let Self::Keyring = self {
             if let Some(cached) = KEYRING_DB_KEY_CACHE.get() {
@@ -203,17 +258,9 @@ impl SecretVault {
             .get_secret("storage", "local", "sqlcipher_master_key")
             .await?
         {
-            Some(existing) if existing.len() == 64 && existing.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                existing
-            }
+            Some(existing) if is_valid_hex_key(&existing) => existing,
             _ => {
-                let mut bytes = [0u8; 32];
-                rand::thread_rng().fill_bytes(&mut bytes);
-                let mut hex = String::with_capacity(64);
-                for b in bytes {
-                    use std::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
+                let hex = generate_random_hex(32);
                 self.store_secret("storage", "local", "sqlcipher_master_key", &hex)
                     .await?;
                 hex
@@ -234,22 +281,19 @@ impl SecretVault {
             }
         }
         let vault = self.clone();
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("Failed creating runtime for Secret Service: {e}"))?;
-                rt.block_on(vault.get_or_create_db_key())
-            })
-            .join()
-            .map_err(|_| "Keyring lookup thread panicked".to_string())?
-        } else {
+        let run = move || -> Result<String, String> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("Failed creating runtime for Secret Service: {e}"))?;
             rt.block_on(vault.get_or_create_db_key())
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(run)
+                .join()
+                .map_err(|_| "Keyring lookup thread panicked".to_string())?
+        } else {
+            run()
         }
     }
 }
@@ -264,13 +308,7 @@ fn derive_device_bound_key(raw_secret: &str) -> String {
     hasher.update(machine_id.as_bytes());
     hasher.update(b":");
     hasher.update(raw_secret.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    hex_encode(&hasher.finalize())
 }
 
 #[cfg(test)]
@@ -309,5 +347,17 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_keys_roundtrip_in_memory_vault() {
+        let vault = SecretVault::in_memory();
+        vault.store_ai_key("tavily_api_key", "tvly-test-123").await.unwrap();
+        vault.store_ai_key("groq_api_key", "gsk_test_456").await.unwrap();
+        assert_eq!(
+            vault.get_secret("ai", "default", "tavily_api_key").await.unwrap().as_deref(),
+            Some("tvly-test-123")
+        );
+        assert_eq!(vault.delete_ai_keys().await.unwrap(), 2);
     }
 }

@@ -1,4 +1,4 @@
-/// Line-aware overlapping chunker for Markdown, text, code, and PDF extracts.
+//! Line-aware overlapping chunker for Markdown, text, code, and PDF extracts.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkInput {
@@ -24,6 +24,35 @@ pub fn chunk_text(content: &str, chunk_chars: usize, overlap_chars: usize) -> Ve
     let mut start_idx = 0usize;
 
     while start_idx < lines.len() {
+        let first_line = lines[start_idx];
+        let first_len = first_line.chars().count();
+
+        // Split oversized single lines (e.g. minified JSON/CSV) into overlapping sub-chunks
+        // instead of silently discarding everything after `max_chars`.
+        if first_len > max_chars {
+            let chars: Vec<char> = first_line.chars().collect();
+            let step = (max_chars - overlap).max(1);
+            let mut offset = 0usize;
+            while offset < chars.len() {
+                let end = (offset + max_chars).min(chars.len());
+                let slice: String = chars[offset..end].iter().collect();
+                if !slice.trim().is_empty() {
+                    chunks.push(ChunkInput {
+                        chunk_index: chunks.len(),
+                        start_line: start_idx + 1,
+                        end_line: start_idx + 1,
+                        text: slice,
+                    });
+                }
+                if end >= chars.len() {
+                    break;
+                }
+                offset += step;
+            }
+            start_idx += 1;
+            continue;
+        }
+
         let mut end_idx = start_idx;
         let mut acc_chars = 0usize;
         let mut chunk_buf = String::new();
@@ -31,14 +60,6 @@ pub fn chunk_text(content: &str, chunk_chars: usize, overlap_chars: usize) -> Ve
         while end_idx < lines.len() {
             let line = lines[end_idx];
             let line_len = line.chars().count() + 1;
-
-            // Handle pathological single line longer than max_chars by hard-slicing
-            if end_idx == start_idx && line_len > max_chars {
-                let sliced: String = line.chars().take(max_chars).collect();
-                chunk_buf.push_str(&sliced);
-                end_idx += 1;
-                break;
-            }
 
             if end_idx > start_idx && acc_chars + line_len > max_chars {
                 break;
@@ -65,7 +86,6 @@ pub fn chunk_text(content: &str, chunk_chars: usize, overlap_chars: usize) -> Ve
             break;
         }
 
-        // Rewind by enough trailing lines to cover `overlap` chars while guaranteeing forward progress
         let mut next_start = end_idx;
         let mut back_chars = 0usize;
         while next_start > start_idx + 1 && back_chars < overlap {
@@ -93,5 +113,15 @@ mod tests {
         assert_eq!(chunks[0].start_line, 1);
         assert!(chunks[1].start_line <= chunks[0].end_line);
         assert_eq!(chunks.last().unwrap().end_line, 30);
+    }
+
+    #[test]
+    fn splits_long_single_line_without_data_loss() {
+        let tail = "TAIL_MARKER_999";
+        let long_line = format!("{} {tail}", "a".repeat(520));
+        let chunks = chunk_text(&long_line, 200, 40);
+        assert!(chunks.len() >= 3);
+        assert!(chunks.iter().any(|c| c.text.contains(tail)));
+        assert!(chunks.iter().all(|c| c.start_line == 1 && c.end_line == 1));
     }
 }
