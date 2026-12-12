@@ -338,13 +338,14 @@ pub enum PreviewContent {
     Error(String),
 }
 
-/// Resolved URL thumbnail + page title attached cleanly inside a `PreviewContent::Thread` view.
+/// Resolved URL metadata preview (title, site/channel, clean description) attached inside `PreviewContent::Thread`.
 #[derive(Debug, Clone)]
 pub struct ThreadLinkThumb {
     pub url: String,
     pub domain: String,
     pub title: Option<String>,
-    pub loaded: Option<LoadedImage>,
+    pub site_name: Option<String>,
+    pub description: Option<String>,
 }
 
 /// One local or web image attached to a Chat turn and rendered inline via 24-bit half-blocks.
@@ -389,16 +390,13 @@ pub struct PreviewRenderCache {
     pub use_sixel: bool,
     pub font_size: (u16, u16),
     pub bg: Color,
+    pub inline_recall: bool,
     pub header_kind: &'static str,
     pub header_detail: String,
     pub lines: Vec<ratatui::text::Line<'static>>,
     pub preview_slots: Vec<ChatImageSlot>,
     pub preview_slot_ys: Vec<usize>,
     pub wrapped_total: usize,
-    pub dock_rows: u16,
-    pub dock_slot: Option<ChatImageSlot>,
-    pub dock_halfblock_lines: Vec<ratatui::text::Line<'static>>,
-    pub dock_caption: Option<String>,
 }
 
 /// Cached rendered lines + native graphics slots for a completed `ChatTurn`.
@@ -1710,14 +1708,8 @@ impl AppState {
     }
 
     pub fn set_preview(&mut self, content: PreviewContent) {
-        let had_img = matches!(
-            self.preview,
-            PreviewContent::Image { .. } | PreviewContent::Thread { .. }
-        );
-        let has_img = matches!(
-            content,
-            PreviewContent::Image { .. } | PreviewContent::Thread { .. }
-        );
+        let had_img = matches!(self.preview, PreviewContent::Image { .. });
+        let has_img = matches!(content, PreviewContent::Image { .. });
         self.preview = content;
         self.preview_seq = self.preview_seq.wrapping_add(1);
         self.preview_render_cache = None;

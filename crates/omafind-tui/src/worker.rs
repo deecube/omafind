@@ -513,29 +513,17 @@ async fn fetch_thread_preview_content(
     .await
     {
         Ok(DaemonResponse::ThreadMessages { messages, .. }) => {
-            let mut img_paths = Vec::new();
-            let mut pending_wa_media = false;
             let mut candidate_urls = Vec::new();
-            for m in messages.iter().rev() {
-                let mut msg_has_img = false;
-                for att in &m.attachments {
-                    let p = std::path::Path::new(att);
-                    if p.is_file() && omafind_core::extract::is_image_file(p) {
-                        msg_has_img = true;
-                        if !img_paths.contains(att) && img_paths.len() < 6 {
-                            img_paths.push(att.clone());
-                        }
+            if connector == "whatsapp" {
+                for m in messages.iter().rev() {
+                    if candidate_urls.len() >= 6 {
+                        break;
                     }
-                }
-                if connector == "whatsapp" && !msg_has_img {
-                    let b = m.body_text.trim();
-                    if b == "[Image]" || b == "[Sticker]" {
-                        pending_wa_media = true;
-                    } else if candidate_urls.len() < 4 {
+                    if m.body_text.contains("https://") {
                         for url in crate::link_preview::extract_public_https_urls(&m.body_text) {
                             if !candidate_urls.contains(&url) {
                                 candidate_urls.push(url);
-                                if candidate_urls.len() >= 4 {
+                                if candidate_urls.len() >= 6 {
                                     break;
                                 }
                             }
@@ -543,43 +531,34 @@ async fn fetch_thread_preview_content(
                     }
                 }
             }
-            let (images, link_thumbs, uncached_urls) =
-                if img_paths.is_empty() && candidate_urls.is_empty() {
-                    (Vec::new(), Vec::new(), Vec::new())
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        let imgs = img_paths
-                            .into_iter()
-                            .filter_map(|p| {
-                                crate::img_render::load_local_image(std::path::Path::new(&p))
-                                    .ok()
-                                    .map(|loaded| (p, loaded))
-                            })
-                            .collect::<Vec<_>>();
-                        let mut cached_thumbs = Vec::new();
-                        let mut missing_urls = Vec::new();
-                        for url in candidate_urls {
-                            if let Some(t) = crate::link_preview::load_cached_link_thumbnail(&url) {
-                                cached_thumbs.push(t);
-                            } else {
-                                missing_urls.push(url);
-                            }
+            let (link_thumbs, uncached_urls) = if candidate_urls.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let mut cached_thumbs = Vec::new();
+                    let mut missing_urls = Vec::new();
+                    for url in candidate_urls {
+                        if let Some(t) = crate::link_preview::load_cached_link_thumbnail(&url) {
+                            cached_thumbs.push(t);
+                        } else {
+                            missing_urls.push(url);
                         }
-                        (imgs, cached_thumbs, missing_urls)
-                    })
-                    .await
-                    .unwrap_or_default()
-                };
+                    }
+                    (cached_thumbs, missing_urls)
+                })
+                .await
+                .unwrap_or_default()
+            };
             ThreadPreviewResult {
                 content: PreviewContent::Thread {
                     thread_id,
                     connector,
                     title,
                     messages,
-                    images,
+                    images: Vec::new(),
                     link_thumbs,
                 },
-                pending_wa_media,
+                pending_wa_media: false,
                 uncached_urls,
             }
         }
@@ -606,7 +585,7 @@ async fn resolve_uncached_link_thumbs(urls: Vec<String>) -> Vec<crate::state::Th
         return Vec::new();
     }
     let mut set = tokio::task::JoinSet::new();
-    for url in urls.into_iter().take(4) {
+    for url in urls.into_iter().take(6) {
         set.spawn(crate::link_preview::resolve_link_thumbnail(url));
     }
     let mut out = Vec::new();

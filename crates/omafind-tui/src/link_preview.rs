@@ -1,13 +1,12 @@
-//! On-demand public HTTPS link preview & thumbnail resolver for WhatsApp thread previews:
+//! On-demand public HTTPS link metadata preview resolver for WhatsApp thread previews:
 //! - Extracts safe public `https://` URLs (SSRF-guarded against localhost/LAN/private hosts).
 //! - Resolves YouTube links (`watch?v=`, `live/`, `shorts/`, `embed/`, `youtu.be/`) directly via
-//!   YouTube oEmbed + `i.ytimg.com` CDN thumbnails.
-//! - Resolves direct HTTPS image URLs and general public webpages via lightweight OpenGraph
-//!   (`<meta property="og:image">`, `og:title`, `twitter:image`, `<title>`) parsing.
-//! - Disk-caches thumbnail bytes & JSON metadata under `$XDG_CACHE_HOME/omafind/link_thumbs`
+//!   lightweight YouTube oEmbed JSON (title + channel, zero image downloads).
+//! - Resolves general public webpages via fast `<head>`-only OpenGraph (`og:title`, `og:site_name`,
+//!   `og:description`, `<title>`) parsing without fetching heavy image payloads.
+//! - Disk- & memory-caches JSON metadata under `$XDG_CACHE_HOME/omafind/link_thumbs`
 //!   (`0700` / `0600`) so revisited chats render instantaneously.
 
-use crate::img_render::{load_local_image, load_remote_image};
 use crate::state::ThreadLinkThumb;
 use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::DefaultHasher, HashMap};
@@ -27,7 +26,7 @@ fn link_meta_memo() -> &'static Mutex<HashMap<String, CachedMetaVal>> {
     LINK_META_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-const MAX_HTML_PEEK_BYTES: usize = 160 * 1024;
+const MAX_HTML_PEEK_BYTES: usize = 96 * 1024;
 const CACHE_TTL_SECS: i64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,6 +34,11 @@ struct CachedLinkMeta {
     url: String,
     domain: String,
     title: Option<String>,
+    #[serde(default)]
+    site_name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
     thumb_ext: Option<String>,
     fetched_at: i64,
 }
@@ -42,6 +46,8 @@ struct CachedLinkMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenGraphMeta {
     pub title: Option<String>,
+    pub site_name: Option<String>,
+    pub description: Option<String>,
     pub image_url: Option<String>,
 }
 
@@ -237,11 +243,29 @@ fn extract_attr(tag_lower: &str, tag_orig: &str, attr_name: &str) -> Option<Stri
     None
 }
 
-/// Parses OpenGraph / Twitter card title + image and fallback `<title>` cleanly from HTML.
+fn clean_meta_text(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        Some(trimmed.to_string())
+    } else {
+        let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        Some(format!("{}…", cut.trim_end()))
+    }
+}
+
+/// Parses OpenGraph / Twitter card metadata and fallback `<title>` cleanly from HTML.
 pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
     let mut meta = OpenGraphMeta::default();
     let mut og_title: Option<String> = None;
     let mut tw_title: Option<String> = None;
+    let mut og_site: Option<String> = None;
+    let mut og_desc: Option<String> = None;
+    let mut tw_desc: Option<String> = None;
+    let mut std_desc: Option<String> = None;
     let mut og_image: Option<String> = None;
     let mut tw_image: Option<String> = None;
 
@@ -262,11 +286,23 @@ pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
             .to_ascii_lowercase();
         if let Some(content) = extract_attr(tag_low, tag_orig, "content") {
             match key.as_str() {
-                "og:title" if og_title.is_none() && !content.is_empty() => {
-                    og_title = Some(content);
+                "og:title" if og_title.is_none() => {
+                    og_title = clean_meta_text(&content, 120);
                 }
-                "twitter:title" if tw_title.is_none() && !content.is_empty() => {
-                    tw_title = Some(content);
+                "twitter:title" if tw_title.is_none() => {
+                    tw_title = clean_meta_text(&content, 120);
+                }
+                "og:site_name" if og_site.is_none() => {
+                    og_site = clean_meta_text(&content, 48);
+                }
+                "og:description" if og_desc.is_none() => {
+                    og_desc = clean_meta_text(&content, 150);
+                }
+                "twitter:description" if tw_desc.is_none() => {
+                    tw_desc = clean_meta_text(&content, 150);
+                }
+                "description" if std_desc.is_none() => {
+                    std_desc = clean_meta_text(&content, 150);
                 }
                 "og:image" | "og:image:secure_url" if og_image.is_none() => {
                     og_image = resolve_https_ref(&content, base_url);
@@ -278,19 +314,21 @@ pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
             }
         }
         cursor = end;
-        if og_title.is_some() && og_image.is_some() {
+        if og_title.is_some() && og_desc.is_some() && og_site.is_some() && og_image.is_some() {
             break;
         }
     }
 
-    let fallback_title = lower.find("<title>").and_then(|s| {
-        let content_start = s + "<title>".len();
-        let rel_end = lower[content_start..].find("</title>")?;
-        let t = html_unescape_basic(&html[content_start..content_start + rel_end]);
-        (!t.is_empty()).then_some(t)
+    let fallback_title = lower.find("<title").and_then(|s| {
+        let open_end = lower[s..].find('>')? + s + 1;
+        let rel_end = lower[open_end..].find("</title>")?;
+        let t = html_unescape_basic(&html[open_end..open_end + rel_end]);
+        clean_meta_text(&t, 120)
     });
 
     meta.title = og_title.or(tw_title).or(fallback_title);
+    meta.site_name = og_site;
+    meta.description = og_desc.or(tw_desc).or(std_desc);
     meta.image_url = og_image.or(tw_image);
     meta
 }
@@ -358,8 +396,7 @@ pub fn load_cached_link_meta(url: &str) -> Option<(String, Option<String>)> {
     computed
 }
 
-/// Checks only the local disk cache (`0ms`) so frame 1 of a chat preview attaches cached link
-/// thumbnails synchronously without touching the network.
+/// Checks only the local JSON metadata cache (`0ms`) without decoding any images or hitting network.
 pub fn load_cached_link_thumbnail(url: &str) -> Option<ThreadLinkThumb> {
     let dir = cache_dir();
     let stem = url_cache_stem(url);
@@ -369,49 +406,46 @@ pub fn load_cached_link_thumbnail(url: &str) -> Option<ThreadLinkThumb> {
     if meta.url != url || now_unix_secs().saturating_sub(meta.fetched_at) > CACHE_TTL_SECS {
         return None;
     }
-    let loaded = meta.thumb_ext.as_deref().and_then(|ext| {
-        let img_path = dir.join(format!("{stem}.{ext}"));
-        img_path
-            .is_file()
-            .then(|| load_local_image(&img_path).ok())
-            .flatten()
-    });
-    if meta.title.is_none() && loaded.is_none() {
+    if meta.title.is_none() && meta.description.is_none() {
         return None;
+    }
+    if let Ok(mut memo) = link_meta_memo().lock() {
+        if memo.len() >= 512 {
+            memo.clear();
+        }
+        memo.insert(
+            url.to_string(),
+            Some((meta.domain.clone(), meta.title.clone())),
+        );
     }
     Some(ThreadLinkThumb {
         url: meta.url,
         domain: meta.domain,
         title: meta.title,
-        loaded,
+        site_name: meta.site_name,
+        description: meta.description,
     })
 }
 
-fn persist_link_cache(
+fn persist_link_meta(
     url: &str,
     domain: &str,
     title: Option<&str>,
-    img_bytes_ext: Option<(&[u8], &str)>,
+    site_name: Option<&str>,
+    description: Option<&str>,
 ) {
     let dir = cache_dir();
     if omafind_core::paths::ensure_secure_dir(&dir).is_err() {
         return;
     }
     let stem = url_cache_stem(url);
-    let thumb_ext = img_bytes_ext.and_then(|(bytes, ext)| {
-        let img_path = dir.join(format!("{stem}.{ext}"));
-        if fs::write(&img_path, bytes).is_ok() {
-            let _ = fs::set_permissions(&img_path, fs::Permissions::from_mode(0o600));
-            Some(ext.to_string())
-        } else {
-            None
-        }
-    });
     let meta = CachedLinkMeta {
         url: url.to_string(),
         domain: domain.to_string(),
         title: title.map(ToString::to_string),
-        thumb_ext,
+        site_name: site_name.map(ToString::to_string),
+        description: description.map(ToString::to_string),
+        thumb_ext: None,
         fetched_at: now_unix_secs(),
     };
     if let Ok(json) = serde_json::to_string(&meta) {
@@ -431,75 +465,8 @@ fn persist_link_cache(
     }
 }
 
-async fn fetch_remote_image_and_cache(
-    img_url: &str,
-    page_url: &str,
-    domain: &str,
-    title: Option<String>,
-) -> Option<ThreadLinkThumb> {
-    if !is_safe_public_https_url(img_url) {
-        return None;
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .user_agent("omafind/0.6 (Linux desktop assistant; +https://omarchy.org)")
-        .build()
-        .ok()?;
-    let mut resp = client
-        .get(img_url)
-        .header(
-            reqwest::header::ACCEPT,
-            "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
-        )
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if let Some(ct) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let ct_l = ct.to_ascii_lowercase();
-        if !ct_l.starts_with("image/") || ct_l.contains("svg") {
-            return None;
-        }
-    }
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        if buf.len().saturating_add(chunk.len()) > 4 * 1024 * 1024 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    if buf.len() < 128 {
-        return None;
-    }
-    let ext = omafind_core::paths::infer_image_ext(None, &buf);
-    persist_link_cache(page_url, domain, title.as_deref(), Some((&buf, ext)));
-    // Reuse disk cache or load directly from memory safely on blocking thread.
-    let stem = url_cache_stem(page_url);
-    let cached_path = cache_dir().join(format!("{stem}.{ext}"));
-    let loaded = if cached_path.is_file() {
-        tokio::task::spawn_blocking(move || load_local_image(&cached_path).ok())
-            .await
-            .ok()
-            .flatten()
-    } else {
-        load_remote_image(img_url).await.ok()
-    }?;
-    Some(ThreadLinkThumb {
-        url: page_url.to_string(),
-        domain: domain.to_string(),
-        title,
-        loaded: Some(loaded),
-    })
-}
-
-/// Resolves a URL thumbnail + title using local cache -> YouTube oEmbed/`i.ytimg.com` ->
-/// direct image -> lightweight OpenGraph `<meta>` fallback.
+/// Resolves lightweight URL metadata (title, site/channel, clean description) using local cache ->
+/// YouTube oEmbed JSON -> fast `<head>`-only OpenGraph HTML peek (zero image downloads).
 pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
     if !is_safe_public_https_url(&url) {
         return None;
@@ -518,56 +485,36 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
         let oembed_url = format!(
             "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={yt_id}&format=json"
         );
-        let mut title: Option<String> = None;
-        let mut thumb_url = format!("https://i.ytimg.com/vi/{yt_id}/hqdefault.jpg");
         if let Ok(resp) = client.get(&oembed_url).send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    let t = val.get("title").and_then(|v| v.as_str()).map(str::trim);
+                    let title = val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| clean_meta_text(s, 120));
                     let author = val
                         .get("author_name")
                         .and_then(|v| v.as_str())
-                        .map(str::trim);
-                    title = match (t, author) {
-                        (Some(t), Some(a)) if !t.is_empty() && !a.is_empty() => {
-                            Some(format!("{t} — {a}"))
-                        }
-                        (Some(t), _) if !t.is_empty() => Some(t.to_string()),
-                        _ => None,
-                    };
-                    if let Some(tu) = val.get("thumbnail_url").and_then(|v| v.as_str()) {
-                        if is_safe_public_https_url(tu) {
-                            thumb_url = tu.to_string();
-                        }
+                        .and_then(|s| clean_meta_text(s, 48));
+                    let site_name = author.map(|a| format!("YouTube · {a}"));
+                    if title.is_some() {
+                        persist_link_meta(&url, &domain, title.as_deref(), site_name.as_deref(), None);
+                        return Some(ThreadLinkThumb {
+                            url,
+                            domain,
+                            title,
+                            site_name,
+                            description: None,
+                        });
                     }
                 }
             }
-        }
-        if let Some(res) =
-            fetch_remote_image_and_cache(&thumb_url, &url, &domain, title.clone()).await
-        {
-            return Some(res);
-        }
-        let fallback_thumb = format!("https://i.ytimg.com/vi/{yt_id}/mqdefault.jpg");
-        if let Some(res) =
-            fetch_remote_image_and_cache(&fallback_thumb, &url, &domain, title.clone()).await
-        {
-            return Some(res);
-        }
-        if title.is_some() {
-            persist_link_cache(&url, &domain, title.as_deref(), None);
-            return Some(ThreadLinkThumb {
-                url,
-                domain,
-                title,
-                loaded: None,
-            });
         }
         return None;
     }
 
     if is_direct_image_url(&url) {
-        return fetch_remote_image_and_cache(&url, &url, &domain, None).await;
+        return None;
     }
 
     let client = reqwest::Client::builder()
@@ -595,9 +542,6 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ct.starts_with("image/") && !ct.contains("svg") {
-        return fetch_remote_image_and_cache(&final_url, &url, &domain, None).await;
-    }
     if !ct.is_empty() && !ct.contains("html") && !ct.contains("xhtml") {
         return None;
     }
@@ -608,23 +552,27 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
         if html_bytes.len() >= MAX_HTML_PEEK_BYTES {
             break;
         }
+        let peek = String::from_utf8_lossy(&html_bytes);
+        if peek.to_ascii_lowercase().contains("</head>") {
+            break;
+        }
     }
     let html = String::from_utf8_lossy(&html_bytes);
     let og = parse_opengraph_metadata(&html, &final_url);
-    if let Some(ref img_url) = og.image_url {
-        if let Some(res) =
-            fetch_remote_image_and_cache(img_url, &url, &domain, og.title.clone()).await
-        {
-            return Some(res);
-        }
-    }
-    if og.title.is_some() {
-        persist_link_cache(&url, &domain, og.title.as_deref(), None);
+    if og.title.is_some() || og.description.is_some() {
+        persist_link_meta(
+            &url,
+            &domain,
+            og.title.as_deref(),
+            og.site_name.as_deref(),
+            og.description.as_deref(),
+        );
         return Some(ThreadLinkThumb {
             url,
             domain,
             title: og.title,
-            loaded: None,
+            site_name: og.site_name,
+            description: og.description,
         });
     }
     None

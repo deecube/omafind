@@ -6199,11 +6199,6 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
     }
 
     let pad_top: u16 = if inline_recall { 0 } else { 1 };
-    let want_dock_rows: u16 = if body_area.height >= 14 {
-        ((body_area.height as usize) / 3).clamp(7, 9) as u16
-    } else {
-        0
-    };
     let fast_sig = preview_fast_sig(&app.preview, app.confirm_send_draft_id.as_deref());
     let cache_hit = app.preview_render_cache.as_ref().is_some_and(|c| {
         c.seq == app.preview_seq
@@ -6212,17 +6207,13 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             && c.use_sixel == use_sixel
             && c.font_size == font_size
             && c.bg == bg
-            && c.dock_rows == want_dock_rows
+            && c.inline_recall == inline_recall
     });
     if !cache_hit {
         let built = build_preview_lines(
             &app.preview,
-            &mut app.composed_galleries,
             app.confirm_send_draft_id.as_deref(),
             inner_width,
-            use_sixel,
-            font_size,
-            want_dock_rows,
             inline_recall,
             bg,
             &t,
@@ -6264,16 +6255,13 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             use_sixel,
             font_size,
             bg,
+            inline_recall,
             header_kind: built.header_kind,
             header_detail: built.header_detail,
             lines: built.lines,
             preview_slots: built.preview_slots,
             preview_slot_ys,
             wrapped_total,
-            dock_rows: want_dock_rows,
-            dock_slot: built.dock_slot,
-            dock_halfblock_lines: built.dock_halfblock_lines,
-            dock_caption: built.dock_caption,
         });
     }
 
@@ -6287,111 +6275,6 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
     let lines = cached.lines.clone();
     let preview_slots = cached.preview_slots.clone();
     let preview_slot_ys = cached.preview_slot_ys.clone();
-    let dock_slot = cached.dock_slot.clone();
-    let dock_halfblock_lines = cached.dock_halfblock_lines.clone();
-    let dock_caption = cached.dock_caption.clone();
-    let has_dock = dock_slot.is_some() || !dock_halfblock_lines.is_empty();
-
-    if has_dock && want_dock_rows > 0 {
-        let actual_dock_rows = dock_slot
-            .as_ref()
-            .map(|s| s.slot_rows)
-            .unwrap_or_else(|| dock_halfblock_lines.len() as u16)
-            .min(want_dock_rows)
-            .max(2);
-        let cap_rows = u16::from(dock_caption.is_some());
-        frame.render_widget(Block::default().style(Style::default().bg(bg)), body_area);
-        let padded = Rect {
-            x: body_area.x.saturating_add(pad_x),
-            y: body_area.y,
-            width: body_area.width.saturating_sub(pad_x * 2).max(1),
-            height: body_area.height.saturating_sub(1).max(1),
-        };
-        let sections = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),                // Top hairline
-                Constraint::Length(actual_dock_rows), // Stationary media strip
-                Constraint::Length(cap_rows),         // Quiet media caption
-                Constraint::Length(1),                // Hairline above message feed
-                Constraint::Min(3),                   // Smooth scrollable message feed
-            ])
-            .split(padded);
-
-        let hr = "─".repeat(inner_width.min(96));
-        frame.render_widget(
-            Paragraph::new(Line::styled(hr.clone(), Style::default().fg(t.border_muted)))
-                .style(Style::default().bg(bg)),
-            sections[0],
-        );
-        if let Some(ref cap) = dock_caption {
-            frame.render_widget(
-                Paragraph::new(Line::styled(
-                    truncate_line(cap, inner_width),
-                    Style::default().fg(t.fg_dim),
-                ))
-                .style(Style::default().bg(bg)),
-                sections[2],
-            );
-        }
-        frame.render_widget(
-            Paragraph::new(Line::styled(hr, Style::default().fg(t.border_muted)))
-                .style(Style::default().bg(bg)),
-            sections[3],
-        );
-
-        let feed_vis_h = sections[4].height.max(1) as usize;
-        app.preview_max_scroll = wrapped_total
-            .saturating_sub(feed_vis_h)
-            .min(u16::MAX as usize) as u16;
-        app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
-
-        if let Some(h_area) = header_area {
-            let scroll_badge = format_scroll_badge(app.preview_scroll, app.preview_max_scroll);
-            draw_pane_micro_header(
-                frame,
-                h_area,
-                header_kind,
-                &header_detail,
-                &scroll_badge,
-                3,
-                3,
-                &t,
-                bg,
-            );
-        }
-
-        frame.render_widget(
-            Paragraph::new(lines)
-                .style(Style::default().bg(bg))
-                .wrap(Wrap { trim: false })
-                .scroll((app.preview_scroll, 0)),
-            sections[4],
-        );
-
-        if use_sixel {
-            if let Some(slot) = dock_slot {
-                render_scroll_safe_sixel_slots(
-                    frame,
-                    app,
-                    sections[1],
-                    0,
-                    0,
-                    0,
-                    actual_dock_rows as usize,
-                    vec![0],
-                    vec![slot],
-                    true,
-                );
-            }
-        } else if !dock_halfblock_lines.is_empty() {
-            frame.render_widget(
-                Paragraph::new(dock_halfblock_lines).style(Style::default().bg(bg)),
-                sections[1],
-            );
-        }
-        return;
-    }
 
     let block = Block::default()
         .style(Style::default().bg(bg))
@@ -6426,18 +6309,20 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
         .scroll((app.preview_scroll, 0));
     frame.render_widget(para, body_area);
 
-    render_scroll_safe_sixel_slots(
-        frame,
-        app,
-        body_area,
-        pad_x,
-        pad_top,
-        app.preview_scroll,
-        visible_height,
-        preview_slot_ys,
-        preview_slots,
-        use_sixel,
-    );
+    if !preview_slots.is_empty() || app.last_sixel_signature != 0 {
+        render_scroll_safe_sixel_slots(
+            frame,
+            app,
+            body_area,
+            pad_x,
+            pad_top,
+            app.preview_scroll,
+            visible_height,
+            preview_slot_ys,
+            preview_slots,
+            use_sixel,
+        );
+    }
 }
 
 struct BuiltPreviewLines {
@@ -6445,9 +6330,6 @@ struct BuiltPreviewLines {
     header_detail: String,
     lines: Vec<Line<'static>>,
     preview_slots: Vec<crate::state::ChatImageSlot>,
-    dock_slot: Option<crate::state::ChatImageSlot>,
-    dock_halfblock_lines: Vec<Line<'static>>,
-    dock_caption: Option<String>,
 }
 
 fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str>) -> u64 {
@@ -6502,7 +6384,8 @@ fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str
             link_thumbs.len().hash(&mut h);
             for lt in link_thumbs {
                 lt.url.hash(&mut h);
-                lt.loaded.is_some().hash(&mut h);
+                lt.title.hash(&mut h);
+                lt.description.hash(&mut h);
             }
         }
         PreviewContent::Draft(e) => {
@@ -6533,39 +6416,10 @@ fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str
     h.finish()
 }
 
-fn cached_gallery_strip(
-    cache: &mut std::collections::HashMap<String, crate::img_render::ComposedGallery>,
-    key: String,
-    imgs: &[&crate::img_render::LoadedImage],
-    max_cols: usize,
-    target_rows: u16,
-    font_size: (u16, u16),
-    t: &ThemePalette,
-) -> Option<crate::img_render::ComposedGallery> {
-    let full_key = format!(
-        "{key}:{}x{}:{}:{}",
-        max_cols, target_rows, font_size.0, font_size.1
-    );
-    if let Some(hit) = cache.get(&full_key) {
-        return Some(hit.clone());
-    }
-    let gallery = crate::img_render::compose_gallery_strip(imgs, max_cols, target_rows, font_size, t)?;
-    if cache.len() >= 64 {
-        cache.clear();
-    }
-    cache.insert(full_key, gallery.clone());
-    Some(gallery)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn build_preview_lines(
     preview: &PreviewContent,
-    composed_galleries: &mut std::collections::HashMap<String, crate::img_render::ComposedGallery>,
     confirm_send_draft_id: Option<&str>,
     inner_width: usize,
-    use_sixel: bool,
-    font_size: (u16, u16),
-    want_dock_rows: u16,
     inline_recall: bool,
     bg: ratatui::style::Color,
     t: &ThemePalette,
@@ -6573,9 +6427,6 @@ fn build_preview_lines(
     let mut header_kind = "INSPECTOR";
     let mut header_detail = String::new();
     let preview_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
-    let mut dock_slot: Option<crate::state::ChatImageSlot> = None;
-    let mut dock_halfblock_lines: Vec<Line<'static>> = Vec::new();
-    let mut dock_caption: Option<String> = None;
     let lines: Vec<Line<'static>> = match preview {
         PreviewContent::Empty => vec![
             Line::raw(""),
@@ -6660,7 +6511,6 @@ fn build_preview_lines(
             connector,
             title,
             messages,
-            images,
             link_thumbs,
             ..
         } => {
@@ -6678,123 +6528,6 @@ fn build_preview_lines(
                 if messages.len() == 1 { "" } else { "s" }
             );
 
-            // Collect up to 4 latest media tiles (photos + resolved URL thumbnails) for the
-            // stationary top dock so scrolling the message feed never shakes or re-encodes Sixels.
-            struct DockTile<'a> {
-                key: String,
-                label: String,
-                loaded: &'a crate::img_render::LoadedImage,
-            }
-            let mut dock_tiles: Vec<DockTile<'_>> = Vec::new();
-            if want_dock_rows > 0 {
-                for m in messages.iter().rev() {
-                    for att in &m.attachments {
-                        if let Some((att_path, loaded)) = images.iter().find(|(p, _)| p == att) {
-                            let ckey = format!("dock:th:{}:{}", m.id, att_path);
-                            if !dock_tiles.iter().any(|dt| dt.key == ckey) {
-                                let fname = std::path::Path::new(att_path)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("");
-                                let lbl = if fname.is_empty() || fname.starts_with("whatsapp_") {
-                                    let ts = format_compact_date(m.sent_at, false);
-                                    if ts.is_empty() {
-                                        "Photo".into()
-                                    } else {
-                                        format!("Photo · {ts}")
-                                    }
-                                } else {
-                                    fname.to_string()
-                                };
-                                dock_tiles.push(DockTile {
-                                    key: ckey,
-                                    label: lbl,
-                                    loaded,
-                                });
-                                if dock_tiles.len() >= 4 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if dock_tiles.len() >= 4 {
-                        break;
-                    }
-                    if is_wa && m.body_text.contains("https://") {
-                        for url in crate::link_preview::extract_public_https_urls(&m.body_text) {
-                            if let Some(lt) = link_thumbs.iter().find(|x| x.url == url) {
-                                if let Some(ref loaded) = lt.loaded {
-                                    let ckey = format!("dock:lt:{}:{}", m.id, lt.url);
-                                    if !dock_tiles.iter().any(|dt| dt.key == ckey) {
-                                        let lbl = lt
-                                            .title
-                                            .as_deref()
-                                            .map(|s| format!("{s} · {}", lt.domain))
-                                            .unwrap_or_else(|| lt.domain.clone());
-                                        dock_tiles.push(DockTile {
-                                            key: ckey,
-                                            label: lbl,
-                                            loaded,
-                                        });
-                                        if dock_tiles.len() >= 4 {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if dock_tiles.len() >= 4 {
-                        break;
-                    }
-                }
-            }
-
-            if !dock_tiles.is_empty() && want_dock_rows > 0 {
-                let caption_str = dock_tiles
-                    .iter()
-                    .map(|dt| dt.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join("   ·   ");
-                dock_caption = Some(caption_str);
-                if use_sixel {
-                    let loaded_refs: Vec<&crate::img_render::LoadedImage> =
-                        dock_tiles.iter().map(|dt| dt.loaded).collect();
-                    let composite_key = dock_tiles
-                        .iter()
-                        .map(|dt| dt.key.as_str())
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    if let Some(gallery) = cached_gallery_strip(
-                        composed_galleries,
-                        composite_key.clone(),
-                        &loaded_refs,
-                        inner_width,
-                        want_dock_rows,
-                        font_size,
-                        t,
-                    ) {
-                        dock_slot = Some(crate::state::ChatImageSlot {
-                            cache_key: composite_key,
-                            image: gallery.image,
-                            rel_line_idx: 0,
-                            col_offset: 0,
-                            slot_cols: gallery.cols,
-                            slot_rows: gallery.rows,
-                        });
-                    }
-                } else {
-                    dock_halfblock_lines = crate::img_render::render_inline_halfblock_rows(
-                        &dock_tiles[0].loaded.image,
-                        accent,
-                        inner_width.saturating_sub(2),
-                        want_dock_rows as usize,
-                        bg,
-                    );
-                }
-            }
-
-            let has_dock = dock_slot.is_some() || !dock_halfblock_lines.is_empty();
             let mut out: Vec<Line<'static>> = Vec::new();
             if inline_recall {
                 out.push(Line::from(vec![
@@ -6809,18 +6542,12 @@ fn build_preview_lines(
                         Style::default().fg(t.fg_dim),
                     ),
                 ]));
-                out.push(Line::styled(
-                    "─".repeat(inner_width.min(96)),
-                    Style::default().fg(t.border_muted),
-                ));
-                out.push(Line::raw(""));
-            } else if !has_dock {
-                out.push(Line::styled(
-                    "─".repeat(inner_width.min(96)),
-                    Style::default().fg(t.border_muted),
-                ));
-                out.push(Line::raw(""));
             }
+            out.push(Line::styled(
+                "─".repeat(inner_width.min(96)),
+                Style::default().fg(t.border_muted),
+            ));
+            out.push(Line::raw(""));
 
             for (idx, m) in messages.iter().rev().enumerate() {
                 // `get_thread` returns messages oldest-first; after `.rev()`, `idx == 0` is latest.
@@ -6859,30 +6586,17 @@ fn build_preview_lines(
                 }
                 out.push(Line::from(hdr));
 
-                let loaded_msg_imgs: Vec<(&str, &crate::img_render::LoadedImage)> = m
-                    .attachments
-                    .iter()
-                    .filter_map(|att| {
-                        images
-                            .iter()
-                            .find(|(p, _)| p == att)
-                            .map(|(p, l)| (p.as_str(), l))
-                    })
-                    .collect();
-                let rendered_msg_image = !loaded_msg_imgs.is_empty();
                 let trimmed_body = m.body_text.trim();
-                let urls = if is_wa && !rendered_msg_image && m.body_text.contains("https://") {
+                let urls = if is_wa && m.body_text.contains("https://") {
                     crate::link_preview::extract_public_https_urls(&m.body_text)
                 } else {
                     Vec::new()
                 };
-                let pure_resolved_url = urls.len() == 1
-                    && trimmed_body == urls[0]
-                    && link_thumbs.iter().any(|lt| lt.url == urls[0]);
+                let pure_url_msg = urls.len() == 1 && trimmed_body == urls[0];
+                let hide_raw_img_tag =
+                    !m.attachments.is_empty() && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]");
 
-                let hide_raw_placeholder =
-                    rendered_msg_image && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]");
-                if !hide_raw_placeholder && !pure_resolved_url {
+                if !hide_raw_img_tag && !pure_url_msg {
                     let body_col = if is_latest { t.fg } else { t.fg_dim };
                     for bl in m.body_text.lines() {
                         let trimmed = bl.trim_end();
@@ -6897,52 +6611,74 @@ fn build_preview_lines(
                     }
                 }
 
-                if rendered_msg_image {
-                    for (att_path, _) in loaded_msg_imgs {
-                        let fname = std::path::Path::new(att_path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("");
-                        let tag_label = if !fname.is_empty() && !fname.starts_with("whatsapp_") {
-                            format!("◻ {fname}")
-                        } else {
-                            "◻ photo".to_string()
-                        };
-                        out.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(tag_label, Style::default().fg(accent)),
-                        ]));
-                    }
-                } else if is_wa {
+                for att_path in &m.attachments {
+                    let fname = std::path::Path::new(att_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    let tag_label = if !fname.is_empty() && !fname.starts_with("whatsapp_") {
+                        format!("◻ {fname}")
+                    } else {
+                        "◻ photo".to_string()
+                    };
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(tag_label, Style::default().fg(accent)),
+                    ]));
+                }
+
+                if is_wa && !urls.is_empty() {
                     for url in &urls {
+                        let clean_u = crate::link_preview::clean_display_url(url);
                         if let Some(lt) = link_thumbs.iter().find(|t| &t.url == url) {
-                            let clean_u = crate::link_preview::clean_display_url(&lt.url);
-                            if let Some(ref page_title) = lt.title {
-                                out.push(Line::from(vec![
-                                    Span::raw("  "),
-                                    Span::styled(
-                                        format!("↗ {page_title}"),
-                                        Style::default()
-                                            .fg(t.fg_bright)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                ]));
-                            }
+                            let heading = lt
+                                .title
+                                .as_deref()
+                                .unwrap_or(&clean_u);
                             out.push(Line::from(vec![
                                 Span::raw("  "),
-                                Span::styled(clean_u, Style::default().fg(t.fg_dim)),
+                                Span::styled(
+                                    format!("↗ {heading}"),
+                                    Style::default()
+                                        .fg(t.fg_bright)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]));
+                            let mut sub_meta = String::new();
+                            if let Some(ref site) = lt.site_name {
+                                if !site.eq_ignore_ascii_case(&lt.domain) {
+                                    sub_meta.push_str(site);
+                                    sub_meta.push_str(" · ");
+                                }
+                            }
+                            sub_meta.push_str(&clean_u);
+                            out.push(Line::from(vec![
+                                Span::raw("    "),
+                                Span::styled(sub_meta, Style::default().fg(t.fg_dim)),
+                            ]));
+                            if let Some(ref desc) = lt.description {
+                                if lt.title.as_deref() != Some(desc.as_str()) {
+                                    out.push(Line::from(vec![
+                                        Span::raw("    "),
+                                        Span::styled(desc.clone(), Style::default().fg(t.fg_dim)),
+                                    ]));
+                                }
+                            }
+                        } else {
+                            out.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(format!("↗ {clean_u}"), Style::default().fg(t.fg_dim)),
                             ]));
                         }
                     }
-                    if trimmed_body == "[Image]" || trimmed_body == "[Sticker]" {
-                        out.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled(
-                                "image unavailable locally",
-                                Style::default().fg(t.fg_dim),
-                            ),
-                        ]));
-                    }
+                } else if is_wa && m.attachments.is_empty() && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]") {
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            "image unavailable locally",
+                            Style::default().fg(t.fg_dim),
+                        ),
+                    ]));
                 }
                 out.push(Line::raw(""));
             }
@@ -7114,9 +6850,6 @@ fn build_preview_lines(
         header_detail,
         lines,
         preview_slots,
-        dock_slot,
-        dock_halfblock_lines,
-        dock_caption,
     }
 }
 
@@ -7976,7 +7709,7 @@ dest = "~/Documents/KIRAN/"
         assert!(search_dump.contains("48x24 · PNG"));
         assert!(search_dump.contains("Lattice Core"));
 
-        // 2b. WhatsApp thread split-pane preview renders inline image attachments cleanly
+        // 2b. WhatsApp thread split-pane preview renders clean attachment indicators without bitmap lag
         app.preview = PreviewContent::Thread {
             thread_id: "wa:120363423987276876@g.us".into(),
             connector: "whatsapp".into(),
@@ -7995,7 +7728,7 @@ dest = "~/Documents/KIRAN/"
                 attachments: vec!["/tmp/wa_photo.png".into()],
                 archived: true,
             }],
-            images: vec![("/tmp/wa_photo.png".into(), loaded.clone())],
+            images: Vec::new(),
             link_thumbs: Vec::new(),
         };
         term.draw(|f| draw_ui(f, &mut app)).unwrap();
@@ -8006,9 +7739,9 @@ dest = "~/Documents/KIRAN/"
             .join("\n");
         assert!(wa_dump.contains("WHATSAPP"));
         assert!(wa_dump.contains("wa_photo.png"));
-        assert!(wa_dump.contains("▀"));
+        assert!(!wa_dump.contains("▀"));
 
-        // 2c. WhatsApp URL messages render thumbnail preview cards cleanly
+        // 2c. WhatsApp URL messages render metadata preview cards cleanly (title, site, description, clean URL)
         app.preview = PreviewContent::Thread {
             thread_id: "wa:919434607136@s.whatsapp.net".into(),
             connector: "whatsapp".into(),
@@ -8023,16 +7756,17 @@ dest = "~/Documents/KIRAN/"
                 subject: String::new(),
                 sent_at: 1_797_056_100,
                 sensitivity: "private_local".into(),
-                body_text: "https://youtu.be/Gh_NDW6c7Qc".into(),
+                body_text: "https://youtu.be/Gh_NDW6c7Qc?si=xyz".into(),
                 attachments: vec![],
                 archived: true,
             }],
             images: Vec::new(),
             link_thumbs: vec![crate::state::ThreadLinkThumb {
-                url: "https://youtu.be/Gh_NDW6c7Qc".into(),
+                url: "https://youtu.be/Gh_NDW6c7Qc?si=xyz".into(),
                 domain: "youtu.be".into(),
                 title: Some("Sample Video Title".into()),
-                loaded: Some(loaded),
+                site_name: Some("YouTube · Fireship".into()),
+                description: Some("Fast systems walkthrough.".into()),
             }],
         };
         term.draw(|f| draw_ui(f, &mut app)).unwrap();
@@ -8042,19 +7776,11 @@ dest = "~/Documents/KIRAN/"
             .collect::<Vec<_>>()
             .join("\n");
         assert!(url_dump.contains("Sample Video Title"));
-        assert!(url_dump.contains("▀"));
-        assert!(!app.sixel_dirty);
-
-        // Scrolling the message feed below the stationary media dock keeps the dock pinned cleanly.
-        app.preview_scroll = 2;
-        term.draw(|f| draw_ui(f, &mut app)).unwrap();
-        let scroll_buf = term.backend().buffer();
-        let scroll_dump: String = (0..32)
-            .map(|y| (0..100).map(|x| scroll_buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(scroll_dump.contains("Sample Video Title"));
-        assert!(scroll_dump.contains("▀"));
+        assert!(url_dump.contains("YouTube · Fireship"));
+        assert!(url_dump.contains("youtu.be/Gh_NDW6c7Qc"));
+        assert!(url_dump.contains("Fast systems walkthrough."));
+        assert!(!url_dump.contains("si=xyz"));
+        assert!(!url_dump.contains("▀"));
         assert!(!app.sixel_dirty);
 
         // 3. Sources collapsed by default (`Ctrl+S` expands architectural Sources drawer)
