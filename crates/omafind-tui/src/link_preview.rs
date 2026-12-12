@@ -442,7 +442,7 @@ pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
 }
 
 /// Strips `https://`, `www.`, and noisy share/tracking query params (`si`, `mibextid`, `fbclid`,
-/// `utm_*`, `igshid`) so links read cleanly in minimal UI layouts.
+/// `igshid`, `utm_*`, `trk*`, `lipi`, `midToken`, `qs`) so links read cleanly in minimal UI layouts.
 pub fn clean_display_url(url: &str) -> String {
     let trimmed = url.trim();
     let without_scheme = trimmed
@@ -464,11 +464,24 @@ pub fn clean_display_url(url: &str) -> String {
         .filter(|kv| {
             let k = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
             !k.is_empty()
-                && k != "si"
-                && k != "mibextid"
-                && k != "fbclid"
-                && k != "igshid"
-                && k != "feature"
+                && !matches!(
+                    k.as_str(),
+                    "si" | "mibextid"
+                        | "fbclid"
+                        | "igshid"
+                        | "feature"
+                        | "gclid"
+                        | "lipi"
+                        | "midtoken"
+                        | "midsig"
+                        | "trk"
+                        | "trkemail"
+                        | "eid"
+                        | "otptoken"
+                        | "mc_cid"
+                        | "mc_eid"
+                        | "qs"
+                )
                 && !k.starts_with("utm_")
         })
         .collect();
@@ -735,6 +748,12 @@ mod tests {
         assert_eq!(
             clean_display_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz&t=42s"),
             "youtube.com/watch?v=dQw4w9WgXcQ&t=42s"
+        );
+        assert_eq!(
+            clean_display_url(
+                "https://www.linkedin.com/comm/me/search-appearances/?lipi=abc&midToken=xyz&trk=eml&eid=1&otpToken=99"
+            ),
+            "linkedin.com/comm/me/search-appearances"
         );
     }
 

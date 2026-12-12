@@ -2370,6 +2370,8 @@ fn render_markdown_lines(
         } else if let Some(item) = trimmed_start
             .strip_prefix("- ")
             .or_else(|| trimmed_start.strip_prefix("* "))
+            .or_else(|| trimmed_start.strip_prefix("• "))
+            .or_else(|| trimmed_start.strip_prefix("▪ "))
         {
             let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
             let pad = " ".repeat(indent_spaces);
@@ -2512,7 +2514,7 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
         let next_italic = rest
             .char_indices()
             .find(|&(i, c)| {
-                if c != '*' || rest[i..].starts_with("**") {
+                if (c != '*' && c != '_') || (c == '*' && rest[i..].starts_with("**")) {
                     return false;
                 }
                 let prev_ok = i == 0
@@ -2523,7 +2525,7 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                 let next_ok = rest[i + 1..]
                     .chars()
                     .next()
-                    .is_some_and(|n| !n.is_whitespace() && n != '.' && n != '/');
+                    .is_some_and(|n| !n.is_whitespace() && n != '.' && n != '/' && n != c);
                 prev_ok && next_ok
             })
             .map(|(i, _)| i);
@@ -2566,7 +2568,7 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                 let after = &rest[c + tick_len..];
                 if let Some(end) = after.find(delim) {
                     spans.push(Span::styled(
-                        format!(" {} ", after[..end].trim()),
+                        after[..end].trim().to_string(),
                         Style::default().fg(t.accent).bg(t.bg_dark),
                     ));
                     rest = &after[end + tick_len..];
@@ -2579,8 +2581,20 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                 if it > 0 {
                     spans.push(Span::styled(rest[..it].to_string(), Style::default().fg(t.fg)));
                 }
+                let delim_ch = rest.as_bytes()[it] as char;
                 let after = &rest[it + 1..];
-                if let Some(end) = after.find('*') {
+                let close_pos = after.char_indices().find(|&(j, ch)| {
+                    if ch != delim_ch || j == 0 {
+                        return false;
+                    }
+                    let tail = &after[j + 1..];
+                    tail.is_empty()
+                        || tail
+                            .chars()
+                            .next()
+                            .is_some_and(|n| n.is_whitespace() || matches!(n, ')' | ']' | '.' | ',' | ';' | ':'))
+                });
+                if let Some((end, _)) = close_pos {
                     spans.push(Span::styled(
                         after[..end].to_string(),
                         Style::default()
@@ -2589,8 +2603,11 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                     ));
                     rest = &after[end + 1..];
                 } else {
-                    spans.push(Span::styled(rest[it..].to_string(), Style::default().fg(t.fg)));
-                    break;
+                    spans.push(Span::styled(
+                        rest[it..it + 1].to_string(),
+                        Style::default().fg(t.fg),
+                    ));
+                    rest = &rest[it + 1..];
                 }
             }
             _ => {
@@ -2608,6 +2625,179 @@ fn lerp_color(
     t: f32,
 ) -> ratatui::style::Color {
     ThemePalette::lerp(a, b, t)
+}
+
+/// Counts total rendered terminal rows after soft-wrapping each `Line` to `width`.
+fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
+    let w_max = width.max(1);
+    lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(w_max)
+            }
+        })
+        .sum()
+}
+
+/// Renders the shared right-hand split-pane detail view (micro-header, 3-col horizontal padding,
+/// vertical breathing room, wrapped scrolling, and synced scroll state).
+#[allow(clippy::too_many_arguments)]
+fn render_right_scroll_pane(
+    frame: &mut Frame<'_>,
+    header_area: Rect,
+    body_area: Rect,
+    kind: &str,
+    detail: &str,
+    lines: Vec<Line<'_>>,
+    scroll_pos: &mut u16,
+    max_scroll_out: &mut u16,
+    t: &ThemePalette,
+) {
+    let pad_x: u16 = 3;
+    let inner_w = body_area.width.saturating_sub(pad_x * 2).max(16) as usize;
+    let wrapped_total = count_wrapped_lines(&lines, inner_w);
+    let vis_h = body_area.height.saturating_sub(2).max(1) as usize;
+    let max_scroll = wrapped_total
+        .saturating_sub(vis_h)
+        .min(u16::MAX as usize) as u16;
+    *max_scroll_out = max_scroll;
+    let scroll_y = (*scroll_pos).min(max_scroll);
+    *scroll_pos = scroll_y;
+
+    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
+    draw_pane_micro_header(
+        frame,
+        header_area,
+        kind,
+        detail,
+        &scroll_meta,
+        3,
+        3,
+        t,
+        t.bg,
+    );
+
+    let preview_block = Block::default()
+        .style(Style::default().bg(t.bg))
+        .padding(Padding::new(pad_x, pad_x, 1, 1));
+    let para = Paragraph::new(lines)
+        .block(preview_block)
+        .style(Style::default().fg(t.fg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(para, body_area);
+}
+
+/// Renders an aligned key-value metadata row (`▎ Key        Value`) with clean continuation
+/// hanging indentation so long paths, triggers, or aliases never snap back to column 0.
+fn push_meta_kv(
+    out: &mut Vec<Line<'static>>,
+    key: &str,
+    value: &str,
+    val_style: Style,
+    rail_col: ratatui::style::Color,
+    t: &ThemePalette,
+    max_width: usize,
+) {
+    let label = format!("{key:<10} ");
+    let cont_w = 2 + label.chars().count();
+    let avail = max_width.saturating_sub(cont_w).max(16);
+    let mut is_first = true;
+    let rail_muted = Style::default().fg(t.border_muted);
+    let rail_first = Style::default().fg(rail_col);
+    let key_style = Style::default().fg(t.fg_dim);
+    let cont_pad = " ".repeat(label.chars().count());
+
+    for seg in wrap_words(value, avail) {
+        let mut chunks: Vec<String> = Vec::new();
+        if seg.chars().count() <= avail {
+            chunks.push(seg);
+        } else {
+            let mut cur = String::new();
+            let mut cnt = 0usize;
+            for ch in seg.chars() {
+                if cnt >= avail {
+                    chunks.push(std::mem::take(&mut cur));
+                    cnt = 0;
+                }
+                cur.push(ch);
+                cnt += 1;
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+        }
+        for chunk in chunks {
+            if is_first {
+                is_first = false;
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", rail_first),
+                    Span::styled(label.clone(), key_style),
+                    Span::styled(chunk, val_style),
+                ]));
+            } else {
+                out.push(Line::from(vec![
+                    Span::styled("│ ", rail_muted),
+                    Span::raw(cont_pad.clone()),
+                    Span::styled(chunk, val_style),
+                ]));
+            }
+        }
+    }
+}
+
+/// Renders a code or TOML source line with a fixed-width line-number gutter (`{n:>w} │ `) and
+/// wraps continuation segments strictly inside the code column (`      │ `).
+fn push_code_gutter_line(
+    out: &mut Vec<Line<'static>>,
+    line_num: usize,
+    num_w: usize,
+    code_spans: Vec<Span<'static>>,
+    gutter_col: ratatui::style::Color,
+    t: &ThemePalette,
+    max_width: usize,
+) {
+    let prefix_w = num_w + 3; // digits + " │ "
+    let content_w = max_width.saturating_sub(prefix_w).max(16);
+    let total_w: usize = code_spans.iter().map(Span::width).sum();
+    if total_w <= content_w {
+        let mut line_spans = Vec::with_capacity(code_spans.len() + 2);
+        line_spans.push(Span::styled(
+            format!("{line_num:>num_w$} "),
+            Style::default().fg(t.fg_dim),
+        ));
+        line_spans.push(Span::styled("│ ", Style::default().fg(gutter_col)));
+        line_spans.extend(code_spans);
+        out.push(Line::from(line_spans));
+        return;
+    }
+    let wrapped_rows = wrap_inline_spans_words(code_spans, content_w, 0);
+    let blank_num = " ".repeat(num_w);
+    if wrapped_rows.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled(format!("{line_num:>num_w$} "), Style::default().fg(t.fg_dim)),
+            Span::styled("│ ", Style::default().fg(gutter_col)),
+        ]));
+        return;
+    }
+    for (idx, row) in wrapped_rows.into_iter().enumerate() {
+        let mut line_spans = Vec::with_capacity(row.len() + 2);
+        if idx == 0 {
+            line_spans.push(Span::styled(
+                format!("{line_num:>num_w$} "),
+                Style::default().fg(t.fg_dim),
+            ));
+        } else {
+            line_spans.push(Span::raw(format!("{blank_num} ")));
+        }
+        line_spans.push(Span::styled("│ ", Style::default().fg(gutter_col)));
+        line_spans.extend(row);
+        out.push(Line::from(line_spans));
+    }
 }
 
 /// Wraps `text` cleanly onto multiple lines with distinct first-line and continuation-line prefixes.
@@ -4453,14 +4643,20 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         .unwrap_or_default();
 
     if let Some(ref th) = selected_thread {
-        preview_lines.push(Line::from(vec![
-            Span::styled(
-                th.title.clone(),
+        let single_same_title = th.turns.len() == 1
+            && th.title.trim().eq_ignore_ascii_case(th.turns[0].query.trim());
+        if !single_same_title {
+            push_wrapped_prefixed(
+                &mut preview_lines,
+                ("", Style::default()),
+                ("", Style::default()),
+                th.title.trim(),
                 Style::default()
                     .fg(t.fg_bright)
                     .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+                inner_w,
+            );
+        }
         let mut sub = vec![
             Span::styled(
                 format!(
@@ -4479,11 +4675,11 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         ];
         if th.id == app.chat_id {
             sub.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
-            sub.push(Span::styled("● active session", Style::default().fg(t.green)));
+            sub.push(Span::styled("● active", Style::default().fg(t.green)));
         }
         preview_lines.push(Line::from(sub));
         preview_lines.push(Line::styled(
-            "─".repeat(inner_w.min(96)),
+            "─".repeat(inner_w.min(48)),
             Style::default().fg(t.border_muted),
         ));
         preview_lines.push(Line::raw(""));
@@ -4492,31 +4688,24 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             if idx > 0 {
                 preview_lines.push(Line::raw(""));
                 preview_lines.push(Line::styled(
-                    "─".repeat(inner_w.min(72)),
+                    "─".repeat(inner_w.min(48)),
                     Style::default().fg(t.border_muted),
                 ));
                 preview_lines.push(Line::raw(""));
             }
-            let wrapped_q = wrap_words(&turn.query, inner_w.saturating_sub(4).max(12));
-            for (q_i, ql) in wrapped_q.iter().enumerate() {
-                let pfx = if q_i == 0 {
-                    Span::styled(
-                        "❯  ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::raw("   ")
-                };
-                preview_lines.push(Line::from(vec![
-                    pfx,
-                    Span::styled(
-                        ql.clone(),
-                        Style::default()
-                            .fg(t.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-            }
+            push_wrapped_prefixed(
+                &mut preview_lines,
+                (
+                    "❯ ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                ("  ", Style::default()),
+                turn.query.trim(),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+                inner_w,
+            );
             if let Some(ref plan) = turn.plan {
                 render_plan_progress_card(
                     &mut preview_lines,
@@ -4618,45 +4807,17 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         ));
     }
 
-    let wrapped_total: usize = preview_lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_w)
-            }
-        })
-        .sum();
-    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total
-        .saturating_sub(vis_h)
-        .min(u16::MAX as usize) as u16;
-    app.history_preview_max_scroll = max_scroll;
-    let scroll_y = app.history_preview_scroll.min(max_scroll);
-    app.history_preview_scroll = scroll_y;
-
-    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
-    draw_pane_micro_header(
+    render_right_scroll_pane(
         frame,
         right_rows[0],
+        right_rows[1],
         "TRANSCRIPT",
         &header_detail,
-        &scroll_meta,
-        3,
-        3,
+        preview_lines,
+        &mut app.history_preview_scroll,
+        &mut app.history_preview_max_scroll,
         &t,
-        t.bg,
     );
-
-    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
-    let para = Paragraph::new(preview_lines)
-        .block(preview_block)
-        .style(Style::default().fg(t.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, right_rows[1]);
 }
 
 fn audit_status_badge(status: &str, t: &ThemePalette) -> (&'static str, &'static str, ratatui::style::Color) {
@@ -4854,13 +5015,12 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         let (icon, label, st_col) = audit_status_badge(&rec.status, &t);
         let mut hdr_spans = vec![
             Span::styled(
-                format!(" {icon} {label} "),
+                format!("{icon} {label}"),
                 Style::default()
                     .fg(st_col)
-                    .bg(t.bg_surface)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  "),
+            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
             Span::styled(
                 rec.verb.clone(),
                 Style::default()
@@ -4876,42 +5036,94 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         detail_lines.push(Line::from(hdr_spans));
         detail_lines.push(Line::raw(""));
 
-        // Structured metadata rail
-        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
-            Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
-                Span::styled(v, Style::default().fg(val_col)),
-            ])
-        };
-        detail_lines.push(meta_row("Received", format_unix_local(rec.created_at), t.fg));
+        push_meta_kv(
+            &mut detail_lines,
+            "Received",
+            &format_unix_local(rec.created_at),
+            Style::default().fg(t.fg),
+            st_col,
+            &t,
+            inner_w,
+        );
         if rec.updated_at != rec.created_at {
-            detail_lines.push(meta_row("Updated", format_unix_local(rec.updated_at), t.fg_dim));
+            push_meta_kv(
+                &mut detail_lines,
+                "Updated",
+                &format_unix_local(rec.updated_at),
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
         }
         if !rec.wa_message_id.is_empty() {
-            detail_lines.push(meta_row("WA Msg ID", rec.wa_message_id.clone(), t.fg_dim));
+            push_meta_kv(
+                &mut detail_lines,
+                "WA Msg ID",
+                &rec.wa_message_id,
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
         }
         if let Some(ref code) = rec.challenge_code {
-            detail_lines.push(meta_row("Gate Code", format!("/ok {code}"), t.yellow));
+            push_meta_kv(
+                &mut detail_lines,
+                "Gate Code",
+                &format!("/ok {code}"),
+                Style::default().fg(t.yellow),
+                t.yellow,
+                &t,
+                inner_w,
+            );
         }
         if let Some(ref cid) = rec.confirm_msg_id {
-            detail_lines.push(meta_row("Confirm ID", cid.clone(), t.green));
+            push_meta_kv(
+                &mut detail_lines,
+                "Confirm ID",
+                cid,
+                Style::default().fg(t.green),
+                t.green,
+                &t,
+                inner_w,
+            );
         }
         if let Some(ref job) = rec.job_id {
-            detail_lines.push(meta_row("Job ID", job.clone(), t.cyan));
+            push_meta_kv(
+                &mut detail_lines,
+                "Job ID",
+                job,
+                Style::default().fg(t.cyan),
+                t.cyan,
+                &t,
+                inner_w,
+            );
         }
         if let Some(ref cid) = rec.conversation_id {
             let is_chat = cid.starts_with("wa-")
                 || cid.starts_with("chat-")
                 || rec.verb.starts_with("/ask");
             if is_chat {
-                detail_lines.push(meta_row(
-                    "Chat Thread",
-                    format!("{cid}  (resumable in /history)"),
+                push_meta_kv(
+                    &mut detail_lines,
+                    "Thread",
+                    &format!("{cid}  (resumable in /history)"),
+                    Style::default().fg(t.cyan),
                     t.cyan,
-                ));
+                    &t,
+                    inner_w,
+                );
             } else {
-                detail_lines.push(meta_row("Agy Resume", format!("agy -r {cid}"), t.magenta));
+                push_meta_kv(
+                    &mut detail_lines,
+                    "Agy Resume",
+                    &format!("agy -r {cid}"),
+                    Style::default().fg(t.magenta),
+                    t.magenta,
+                    &t,
+                    inner_w,
+                );
             }
         }
 
@@ -4922,26 +5134,19 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 .fg(t.fg_dim)
                 .add_modifier(Modifier::BOLD),
         ));
-        let wrapped_cmd = wrap_words(&rec.command_text, inner_w.saturating_sub(4).max(12));
-        for (i, line) in wrapped_cmd.iter().enumerate() {
-            let pfx = if i == 0 {
-                Span::styled(
-                    "❯ ",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw("  ")
-            };
-            detail_lines.push(Line::from(vec![
-                pfx,
-                Span::styled(
-                    line.clone(),
-                    Style::default()
-                        .fg(t.fg_bright)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        }
+        push_wrapped_prefixed(
+            &mut detail_lines,
+            (
+                "❯ ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            ("  ", Style::default()),
+            rec.command_text.trim(),
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD),
+            inner_w,
+        );
 
         if !rec.trace_steps.is_empty() {
             detail_lines.push(Line::raw(""));
@@ -4954,6 +5159,7 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             let last_idx = rec.trace_steps.len() - 1;
             for (idx, step) in rec.trace_steps.iter().enumerate() {
                 let branch = if idx == last_idx { "└─ " } else { "├─ " };
+                let cont_conn = if idx == last_idx { "   " } else { "│  " };
                 let step_col = if step.contains("✗") || step.contains("failed") || step.contains("error") {
                     t.red
                 } else if step.contains("✓") || step.contains("completed") || step.contains("Confirmed") {
@@ -4963,30 +5169,24 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 } else {
                     t.fg
                 };
-                let wrapped = wrap_words(step, inner_w.saturating_sub(5).max(12));
-                for (wi, wl) in wrapped.iter().enumerate() {
-                    let conn = if wi == 0 {
-                        branch
-                    } else if idx == last_idx {
-                        "   "
-                    } else {
-                        "│  "
-                    };
-                    detail_lines.push(Line::from(vec![
-                        Span::styled(conn.to_string(), Style::default().fg(t.border_muted)),
-                        Span::styled(wl.clone(), Style::default().fg(step_col)),
-                    ]));
-                }
+                push_wrapped_prefixed(
+                    &mut detail_lines,
+                    (branch, Style::default().fg(t.border_muted)),
+                    (cont_conn, Style::default().fg(t.border_muted)),
+                    step,
+                    Style::default().fg(step_col),
+                    inner_w,
+                );
             }
         }
 
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::styled(
-            "─".repeat(inner_w.min(96)),
+            "─".repeat(inner_w.min(48)),
             Style::default().fg(t.border_muted),
         ));
         detail_lines.push(Line::styled(
-            "OUTBOUND WHATSAPP RESPONSE",
+            "OUTBOUND RESPONSE",
             Style::default()
                 .fg(t.fg_dim)
                 .add_modifier(Modifier::BOLD),
@@ -5012,45 +5212,17 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         ));
     }
 
-    let wrapped_total: usize = detail_lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_w)
-            }
-        })
-        .sum();
-    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total
-        .saturating_sub(vis_h)
-        .min(u16::MAX as usize) as u16;
-    app.audit_preview_max_scroll = max_scroll;
-    let scroll_y = app.audit_preview_scroll.min(max_scroll);
-    app.audit_preview_scroll = scroll_y;
-
-    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
-    draw_pane_micro_header(
+    render_right_scroll_pane(
         frame,
         right_rows[0],
+        right_rows[1],
         "AUDIT DETAIL",
         &header_detail,
-        &scroll_meta,
-        3,
-        3,
+        detail_lines,
+        &mut app.audit_preview_scroll,
+        &mut app.audit_preview_max_scroll,
         &t,
-        t.bg,
     );
-
-    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
-    let para = Paragraph::new(detail_lines)
-        .block(preview_block)
-        .style(Style::default().fg(t.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, right_rows[1]);
 }
 
 fn contact_channel_badge(
@@ -5212,40 +5384,60 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         let (_, badge_lbl, badge_col) = contact_channel_badge(c, &t);
         detail_lines.push(Line::from(vec![
             Span::styled(
-                format!(" {badge_lbl} "),
-                Style::default()
-                    .fg(badge_col)
-                    .bg(t.bg_surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
                 c.display_name.clone(),
                 Style::default()
                     .fg(t.fg_bright)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled(
+                badge_lbl,
+                Style::default()
+                    .fg(badge_col)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
         detail_lines.push(Line::raw(""));
 
-        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
-            Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
-                Span::styled(v, Style::default().fg(val_col)),
-            ])
-        };
-        detail_lines.push(meta_row("Channels", c.channels.join(" · "), t.fg));
-        detail_lines.push(meta_row(
+        push_meta_kv(
+            &mut detail_lines,
+            "Channels",
+            &c.channels.join(" · "),
+            Style::default().fg(t.fg),
+            badge_col,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
             "Messages",
-            format!("{} indexed", c.message_count),
-            t.fg,
-        ));
+            &format!("{} indexed", c.message_count),
+            Style::default().fg(t.fg),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
         if c.last_seen > 0 {
-            detail_lines.push(meta_row("Last seen", format_unix_local(c.last_seen), t.fg_dim));
+            push_meta_kv(
+                &mut detail_lines,
+                "Last seen",
+                &format_unix_local(c.last_seen),
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
         }
         if !c.aliases.is_empty() {
-            detail_lines.push(meta_row("Aliases", c.aliases.join(", "), t.yellow));
+            push_meta_kv(
+                &mut detail_lines,
+                "Aliases",
+                &c.aliases.join(", "),
+                Style::default().fg(t.yellow),
+                t.yellow,
+                &t,
+                inner_w,
+            );
         }
 
         if !c.emails.is_empty() {
@@ -5257,10 +5449,14 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ));
             for em in &c.emails {
-                detail_lines.push(Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(t.cyan)),
-                    Span::styled(em.clone(), Style::default().fg(t.fg_bright)),
-                ]));
+                push_wrapped_prefixed(
+                    &mut detail_lines,
+                    ("  · ", Style::default().fg(t.cyan)),
+                    ("    ", Style::default()),
+                    em,
+                    Style::default().fg(t.fg_bright),
+                    inner_w,
+                );
             }
         }
 
@@ -5273,16 +5469,20 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ));
             for h in &c.handles {
-                detail_lines.push(Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(t.green)),
-                    Span::styled(h.clone(), Style::default().fg(t.fg_bright)),
-                ]));
+                push_wrapped_prefixed(
+                    &mut detail_lines,
+                    ("  · ", Style::default().fg(t.green)),
+                    ("    ", Style::default()),
+                    h,
+                    Style::default().fg(t.fg_bright),
+                    inner_w,
+                );
             }
         }
 
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::styled(
-            "─".repeat(inner_w.min(96)),
+            "─".repeat(inner_w.min(48)),
             Style::default().fg(t.border_muted),
         ));
         detail_lines.push(Line::styled(
@@ -5315,20 +5515,15 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 } else {
                     hit.chat_or_folder.trim()
                 };
-                detail_lines.push(Line::from(vec![
+                let row_spans = vec![
                     Span::styled(
                         format!("{ch_lbl:<4} "),
                         Style::default().fg(ch_col).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("{date_str:<11} "),
-                        Style::default().fg(t.fg_dim),
-                    ),
-                    Span::styled(
-                        truncate_line(title_src, inner_w.saturating_sub(18)),
-                        Style::default().fg(t.fg_bright),
-                    ),
-                ]));
+                    Span::styled(format!("{date_str:<11} "), Style::default().fg(t.fg_dim)),
+                    Span::styled(title_src.to_string(), Style::default().fg(t.fg_bright)),
+                ];
+                push_prewrapped_spans(&mut detail_lines, row_spans, inner_w, 5);
                 if !hit.snippet.trim().is_empty() {
                     let clean_snip = hit
                         .snippet
@@ -5336,23 +5531,28 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                         .collect::<Vec<_>>()
                         .join(" ");
                     if !clean_snip.is_empty() {
-                        detail_lines.push(Line::from(vec![
-                            Span::raw("     "),
-                            Span::styled(
-                                truncate_line(&clean_snip, inner_w.saturating_sub(6)),
-                                Style::default().fg(t.fg_dim),
-                            ),
-                        ]));
+                        push_wrapped_prefixed(
+                            &mut detail_lines,
+                            ("     ", Style::default()),
+                            ("     ", Style::default()),
+                            &clean_snip,
+                            Style::default().fg(t.fg_dim),
+                            inner_w,
+                        );
                     }
                 }
             }
         }
 
         detail_lines.push(Line::raw(""));
-        detail_lines.push(Line::styled(
-            "Tip: Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
+        push_wrapped_prefixed(
+            &mut detail_lines,
+            ("", Style::default()),
+            ("", Style::default()),
+            "Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
             Style::default().fg(t.border_muted),
-        ));
+            inner_w,
+        );
     } else {
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::styled(
@@ -5361,45 +5561,17 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         ));
     }
 
-    let wrapped_total: usize = detail_lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_w)
-            }
-        })
-        .sum();
-    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total
-        .saturating_sub(vis_h)
-        .min(u16::MAX as usize) as u16;
-    app.contacts_preview_max_scroll = max_scroll;
-    let scroll_y = app.contacts_preview_scroll.min(max_scroll);
-    app.contacts_preview_scroll = scroll_y;
-
-    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
-    draw_pane_micro_header(
+    render_right_scroll_pane(
         frame,
         right_rows[0],
+        right_rows[1],
         "CONTACT DETAIL",
         &header_detail,
-        &scroll_meta,
-        3,
-        3,
+        detail_lines,
+        &mut app.contacts_preview_scroll,
+        &mut app.contacts_preview_max_scroll,
         &t,
-        t.bg,
     );
-
-    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
-    let para = Paragraph::new(detail_lines)
-        .block(preview_block)
-        .style(Style::default().fg(t.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, right_rows[1]);
 }
 
 fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
@@ -5532,7 +5704,7 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let mut detail_lines: Vec<Line<'_>> = Vec::new();
     let header_detail = selected_proto
         .as_ref()
-        .map(|p| p.file_path.clone())
+        .map(|p| short_path_display(&p.file_path))
         .unwrap_or_default();
 
     if let Some(ref p) = selected_proto {
@@ -5547,51 +5719,79 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         };
         detail_lines.push(Line::from(vec![
             Span::styled(
-                format!(" {badge_lbl} "),
-                Style::default()
-                    .fg(badge_col)
-                    .bg(t.bg_surface)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
                 p.name.clone(),
                 Style::default()
                     .fg(t.fg_bright)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled(
+                badge_lbl,
+                Style::default()
+                    .fg(badge_col)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
         detail_lines.push(Line::raw(""));
 
-        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
-            Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
-                Span::styled(v, Style::default().fg(val_col)),
-            ])
-        };
         if !p.description.trim().is_empty() {
-            detail_lines.push(meta_row("Summary", p.description.trim().to_string(), t.fg));
+            push_meta_kv(
+                &mut detail_lines,
+                "Summary",
+                p.description.trim(),
+                Style::default().fg(t.fg),
+                badge_col,
+                &t,
+                inner_w,
+            );
         }
         if !p.file_path.trim().is_empty() {
-            detail_lines.push(meta_row("File", p.file_path.clone(), t.fg_dim));
+            push_meta_kv(
+                &mut detail_lines,
+                "File",
+                &short_path_display(&p.file_path),
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
         }
         if !p.triggers.is_empty() {
-            detail_lines.push(meta_row("Triggers", p.triggers.join(", "), t.cyan));
+            push_meta_kv(
+                &mut detail_lines,
+                "Triggers",
+                &p.triggers.join(", "),
+                Style::default().fg(t.cyan),
+                t.cyan,
+                &t,
+                inner_w,
+            );
         }
         if !p.inputs.media.trim().is_empty() {
-            detail_lines.push(meta_row(
+            push_meta_kv(
+                &mut detail_lines,
                 "Inputs",
-                format!(
+                &format!(
                     "media={} ({}m window)",
                     p.inputs.media.trim(),
                     p.inputs.media_window_mins
                 ),
-                t.fg,
-            ));
+                Style::default().fg(t.fg),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
         }
         if let Some(ref err) = validation_err {
-            detail_lines.push(meta_row("Error", err.clone(), t.red));
+            push_meta_kv(
+                &mut detail_lines,
+                "Error",
+                err,
+                Style::default().fg(t.red),
+                t.red,
+                &t,
+                inner_w,
+            );
         }
 
         detail_lines.push(Line::raw(""));
@@ -5620,11 +5820,11 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             ];
             if !target.trim().is_empty() {
                 spans.push(Span::styled(
-                    format!("  → {}", truncate_line(target.trim(), 36)),
+                    format!("  → {}", target.trim()),
                     Style::default().fg(t.fg_dim),
                 ));
             }
-            detail_lines.push(Line::from(spans));
+            push_prewrapped_spans(&mut detail_lines, spans, inner_w, 5);
         }
 
         let my_runs: Vec<_> = app
@@ -5643,28 +5843,34 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             ));
             for r in my_runs {
                 let ts = format_compact_date(r.updated_at, true);
-                let st_col = match r.status.as_str() {
-                    "completed" => t.green,
-                    "failed" => t.red,
-                    "awaiting_approval" => t.yellow,
-                    _ => t.fg_dim,
+                let (st_glyph, st_col) = match r.status.as_str() {
+                    "completed" => ("✓", t.green),
+                    "failed" => ("✗", t.red),
+                    "awaiting_approval" => ("◆", t.yellow),
+                    _ => ("·", t.fg_dim),
                 };
-                detail_lines.push(Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(t.border_muted)),
+                let clean_sum = r
+                    .summary
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .replace("**", "")
+                    .replace('`', "");
+                let spans = vec![
+                    Span::styled(format!("  {st_glyph} "), Style::default().fg(st_col)),
                     Span::styled(format!("{ts:<11} "), Style::default().fg(t.fg_dim)),
-                    Span::styled(format!("{:<10} ", r.status), Style::default().fg(st_col)),
-                    Span::styled(
-                        truncate_line(&r.summary, inner_w.saturating_sub(28)),
-                        Style::default().fg(t.fg_dim),
-                    ),
-                ]));
+                    Span::styled(format!("{}  ", r.status), Style::default().fg(st_col)),
+                    Span::styled(clean_sum, Style::default().fg(t.fg_dim)),
+                ];
+                push_prewrapped_spans(&mut detail_lines, spans, inner_w, 4);
             }
         }
 
         if let Some(raw) = app.protocols_raw_tomls.get(&p.file_path) {
             detail_lines.push(Line::raw(""));
             detail_lines.push(Line::styled(
-                "─".repeat(inner_w.min(96)),
+                "─".repeat(inner_w.min(48)),
                 Style::default().fg(t.border_muted),
             ));
             detail_lines.push(Line::styled(
@@ -5683,13 +5889,18 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 } else {
                     t.fg
                 };
-                detail_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{:>3} │ ", ln + 1),
-                        Style::default().fg(t.border_muted),
-                    ),
-                    Span::styled(line_text.to_string(), Style::default().fg(txt_col)),
-                ]));
+                push_code_gutter_line(
+                    &mut detail_lines,
+                    ln + 1,
+                    3,
+                    vec![Span::styled(
+                        line_text.to_string(),
+                        Style::default().fg(txt_col),
+                    )],
+                    t.border_muted,
+                    &t,
+                    inner_w,
+                );
             }
         }
     } else {
@@ -5700,45 +5911,17 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         ));
     }
 
-    let wrapped_total: usize = detail_lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_w)
-            }
-        })
-        .sum();
-    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total
-        .saturating_sub(vis_h)
-        .min(u16::MAX as usize) as u16;
-    app.protocols_preview_max_scroll = max_scroll;
-    let scroll_y = app.protocols_preview_scroll.min(max_scroll);
-    app.protocols_preview_scroll = scroll_y;
-
-    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
-    draw_pane_micro_header(
+    render_right_scroll_pane(
         frame,
         right_rows[0],
+        right_rows[1],
         "PROTOCOL DETAIL",
         &header_detail,
-        &scroll_meta,
-        3,
-        3,
+        detail_lines,
+        &mut app.protocols_preview_scroll,
+        &mut app.protocols_preview_max_scroll,
         &t,
-        t.bg,
     );
-
-    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
-    let para = Paragraph::new(detail_lines)
-        .block(preview_block)
-        .style(Style::default().fg(t.fg))
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_y, 0));
-    frame.render_widget(para, right_rows[1]);
 }
 
 fn draw_main_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
@@ -6217,15 +6400,12 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                         .fg(t.fg_bright)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw("  "),
-                Span::styled(
-                    format!(" {sens_label} "),
-                    Style::default().fg(sens_color).bg(t.bg_surface),
-                ),
+                Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+                Span::styled(sens_label, Style::default().fg(sens_color)),
             ]),
             Line::styled(short_path_display(&path), Style::default().fg(t.fg_dim)),
             Line::styled(
-                "─".repeat(inner_width.min(96)),
+                "─".repeat(inner_width.min(48)),
                 Style::default().fg(t.border_muted),
             ),
         ];
@@ -6268,17 +6448,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                 meta_lines.push(Line::styled(line.to_string(), Style::default().fg(t.fg)));
             }
         }
-        let wrapped_total: usize = meta_lines
-            .iter()
-            .map(|l| {
-                let w = l.width();
-                if w == 0 {
-                    1
-                } else {
-                    w.div_ceil(inner_width)
-                }
-            })
-            .sum();
+        let wrapped_total = count_wrapped_lines(&meta_lines, inner_width);
         let vis_h = sections[2].height.max(1) as usize;
         app.preview_max_scroll = wrapped_total.saturating_sub(vis_h).min(u16::MAX as usize) as u16;
         app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
@@ -6328,34 +6498,13 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             bg,
             &t,
         );
-        let wrapped_total: usize = built
-            .lines
-            .iter()
-            .map(|l| {
-                let w = l.width();
-                if w == 0 {
-                    1
-                } else {
-                    w.div_ceil(inner_width)
-                }
-            })
-            .sum();
+        let wrapped_total = count_wrapped_lines(&built.lines, inner_width);
         let preview_slot_ys: Vec<usize> = built
             .preview_slots
             .iter()
             .map(|slot| {
                 let prefix_end = slot.rel_line_idx.min(built.lines.len());
-                built.lines[..prefix_end]
-                    .iter()
-                    .map(|l| {
-                        let w = l.width();
-                        if w == 0 {
-                            1
-                        } else {
-                            w.div_ceil(inner_width)
-                        }
-                    })
-                    .sum()
+                count_wrapped_lines(&built.lines[..prefix_end], inner_width)
             })
             .collect();
         app.preview_render_cache = Some(crate::state::PreviewRenderCache {
@@ -6578,15 +6727,12 @@ fn build_preview_lines(
                             .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw("  "),
-                    Span::styled(
-                        format!(" {sens_label} "),
-                        Style::default().fg(sens_color).bg(t.bg_surface),
-                    ),
+                    Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+                    Span::styled(sens_label, Style::default().fg(sens_color)),
                 ]),
                 Line::styled(short_path_display(path), Style::default().fg(t.fg_dim)),
                 Line::styled(
-                    "─".repeat(inner_width.min(96)),
+                    "─".repeat(inner_width.min(48)),
                     Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
@@ -6598,21 +6744,23 @@ fn build_preview_lines(
             } else {
                 let gutter_bar = lerp_color(bg, t.border_muted, 0.55);
                 for (i, l) in body.lines().enumerate() {
-                    let mut spans = vec![
-                        Span::styled(
-                            format!("{:>4} ", start_line + i),
-                            Style::default().fg(t.fg_dim),
-                        ),
-                        Span::styled("│ ", Style::default().fg(gutter_bar)),
-                    ];
-                    if let Some(hl) = crate::code_render::highlight_line_for_path(path, l, t) {
-                        for (tok, st) in hl {
-                            spans.push(Span::styled(tok, st));
-                        }
-                    } else {
-                        spans.push(Span::styled(l.to_string(), Style::default().fg(t.fg)));
-                    }
-                    out.push(Line::from(spans));
+                    let code_spans: Vec<Span<'static>> =
+                        if let Some(hl) = crate::code_render::highlight_line_for_path(path, l, t) {
+                            hl.into_iter()
+                                .map(|(tok, st)| Span::styled(tok, st))
+                                .collect()
+                        } else {
+                            vec![Span::styled(l.to_string(), Style::default().fg(t.fg))]
+                        };
+                    push_code_gutter_line(
+                        &mut out,
+                        start_line + i,
+                        4,
+                        code_spans,
+                        gutter_bar,
+                        t,
+                        inner_width,
+                    );
                 }
             }
             out
@@ -6652,12 +6800,12 @@ fn build_preview_lines(
                         Style::default().fg(t.fg_dim),
                     ),
                 ]));
+                out.push(Line::styled(
+                    "─".repeat(inner_width.min(48)),
+                    Style::default().fg(t.border_muted),
+                ));
+                out.push(Line::raw(""));
             }
-            out.push(Line::styled(
-                "─".repeat(inner_width.min(96)),
-                Style::default().fg(t.border_muted),
-            ));
-            out.push(Line::raw(""));
 
             for (idx, m) in messages.iter().rev().enumerate() {
                 // `get_thread` returns messages oldest-first; after `.rev()`, `idx == 0` is latest.
@@ -6735,13 +6883,33 @@ fn build_preview_lines(
                     let quote_bar_style = Style::default().fg(t.border_muted);
                     let quote_text_style = Style::default().fg(t.fg_dim);
                     let body_style = Style::default().fg(body_col);
+                    let mut prev_blank = false;
                     for bl in m.body_text.lines() {
                         let trimmed = bl.trim_end();
                         if trimmed.is_empty() {
-                            out.push(Line::raw(""));
+                            if !prev_blank {
+                                out.push(Line::raw(""));
+                                prev_blank = true;
+                            }
                         } else if is_wa && urls.iter().any(|u| u == trimmed.trim()) {
                             continue;
+                        } else if !is_wa
+                            && trimmed.trim().len() >= 6
+                            && trimmed
+                                .trim()
+                                .chars()
+                                .all(|c| matches!(c, '-' | '=' | '_' | '─'))
+                        {
+                            prev_blank = false;
+                            out.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(
+                                    "─".repeat(inner_width.saturating_sub(2).min(36)),
+                                    quote_bar_style,
+                                ),
+                            ]));
                         } else if let Some(q_after) = trimmed.trim_start().strip_prefix('>') {
+                            prev_blank = false;
                             let q_clean = clean_urls_in_line(q_after.trim_start());
                             if q_clean.is_empty() {
                                 out.push(Line::from(vec![
@@ -6759,11 +6927,8 @@ fn build_preview_lines(
                                 );
                             }
                         } else {
-                            let cleaned = if is_wa {
-                                clean_urls_in_line(trimmed)
-                            } else {
-                                trimmed.to_string()
-                            };
+                            prev_blank = false;
+                            let cleaned = clean_urls_in_line(trimmed);
                             push_wrapped_prefixed(
                                 &mut out,
                                 ("  ", Style::default()),
@@ -6871,62 +7036,84 @@ fn build_preview_lines(
             let rail_col = if is_wa { t.green } else { t.yellow };
             header_kind = if is_wa { "WHATSAPP DRAFT" } else { "EMAIL DRAFT" };
             header_detail = d.status.clone();
-            let mut out = vec![
-                Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(rail_col)),
-                    Span::styled(
-                        d.display_title(),
-                        Style::default()
-                            .fg(t.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
-                        format!(" {} ", d.status),
-                        Style::default().fg(rail_col).bg(t.bg_surface),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(rail_col)),
-                    Span::styled(
-                        if is_wa { "JID      " } else { "To       " },
-                        Style::default().fg(t.fg_dim),
-                    ),
-                    Span::styled(d.to.join(", "), Style::default().fg(t.fg_bright)),
-                ]),
-            ];
+            let mut out = vec![Line::from(vec![
+                Span::styled(
+                    d.display_title(),
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    d.status.clone(),
+                    Style::default().fg(rail_col).add_modifier(Modifier::BOLD),
+                ),
+            ])];
+            out.push(Line::raw(""));
+            push_meta_kv(
+                &mut out,
+                if is_wa { "JID" } else { "To" },
+                &d.to.join(", "),
+                Style::default().fg(t.fg_bright),
+                rail_col,
+                t,
+                inner_width,
+            );
             if !d.cc.is_empty() {
-                out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(rail_col)),
-                    Span::styled("Cc       ", Style::default().fg(t.fg_dim)),
-                    Span::styled(d.cc.join(", "), Style::default().fg(t.fg)),
-                ]));
+                push_meta_kv(
+                    &mut out,
+                    "Cc",
+                    &d.cc.join(", "),
+                    Style::default().fg(t.fg),
+                    rail_col,
+                    t,
+                    inner_width,
+                );
             }
             if !d.attachments.is_empty() {
                 let files: Vec<String> =
                     d.attachments.iter().map(|a| short_path_display(a)).collect();
-                out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(rail_col)),
-                    Span::styled("Files    ", Style::default().fg(t.fg_dim)),
-                    Span::styled(files.join(", "), Style::default().fg(t.fg)),
-                ]));
+                push_meta_kv(
+                    &mut out,
+                    "Files",
+                    &files.join(", "),
+                    Style::default().fg(t.fg),
+                    rail_col,
+                    t,
+                    inner_width,
+                );
             }
-            out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled("ID       ", Style::default().fg(t.fg_dim)),
-                Span::styled(d.draft_id.clone(), Style::default().fg(t.fg_dim)),
-            ]));
+            push_meta_kv(
+                &mut out,
+                "ID",
+                &d.draft_id,
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                t,
+                inner_width,
+            );
             out.push(Line::styled(
-                "─".repeat(inner_width.min(96)),
+                "─".repeat(inner_width.min(48)),
                 Style::default().fg(t.border_muted),
             ));
             out.push(Line::raw(""));
             for l in d.body.lines() {
-                out.push(Line::styled(l.to_string(), Style::default().fg(t.fg)));
+                if l.trim().is_empty() {
+                    out.push(Line::raw(""));
+                } else {
+                    push_wrapped_prefixed(
+                        &mut out,
+                        ("", Style::default()),
+                        ("", Style::default()),
+                        l.trim_end(),
+                        Style::default().fg(t.fg),
+                        inner_width,
+                    );
+                }
             }
             out.push(Line::raw(""));
             out.push(Line::styled(
-                "─".repeat(inner_width.min(96)),
+                "─".repeat(inner_width.min(48)),
                 Style::default().fg(t.border_muted),
             ));
             if confirm_send_draft_id == Some(d.draft_id.as_str()) {
@@ -6962,22 +7149,16 @@ fn build_preview_lines(
             let mut out = vec![
                 Line::from(vec![
                     Span::styled(
-                        " CHAT ",
-                        Style::default()
-                            .fg(t.magenta)
-                            .bg(t.bg_surface)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
                         art.title.clone(),
                         Style::default()
                             .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+                    Span::styled("CHAT", Style::default().fg(t.magenta)),
                 ]),
                 Line::styled(
-                    "─".repeat(inner_width.min(96)),
+                    "─".repeat(inner_width.min(48)),
                     Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
@@ -6990,28 +7171,33 @@ fn build_preview_lines(
             let mut out = vec![
                 Line::from(vec![
                     Span::styled(
-                        " SCREEN ",
-                        Style::default()
-                            .fg(t.magenta)
-                            .bg(t.bg_surface)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(
                         label.clone(),
                         Style::default()
                             .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+                    Span::styled("SCREEN", Style::default().fg(t.magenta)),
                 ]),
                 Line::styled(
-                    "─".repeat(inner_width.min(96)),
+                    "─".repeat(inner_width.min(48)),
                     Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
             ];
             for l in body.lines() {
-                out.push(Line::styled(l.to_string(), Style::default().fg(t.fg)));
+                if l.trim().is_empty() {
+                    out.push(Line::raw(""));
+                } else {
+                    push_wrapped_prefixed(
+                        &mut out,
+                        ("", Style::default()),
+                        ("", Style::default()),
+                        l.trim_end(),
+                        Style::default().fg(t.fg),
+                        inner_width,
+                    );
+                }
             }
             out
         }
@@ -8362,5 +8548,45 @@ dest = "~/Documents/KIRAN/"
         assert!(!wq_dump.contains("si=abc"), "must strip tracking query inside quote:\n{wq_dump}");
         assert_eq!(wq_dump.matches("↗ ").count(), 1, "must not duplicate quoted URL cards:\n{wq_dump}");
         assert!(!wq_dump.contains("1 hits"), "slim bar must not duplicate hit count:\n{wq_dump}");
+
+        // 15. Right-pane code gutters, email tracking cleanup, and Protocols/Contacts metadata wrap
+        // keep aligned columns instead of spilling wrapped text back to column 0.
+        let mut proto_app = AppState::new(TuiLaunchOptions::default());
+        proto_app.mode = UiMode::Protocols;
+        proto_app.protocols_loaded = true;
+        let raw_toml = concat!(
+            "name = \"sunshine\"\n",
+            "description = \"Archive dropped KIRAN files into dated folders and prepare draft email for review inside workspace\"\n",
+            "triggers = [\"sunshine\", \"kiran submit\"]\n",
+            "\n[[steps]]\n",
+            "id = \"s1\"\n",
+            "op = \"save_media\"\n",
+            "label = \"Archive attachments safely into workspace\"\n",
+            "dest = \"~/Documents/Medical/KIRAN/{{date:%Y-%m-%d}}/\"\n",
+            "comment_extra = \"A very long protocol TOML field value that should wrap cleanly inside the code gutter without spilling back\"\n",
+        );
+        let mut spec = omafind_core::protocols::validate_protocol_toml(raw_toml).unwrap();
+        spec.file_path = "/home/tester/.config/omafind/protocols/sunshine.toml".into();
+        proto_app.protocols_list = vec![spec];
+        proto_app.protocols_raw_tomls.insert(
+            "/home/tester/.config/omafind/protocols/sunshine.toml".into(),
+            raw_toml.to_string(),
+        );
+        term.draw(|f| draw_ui(f, &mut proto_app)).unwrap();
+        let p_buf = term.backend().buffer();
+        let p_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| p_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(p_dump.contains("PROTOCOL DETAIL"), "expected PROTOCOL DETAIL:\n{p_dump}");
+        assert!(!p_dump.contains("PROTOCOL   sunshine"), "must use quiet inline separator instead of bg box:\n{p_dump}");
+        let right_half: Vec<String> = p_dump
+            .lines()
+            .map(|l| l.chars().skip(37).collect::<String>())
+            .collect();
+        assert!(
+            right_half.iter().any(|l| l.contains("│           ") && l.contains("draft email")),
+            "expected hanging indent under Summary column:\n{p_dump}"
+        );
     }
 }
