@@ -705,11 +705,27 @@ pub(crate) fn wrap_styled_spans(
     max_w: usize,
     cont_indent: usize,
 ) -> Vec<Vec<(String, Style)>> {
+    wrap_styled_spans_with_tail(tokens, max_w, cont_indent, 0)
+}
+
+pub(crate) fn wrap_styled_spans_with_tail(
+    tokens: Vec<(String, Style)>,
+    max_w: usize,
+    cont_indent: usize,
+    tail_reserve: usize,
+) -> Vec<Vec<(String, Style)>> {
     let max_w = max_w.max(8);
     let cont_pad = cont_indent.min(max_w / 3);
     let mut rows: Vec<Vec<(String, Style)>> = Vec::new();
     let mut cur_row: Vec<(String, Style)> = Vec::new();
     let mut cur_w = 0usize;
+    let last_non_ws = (tail_reserve > 0)
+        .then(|| {
+            tokens
+                .iter()
+                .rposition(|(tok, _)| !tok.chars().all(char::is_whitespace))
+        })
+        .flatten();
 
     let push_new_row = |rows: &mut Vec<Vec<(String, Style)>>,
                         cur_row: &mut Vec<(String, Style)>,
@@ -723,9 +739,14 @@ pub(crate) fn wrap_styled_spans(
         }
     };
 
-    for (tok, style) in tokens {
+    for (idx, (tok, style)) in tokens.into_iter().enumerate() {
         let tok_w = Span::raw(&tok).width();
-        if cur_w + tok_w <= max_w {
+        let extra = if Some(idx) == last_non_ws {
+            tail_reserve
+        } else {
+            0
+        };
+        if cur_w + tok_w + extra <= max_w {
             cur_row.push((tok, style));
             cur_w += tok_w;
             continue;
@@ -740,7 +761,7 @@ pub(crate) fn wrap_styled_spans(
             }
             continue;
         }
-        if cur_w > cont_pad && cont_pad + tok_w <= max_w {
+        if cur_w > cont_pad && cont_pad + tok_w + extra <= max_w {
             push_new_row(&mut rows, &mut cur_row, &mut cur_w);
             cur_row.push((tok, style));
             cur_w += tok_w;

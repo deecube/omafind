@@ -1621,7 +1621,24 @@ fn append_turn_lines(
         }
     } else if !vis_answer.trim().is_empty() {
         let start_len = out.len();
-        render_markdown_lines_with_mode(out, vis_answer, t, width, turn.streaming);
+        let lookahead_tail = if turn.streaming && vis_answer.len() < turn.answer.len() {
+            let in_word = vis_answer
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace());
+            if in_word {
+                turn.answer[vis_answer.len()..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace())
+                    .count()
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let tail_reserve = lookahead_tail + usize::from(turn.streaming && !turn.is_system_note);
+        render_markdown_lines_with_mode(out, vis_answer, t, width, turn.streaming, tail_reserve);
         if turn.streaming && !turn.is_system_note && out.len() > start_len {
             if let Some(last_line) = out[start_len..].iter_mut().rfind(|l| l.width() > 0) {
                 if last_line.width() < width {
@@ -2296,7 +2313,7 @@ fn render_markdown_lines(
     t: &ThemePalette,
     width: usize,
 ) {
-    render_markdown_lines_with_mode(out, text, t, width, false);
+    render_markdown_lines_with_mode(out, text, t, width, false, 0);
 }
 
 fn trim_streaming_dangling_tail(text: &str) -> &str {
@@ -2427,6 +2444,7 @@ fn render_markdown_lines_with_mode(
     t: &ThemePalette,
     width: usize,
     streaming: bool,
+    tail_reserve: usize,
 ) {
     let source = if streaming {
         trim_streaming_dangling_tail(text)
@@ -2515,7 +2533,8 @@ fn render_markdown_lines_with_mode(
                         )
                     })
                     .collect();
-            push_prewrapped_spans(out, heading_spans, width, 0);
+            let row_tail = if is_tail { tail_reserve } else { 0 };
+            push_prewrapped_spans_with_tail(out, heading_spans, width, 0, row_tail);
         } else if trimmed_start == ">" || trimmed_start.starts_with("> ") {
             let quote = trimmed_start.strip_prefix("> ").unwrap_or("");
             let indent: &'static str = if raw.starts_with("  ") { "  " } else { "" };
@@ -2531,9 +2550,13 @@ fn render_markdown_lines_with_mode(
                         .into_iter()
                         .map(|sp| Span::styled(sp.content, sp.style.fg(t.fg_dim)))
                         .collect();
-                for row in
-                    wrap_inline_spans_words(q_spans, width.saturating_sub(prefix_w).max(10), 0)
-                {
+                let row_tail = if is_tail { tail_reserve } else { 0 };
+                for row in wrap_inline_spans_words_with_tail(
+                    q_spans,
+                    width.saturating_sub(prefix_w).max(10),
+                    0,
+                    row_tail,
+                ) {
                     let mut line_spans = vec![
                         Span::raw(indent),
                         Span::styled("▎ ", Style::default().fg(t.border_muted)),
@@ -2550,6 +2573,7 @@ fn render_markdown_lines_with_mode(
         {
             let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
             let pad = " ".repeat(indent_spaces);
+            let row_tail = if is_tail { tail_reserve } else { 0 };
             if let Some((num_prefix, rest)) = parse_numbered_list_item(item.trim_start()) {
                 let bullet = format!("{num_prefix} ");
                 let hang = indent_spaces + bullet.len();
@@ -2558,26 +2582,27 @@ fn render_markdown_lines_with_mode(
                     Span::styled(bullet, Style::default().fg(t.accent)),
                 ];
                 spans.extend(parse_inline_markdown(rest, t, is_tail));
-                push_prewrapped_spans(out, spans, width, hang);
+                push_prewrapped_spans_with_tail(out, spans, width, hang, row_tail);
             } else {
                 let mut spans = vec![
                     Span::raw(pad),
                     Span::styled("• ", Style::default().fg(t.accent)),
                 ];
                 spans.extend(parse_inline_markdown(item.trim_start(), t, is_tail));
-                push_prewrapped_spans(out, spans, width, indent_spaces + 2);
+                push_prewrapped_spans_with_tail(out, spans, width, indent_spaces + 2, row_tail);
             }
         } else if let Some((num_prefix, rest)) = parse_numbered_list_item(trimmed_start) {
             let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
             let pad = " ".repeat(indent_spaces);
             let bullet = format!("{num_prefix} ");
             let hang = indent_spaces + bullet.len();
+            let row_tail = if is_tail { tail_reserve } else { 0 };
             let mut spans = vec![
                 Span::raw(pad),
                 Span::styled(bullet, Style::default().fg(t.accent)),
             ];
             spans.extend(parse_inline_markdown(rest, t, is_tail));
-            push_prewrapped_spans(out, spans, width, hang);
+            push_prewrapped_spans_with_tail(out, spans, width, hang, row_tail);
         } else {
             if trimmed_start.is_empty() && out.last().is_some_and(|l| l.width() == 0) {
                 idx += 1;
@@ -2586,11 +2611,13 @@ fn render_markdown_lines_with_mode(
             if trimmed_start.is_empty() {
                 out.push(Line::raw(""));
             } else {
-                push_prewrapped_spans(
+                let row_tail = if is_tail { tail_reserve } else { 0 };
+                push_prewrapped_spans_with_tail(
                     out,
                     parse_inline_markdown(raw, t, is_tail),
                     width,
                     0,
+                    row_tail,
                 );
             }
         }
@@ -2618,6 +2645,15 @@ fn wrap_inline_spans_words(
     spans: Vec<Span<'static>>,
     max_w: usize,
     cont_indent: usize,
+) -> Vec<Vec<Span<'static>>> {
+    wrap_inline_spans_words_with_tail(spans, max_w, cont_indent, 0)
+}
+
+fn wrap_inline_spans_words_with_tail(
+    spans: Vec<Span<'static>>,
+    max_w: usize,
+    cont_indent: usize,
+    tail_reserve: usize,
 ) -> Vec<Vec<Span<'static>>> {
     let mut tokens: Vec<(String, Style)> = Vec::new();
     for sp in spans {
@@ -2647,14 +2683,19 @@ fn wrap_inline_spans_words(
             tokens.push((cur, style));
         }
     }
-    crate::code_render::wrap_styled_spans(tokens, max_w.max(8), cont_indent)
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|(txt, st)| Span::styled(txt, st))
-                .collect()
-        })
-        .collect()
+    crate::code_render::wrap_styled_spans_with_tail(
+        tokens,
+        max_w.max(8),
+        cont_indent,
+        tail_reserve,
+    )
+    .into_iter()
+    .map(|row| {
+        row.into_iter()
+            .map(|(txt, st)| Span::styled(txt, st))
+            .collect()
+    })
+    .collect()
 }
 
 fn push_prewrapped_spans(
@@ -2663,12 +2704,22 @@ fn push_prewrapped_spans(
     max_w: usize,
     cont_indent: usize,
 ) {
+    push_prewrapped_spans_with_tail(out, spans, max_w, cont_indent, 0);
+}
+
+fn push_prewrapped_spans_with_tail(
+    out: &mut Vec<Line<'_>>,
+    spans: Vec<Span<'static>>,
+    max_w: usize,
+    cont_indent: usize,
+    tail_reserve: usize,
+) {
     let total_w: usize = spans.iter().map(Span::width).sum();
-    if total_w <= max_w {
+    if total_w + tail_reserve <= max_w {
         out.push(Line::from(spans));
         return;
     }
-    for row in wrap_inline_spans_words(spans, max_w, cont_indent) {
+    for row in wrap_inline_spans_words_with_tail(spans, max_w, cont_indent, tail_reserve) {
         out.push(Line::from(row));
     }
 }
@@ -8879,5 +8930,27 @@ dest = "~/Documents/KIRAN/"
         assert!(st_dump.contains("─┼─"), "expected formatted markdown table divider:\n{st_dump}");
         assert!(st_dump.contains("• Evidence from [M1] and Clone▍"), "expected provisional bold + live caret without raw `**`:\n{st_dump}");
         assert!(!st_dump.contains("**Clone"), "raw unclosed bold marker must not flash during streaming:\n{st_dump}");
+
+        // 17. Streaming word lookahead wraps partial trailing words (`da` -> `datasets.`) onto the
+        // next line proactively so words never bounce across the right edge mid-stream.
+        let mut wrap_app = AppState::new(TuiLaunchOptions::default());
+        wrap_app.mode = UiMode::Chat;
+        let mut wt = ChatTurn::pending(2, "test".into());
+        let prefix = "Smooth rendering prevents words from jumping around near the margin while typing technical ";
+        let full = format!("{prefix}datasets.");
+        wt.answer = full;
+        wt.revealed_bytes = prefix.len() + 2; // reveals up to `da` in a 100-col terminal (`inner_width` = 94)
+        wrap_app.turns.push(wt);
+        term.draw(|f| draw_ui(f, &mut wrap_app)).unwrap();
+        let w_buf = term.backend().buffer();
+        let w_dump: String = (0..18)
+            .map(|y| (0..100).map(|x| w_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !w_dump.contains("technical da"),
+            "partial word `da` for `datasets.` must wrap cleanly onto line 2 instead of line 1:\n{w_dump}"
+        );
+        assert!(w_dump.contains("   da▍"), "expected wrapped `da▍` cleanly aligned on line 2:\n{w_dump}");
     }
 }

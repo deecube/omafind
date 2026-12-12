@@ -121,7 +121,7 @@ where
     let initial_settle_deadline = Instant::now() + Duration::from_millis(140);
     let mut needs_redraw = false;
     let mut token_redraw_pending = false;
-    let mut last_draw_at = Instant::now() - Duration::from_millis(100);
+    let mut last_reveal_at = Instant::now();
     let mut last_anim_tick = Instant::now();
 
     loop {
@@ -188,7 +188,7 @@ where
             }
         }
 
-        const STREAM_FRAME_MS: u64 = 16;
+        const STREAM_FRAME_MS: u64 = 8;
         const SPINNER_FRAME_MS: u64 = 55;
         let is_streaming = app.is_ai_streaming();
         let has_unrevealed = app
@@ -197,19 +197,50 @@ where
             .is_some_and(state::ChatTurn::has_unrevealed_text);
 
         if !initial_paint_pending && is_streaming {
-            let since_draw = last_draw_at.elapsed();
+            let since_reveal = last_reveal_at.elapsed();
             if (has_unrevealed || token_redraw_pending)
-                && since_draw >= Duration::from_millis(STREAM_FRAME_MS)
+                && since_reveal >= Duration::from_millis(STREAM_FRAME_MS)
             {
-                if let Some(turn) = app.turns.last_mut() {
-                    turn.advance_reveal(since_draw.as_millis() as u64);
-                }
-                needs_redraw = true;
+                let advanced = app
+                    .turns
+                    .last_mut()
+                    .is_some_and(|t| t.advance_reveal(since_reveal.as_millis() as u64));
+                last_reveal_at = Instant::now();
                 token_redraw_pending = false;
-            } else if !has_unrevealed
-                && last_anim_tick.elapsed() >= Duration::from_millis(SPINNER_FRAME_MS)
-            {
-                needs_redraw = true;
+                if advanced {
+                    needs_redraw = true;
+                }
+                if app
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.streaming && t.generation_finished && !t.has_unrevealed_text())
+                {
+                    if let Some(turn) = app.turns.last_mut() {
+                        turn.streaming = false;
+                        turn.invalidate_cache();
+                    }
+                    if let Some(snapshot) = app.build_persisted_chat_thread() {
+                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+                    }
+                    needs_redraw = true;
+                }
+            } else if !has_unrevealed {
+                if app
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.streaming && t.generation_finished)
+                {
+                    if let Some(turn) = app.turns.last_mut() {
+                        turn.streaming = false;
+                        turn.invalidate_cache();
+                    }
+                    if let Some(snapshot) = app.build_persisted_chat_thread() {
+                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+                    }
+                    needs_redraw = true;
+                } else if last_anim_tick.elapsed() >= Duration::from_millis(SPINNER_FRAME_MS) {
+                    needs_redraw = true;
+                }
             }
         } else if !initial_paint_pending && token_redraw_pending {
             needs_redraw = true;
@@ -241,7 +272,6 @@ where
             needs_redraw = false;
             token_redraw_pending = false;
             let now = Instant::now();
-            last_draw_at = now;
             last_anim_tick = now;
         }
 
@@ -255,7 +285,7 @@ where
             }
         }
 
-        // Advance poll pacing only while streaming (60 FPS text glide / ~18 FPS spinner) — 0 idle redraws.
+        // Advance poll pacing only while streaming (120 FPS text glide / ~18 FPS spinner) — 0 idle redraws.
         let poll_ms = if needs_redraw {
             0
         } else if initial_paint_pending {
@@ -265,7 +295,7 @@ where
                 .min(5) as u64
         } else if has_unrevealed || token_redraw_pending {
             Duration::from_millis(STREAM_FRAME_MS)
-                .saturating_sub(last_draw_at.elapsed())
+                .saturating_sub(last_reveal_at.elapsed())
                 .as_millis()
                 .max(1) as u64
         } else if app.search_in_flight
@@ -640,7 +670,7 @@ fn apply_worker_event(
         WorkerEvent::AiToken { gen, token } => {
             if gen == app.ai_gen {
                 if let Some(turn) = find_turn_mut(app, gen) {
-                    turn.answer.push_str(&token);
+                    turn.push_stream_token(&token);
                 }
             }
         }
@@ -761,8 +791,9 @@ fn apply_worker_event(
         } => {
             if gen == app.ai_gen {
                 app.memory = memory;
+                let mut save_now = false;
                 if let Some(turn) = find_turn_mut(app, gen) {
-                    turn.streaming = false;
+                    turn.generation_finished = true;
                     turn.elapsed_ms = Some(elapsed_ms);
                     if let Some(ref mut plan) = turn.plan {
                         plan.synth_status = omafind_core::agent::PlanStepStatus::Completed;
@@ -770,14 +801,22 @@ fn apply_worker_event(
                     if created_draft.is_some() || turn.answer.contains("<omafind_draft>") {
                         turn.answer = omafind_core::ai::strip_inline_draft(&turn.answer);
                     }
-                    turn.revealed_bytes = turn.answer.len();
                     if created_draft.is_some() {
                         turn.created_draft = created_draft;
                     }
-                    turn.invalidate_cache();
+                    if !turn.has_unrevealed_text()
+                        || (turn.revealed_bytes == 0 && turn.answer.len() > 400)
+                    {
+                        turn.streaming = false;
+                        turn.revealed_bytes = turn.answer.len();
+                        turn.invalidate_cache();
+                        save_now = true;
+                    }
                 }
-                if let Some(snapshot) = app.build_persisted_chat_thread() {
-                    app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+                if save_now {
+                    if let Some(snapshot) = app.build_persisted_chat_thread() {
+                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+                    }
                 }
             }
         }
@@ -785,6 +824,7 @@ fn apply_worker_event(
             if gen == app.ai_gen {
                 if let Some(turn) = find_turn_mut(app, gen) {
                     turn.streaming = false;
+                    turn.generation_finished = true;
                     turn.revealed_bytes = turn.answer.len();
                     turn.error = Some(message);
                 }
@@ -991,6 +1031,10 @@ fn apply_worker_event(
                 plan: None,
                 answer: digest.format_markdown(),
                 revealed_bytes: usize::MAX,
+                reveal_accum: 0.0,
+                stream_ema_bps: 85.0,
+                last_token_at: None,
+                generation_finished: true,
                 local_sources,
                 web_sources: Vec::new(),
                 images: Vec::new(),

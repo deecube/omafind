@@ -428,6 +428,10 @@ pub struct ChatTurn {
     pub plan: Option<PlanSnapshot>,
     pub answer: String,
     pub revealed_bytes: usize,
+    pub reveal_accum: f64,
+    pub stream_ema_bps: f64,
+    pub last_token_at: Option<Instant>,
+    pub generation_finished: bool,
     pub local_sources: Vec<omafind_core::sources::SourceRef>,
     pub web_sources: Vec<WebSource>,
     pub images: Vec<ChatTurnImage>,
@@ -463,19 +467,61 @@ impl ChatTurn {
         self.streaming && self.revealed_bytes < self.answer.len()
     }
 
-    /// Advances smooth sub-token streaming reveal proportionally to buffered backlog and frame delta.
+    /// Records a newly streamed token chunk and updates the exponential moving average byte rate
+    /// so the playout buffer paces characters smoothly across uneven token arrival intervals.
+    pub fn push_stream_token(&mut self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_token_at {
+            let dt = now.duration_since(prev).as_secs_f64().clamp(0.012, 1.0);
+            let inst_bps = (token.len() as f64 / dt).clamp(25.0, 2500.0);
+            self.stream_ema_bps = self.stream_ema_bps * 0.72 + inst_bps * 0.28;
+        }
+        self.last_token_at = Some(now);
+        self.answer.push_str(token);
+    }
+
+    /// Advances smooth sub-token streaming reveal using an EMA playout cushion so characters
+    /// flow continuously between token chunks without stalling empty or surging in jerks.
     pub fn advance_reveal(&mut self, dt_ms: u64) -> bool {
         if !self.streaming || self.revealed_bytes >= self.answer.len() {
             return false;
         }
         let backlog = self.answer.len() - self.revealed_bytes;
-        let scale = (dt_ms.clamp(4, 32) as f64) / 16.0;
-        let base_step = ((backlog as f64) / 4.2).ceil().max(1.0);
-        let step = (base_step * scale).round().max(1.0) as usize;
-        let mut next = (self.revealed_bytes + step).min(self.answer.len());
+        let rate = if self.generation_finished {
+            if self.revealed_bytes == 0 && backlog > 400 {
+                // Non-streamed instant text arrived all at once: reveal briskly without sluggish crawl.
+                (backlog as f64 / 0.08).max(1600.0)
+            } else {
+                (backlog as f64 / 0.055).max(260.0)
+            }
+        } else {
+            let cushion_target = self.stream_ema_bps * 0.11;
+            if (backlog as f64) > cushion_target {
+                let pressure = ((backlog as f64) - cushion_target) / 0.085;
+                self.stream_ema_bps + pressure
+            } else {
+                // Gently taper as backlog approaches 0 so we bridge the ~50ms inter-token gap seamlessly.
+                (self.stream_ema_bps * 0.88).min((backlog as f64) * 9.5).max(18.0)
+            }
+        };
+        let dt_secs = (dt_ms.clamp(2, 32) as f64) / 1000.0;
+        self.reveal_accum = (self.reveal_accum + rate * dt_secs).min(backlog as f64);
+        if self.reveal_accum < 1.0 {
+            return false;
+        }
+        let want_bytes = self.reveal_accum.floor() as usize;
+        let mut next = (self.revealed_bytes + want_bytes).min(self.answer.len());
         while next < self.answer.len() && !self.answer.is_char_boundary(next) {
             next += 1;
         }
+        let actual = next.saturating_sub(self.revealed_bytes);
+        if actual == 0 {
+            return false;
+        }
+        self.reveal_accum = (self.reveal_accum - actual as f64).max(0.0);
         self.revealed_bytes = next;
         true
     }
@@ -530,6 +576,10 @@ impl ChatTurn {
             plan: None,
             answer: String::new(),
             revealed_bytes: 0,
+            reveal_accum: 0.0,
+            stream_ema_bps: 85.0,
+            last_token_at: None,
+            generation_finished: false,
             local_sources: Vec::new(),
             web_sources: Vec::new(),
             images: Vec::new(),
@@ -553,6 +603,10 @@ impl ChatTurn {
             plan: None,
             answer: body.into(),
             revealed_bytes: usize::MAX,
+            reveal_accum: 0.0,
+            stream_ema_bps: 85.0,
+            last_token_at: None,
+            generation_finished: true,
             local_sources: Vec::new(),
             web_sources: Vec::new(),
             images: Vec::new(),
@@ -1101,6 +1155,10 @@ impl AppState {
                 }),
                 answer: pt.answer.clone(),
                 revealed_bytes: pt.answer.len(),
+                reveal_accum: 0.0,
+                stream_ema_bps: 85.0,
+                last_token_at: None,
+                generation_finished: true,
                 local_sources: pt.local_sources.clone(),
                 web_sources: pt.web_sources.clone(),
                 images: pt
