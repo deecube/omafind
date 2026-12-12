@@ -714,6 +714,8 @@ pub struct AppState {
     pub preview_max_scroll: u16,
     pub preview_key: Option<String>,
     pub preview_render_cache: Option<PreviewRenderCache>,
+    pub preview_cache: HashMap<String, PreviewContent>,
+    pub preview_cache_order: VecDeque<String>,
     pub composed_galleries: HashMap<String, ComposedGallery>,
     pub image_picker: ratatui_image::picker::Picker,
     pub preview_image_state: Option<(String, ratatui_image::protocol::StatefulProtocol)>,
@@ -860,6 +862,8 @@ impl AppState {
             preview_max_scroll: 0,
             preview_key: None,
             preview_render_cache: None,
+            preview_cache: HashMap::new(),
+            preview_cache_order: VecDeque::new(),
             composed_galleries: HashMap::new(),
             image_picker: default_headless_picker(),
             preview_image_state: None,
@@ -1717,6 +1721,19 @@ impl AppState {
             self.sixel_dirty = true;
             self.last_sixel_signature = 0;
         }
+    }
+
+    pub fn insert_preview_cache(&mut self, key: String, content: PreviewContent) {
+        const MAX_PREVIEW_CACHE: usize = 24;
+        if let Some(pos) = self.preview_cache_order.iter().position(|k| k == &key) {
+            self.preview_cache_order.remove(pos);
+        } else if self.preview_cache_order.len() >= MAX_PREVIEW_CACHE {
+            if let Some(evicted) = self.preview_cache_order.pop_front() {
+                self.preview_cache.remove(&evicted);
+            }
+        }
+        self.preview_cache_order.push_back(key.clone());
+        self.preview_cache.insert(key, content);
     }
 
     pub fn cancel_ai(&mut self) {

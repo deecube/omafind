@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_thread_sent ON messages(thread_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_messages_sent ON messages(sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_connector_sent ON messages(connector, sent_at DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     subject,
@@ -391,6 +392,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(doc_id, chunk_index);
          CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_connector ON messages(connector);
+         CREATE INDEX IF NOT EXISTS idx_messages_connector_sent ON messages(connector, sent_at DESC);
          CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(connector, mail_category, sent_at DESC);
          CREATE INDEX IF NOT EXISTS idx_messages_sender_lower ON messages(LOWER(sender));
          CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));

@@ -255,7 +255,12 @@ where
             Duration::from_millis(25)
                 .saturating_sub(last_draw_at.elapsed())
                 .as_millis() as u64
-        } else if app.is_ai_streaming() || app.search_dirty_at.is_some() || !app.pending_sixel_keys.is_empty() {
+        } else if app.search_in_flight
+            || app.preview_task.as_ref().is_some_and(|h| !h.is_finished())
+            || !app.pending_sixel_keys.is_empty()
+        {
+            6
+        } else if app.is_ai_streaming() || app.search_dirty_at.is_some() {
             16
         } else {
             60
@@ -403,7 +408,10 @@ fn apply_worker_event(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
     match ev {
-        WorkerEvent::StatusLoaded(snap) => {
+        WorkerEvent::StatusLoaded(mut snap) => {
+            snap.attention_digest = snap
+                .attention_digest
+                .or_else(|| app.status.attention_digest.take());
             app.status = snap;
         }
         WorkerEvent::SearchResults {
@@ -454,6 +462,7 @@ fn apply_worker_event(
                     }
                 }
             }
+            app.insert_preview_cache(key.clone(), content.clone());
             if app.preview_key.as_deref() == Some(key.as_str()) {
                 app.set_preview(content);
             }
@@ -976,6 +985,9 @@ fn apply_worker_event(
             if let Some(snapshot) = app.build_persisted_chat_thread() {
                 app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
             }
+        }
+        WorkerEvent::AttentionDigestUpdated(digest) => {
+            app.status.attention_digest = Some(digest);
         }
         WorkerEvent::Banner(msg) => {
             app.status_banner = Some(msg);

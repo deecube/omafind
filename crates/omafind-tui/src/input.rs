@@ -747,6 +747,10 @@ fn handle_chat_key(
                 app.set_query_text(format!("{cmd} "));
             } else if recall_open {
                 app.scope = app.scope.next();
+                app.cancel_preview();
+                app.preview_key = None;
+                app.set_preview(crate::state::PreviewContent::Empty);
+                app.items.retain(|it| matches!(it, crate::state::ResultItem::AskAi { .. }));
                 app.sync_live_ask_row();
                 trigger_search(app, tx);
             } else if app.is_live_recall_peek() {
@@ -761,6 +765,10 @@ fn handle_chat_key(
         (KeyCode::BackTab, _) => {
             if recall_open {
                 app.scope = app.scope.prev();
+                app.cancel_preview();
+                app.preview_key = None;
+                app.set_preview(crate::state::PreviewContent::Empty);
+                app.items.retain(|it| matches!(it, crate::state::ResultItem::AskAi { .. }));
                 app.sync_live_ask_row();
                 trigger_search(app, tx);
             }
@@ -912,6 +920,11 @@ fn handle_search_key(
             app.sources_view = false;
             app.select_first_hit_on_results = false;
             app.scope = app.scope.next();
+            app.cancel_preview();
+            app.preview_key = None;
+            app.set_preview(crate::state::PreviewContent::Empty);
+            app.items
+                .retain(|it| matches!(it, crate::state::ResultItem::AskAi { .. }));
             app.sync_live_ask_row();
             trigger_search(app, tx);
             AppAction::None
@@ -920,6 +933,11 @@ fn handle_search_key(
             app.sources_view = false;
             app.select_first_hit_on_results = false;
             app.scope = app.scope.prev();
+            app.cancel_preview();
+            app.preview_key = None;
+            app.set_preview(crate::state::PreviewContent::Empty);
+            app.items
+                .retain(|it| matches!(it, crate::state::ResultItem::AskAi { .. }));
             app.sync_live_ask_row();
             trigger_search(app, tx);
             AppAction::None
@@ -1927,7 +1945,10 @@ fn load_selected_preview_inner(
     }
     app.cancel_preview();
     app.preview_scroll = 0;
-    app.preview_key = Some(key);
+    app.preview_key = Some(key.clone());
+    if let Some(cached) = app.preview_cache.get(&key).cloned() {
+        app.set_preview(cached);
+    }
     app.preview_task = Some(if debounce {
         spawn_preview_debounced(tx.clone(), item)
     } else {

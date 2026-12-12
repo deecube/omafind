@@ -200,16 +200,118 @@ fn is_direct_image_url(url: &str) -> bool {
     matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif")
 }
 
+pub fn decode_html_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';').filter(|&s| s <= 12) {
+            let ent = &after[1..semi];
+            let decoded_char: Option<char> = if let Some(hex) =
+                ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            } else if let Some(dec) = ent.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match ent {
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "nbsp" => Some(' '),
+                    "middot" => Some('·'),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "hellip" => Some('…'),
+                    "copy" => Some('©'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(if ch == '\u{a0}' { ' ' } else { ch });
+                rest = &after[semi + 1..];
+                continue;
+            }
+        } else if let Some(digits) = after
+            .strip_prefix("&#x")
+            .or_else(|| after.strip_prefix("&#X"))
+        {
+            let hex_len = digits
+                .bytes()
+                .take(8)
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            let tail = &digits[hex_len..];
+            if tail.is_empty() || tail.starts_with('…') || tail.starts_with("...") {
+                rest = tail;
+                continue;
+            }
+        } else if let Some(digits) = after.strip_prefix("&#") {
+            let dec_len = digits
+                .bytes()
+                .take(8)
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            let tail = &digits[dec_len..];
+            if tail.is_empty() || tail.starts_with('…') || tail.starts_with("...") {
+                rest = tail;
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out.replace('\u{a0}', " ").trim().to_string()
+}
+
+pub fn clean_link_title(raw: &str, site_name: Option<&str>) -> String {
+    let mut s = decode_html_entities(raw);
+    // Strip Facebook / social metric prefixes like "3.2K views · 4.1K reactions | Actual Title"
+    if let Some((head, tail)) = s.split_once(" | ") {
+        let head_t = head.trim();
+        let starts_num = head_t.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if starts_num && head_t.contains('·') && head_t.chars().count() < 56 {
+            let t_clean = tail.trim();
+            if t_clean.is_empty() {
+                return String::new();
+            }
+            s = t_clean.to_string();
+        }
+    } else {
+        let trimmed = s.trim();
+        let starts_num = trimmed.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if starts_num && trimmed.contains('·') && trimmed.chars().count() < 64 {
+            return String::new();
+        }
+    }
+    if let Some(site) = site_name {
+        let site_short = site.split(" · ").next().unwrap_or(site).trim();
+        for sep in [" | ", " - ", " — "] {
+            let suf = format!("{sep}{site_short}");
+            if s.ends_with(&suf) {
+                let candidate = s[..s.len() - suf.len()].trim();
+                if !candidate.is_empty() {
+                    s = candidate.to_string();
+                }
+                break;
+            }
+        }
+    }
+    s
+}
+
 fn html_unescape_basic(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_string()
+    decode_html_entities(raw)
 }
 
 fn resolve_https_ref(raw_ref: &str, base_url: &str) -> Option<String> {
@@ -244,7 +346,8 @@ fn extract_attr(tag_lower: &str, tag_orig: &str, attr_name: &str) -> Option<Stri
 }
 
 fn clean_meta_text(raw: &str, max_chars: usize) -> Option<String> {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let decoded = decode_html_entities(raw);
+    let collapsed = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
     if trimmed.is_empty() {
         return None;
@@ -326,9 +429,14 @@ pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
         clean_meta_text(&t, 120)
     });
 
-    meta.title = og_title.or(tw_title).or(fallback_title);
     meta.site_name = og_site;
     meta.description = og_desc.or(tw_desc).or(std_desc);
+    meta.title = og_title
+        .or(tw_title)
+        .or(fallback_title)
+        .map(|t| clean_link_title(&t, meta.site_name.as_deref()))
+        .filter(|t| !t.is_empty())
+        .or_else(|| meta.description.clone());
     meta.image_url = og_image.or(tw_image);
     meta
 }
@@ -386,7 +494,15 @@ pub fn load_cached_link_meta(url: &str) -> Option<(String, Option<String>)> {
         .filter(|meta| {
             meta.url == url && now_unix_secs().saturating_sub(meta.fetched_at) <= CACHE_TTL_SECS
         })
-        .map(|meta| (meta.domain, meta.title));
+        .map(|meta| {
+            let site_ref = meta.site_name.as_deref();
+            let clean_t = meta
+                .title
+                .map(|t| clean_link_title(&t, site_ref))
+                .filter(|t| !t.is_empty())
+                .or_else(|| meta.description.as_deref().and_then(|d| clean_meta_text(d, 140)));
+            (meta.domain, clean_t)
+        });
     if let Ok(mut memo) = link_meta_memo().lock() {
         if memo.len() >= 512 {
             memo.clear();
@@ -406,7 +522,14 @@ pub fn load_cached_link_thumbnail(url: &str) -> Option<ThreadLinkThumb> {
     if meta.url != url || now_unix_secs().saturating_sub(meta.fetched_at) > CACHE_TTL_SECS {
         return None;
     }
-    if meta.title.is_none() && meta.description.is_none() {
+    let site_name = meta.site_name.as_deref().map(decode_html_entities);
+    let description = meta.description.and_then(|d| clean_meta_text(&d, 150));
+    let title = meta
+        .title
+        .map(|t| clean_link_title(&t, site_name.as_deref()))
+        .filter(|t| !t.is_empty())
+        .or_else(|| description.clone());
+    if title.is_none() && description.is_none() {
         return None;
     }
     if let Ok(mut memo) = link_meta_memo().lock() {
@@ -415,15 +538,15 @@ pub fn load_cached_link_thumbnail(url: &str) -> Option<ThreadLinkThumb> {
         }
         memo.insert(
             url.to_string(),
-            Some((meta.domain.clone(), meta.title.clone())),
+            Some((meta.domain.clone(), title.clone())),
         );
     }
     Some(ThreadLinkThumb {
         url: meta.url,
         domain: meta.domain,
-        title: meta.title,
-        site_name: meta.site_name,
-        description: meta.description,
+        title,
+        site_name,
+        description,
     })
 }
 
@@ -637,6 +760,28 @@ mod tests {
         assert_eq!(
             og.image_url.as_deref(),
             Some("https://example.org/assets/thumb.jpg")
+        );
+    }
+
+    #[test]
+    fn decodes_numeric_entities_and_strips_facebook_stat_noise() {
+        assert_eq!(
+            decode_html_entities("3.2&#xa0;K &#xb7; &#x2764; &#x9b9;&#x9be;&#x9be…"),
+            "3.2 K · ❤ হা…"
+        );
+        assert_eq!(
+            clean_link_title(
+                "3.2K views &#xb7; 4.1K reactions | Real Headline Title | Facebook",
+                Some("Facebook"),
+            ),
+            "Real Headline Title"
+        );
+        assert_eq!(
+            clean_link_title(
+                "3.2&#xa0;&#xcb2; &#xcb5;&#xcc0;&#xc95; &#xb7; 4.1&#xcb8;&#xcbe; &#xcaa…",
+                None,
+            ),
+            ""
         );
     }
 }

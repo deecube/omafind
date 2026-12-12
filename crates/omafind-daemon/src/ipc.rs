@@ -190,8 +190,12 @@ async fn dispatch_request(
             allow_private,
             limit,
         } => {
-            let health = ollama_health(&state).await;
-            let q_vec = embed_query_if_ready(&state, &query, &health).await;
+            let q_vec = if query.trim().is_empty() {
+                None
+            } else {
+                let health = ollama_health(&state).await;
+                embed_query_if_ready(&state, &query, &health).await
+            };
             let st = Arc::clone(&state);
             let hits = tokio::task::spawn_blocking(move || {
                 let expanded_prefix = path_prefix.as_deref().map(expand_home).map(|p| {
@@ -246,8 +250,12 @@ async fn dispatch_request(
             allow_private,
             limit,
         } => {
-            let health = ollama_health(&state).await;
-            let q_vec = embed_query_if_ready(&state, &query, &health).await;
+            let q_vec = if query.trim().is_empty() {
+                None
+            } else {
+                let health = ollama_health(&state).await;
+                embed_query_if_ready(&state, &query, &health).await
+            };
             let st = Arc::clone(&state);
             let hits = tokio::task::spawn_blocking(move || {
                 let db = st.db_reader.lock().map_err(|e| e.to_string())?;

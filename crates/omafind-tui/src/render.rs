@@ -2610,6 +2610,78 @@ fn lerp_color(
     ThemePalette::lerp(a, b, t)
 }
 
+/// Wraps `text` cleanly onto multiple lines with distinct first-line and continuation-line prefixes.
+fn push_wrapped_prefixed(
+    out: &mut Vec<Line<'static>>,
+    first_prefix: (&'static str, Style),
+    cont_prefix: (&'static str, Style),
+    text: &str,
+    text_style: Style,
+    max_width: usize,
+) {
+    let prefix_w = first_prefix
+        .0
+        .chars()
+        .count()
+        .max(cont_prefix.0.chars().count());
+    let avail = max_width.saturating_sub(prefix_w).max(16);
+    let mut is_first = true;
+    for word_line in wrap_words(text, avail) {
+        let mut chunks: Vec<String> = Vec::new();
+        if word_line.chars().count() <= avail {
+            chunks.push(word_line);
+        } else {
+            let mut cur = String::new();
+            let mut cnt = 0usize;
+            for ch in word_line.chars() {
+                if cnt >= avail {
+                    chunks.push(std::mem::take(&mut cur));
+                    cnt = 0;
+                }
+                cur.push(ch);
+                cnt += 1;
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+        }
+        for seg in chunks {
+            let (p_str, p_st) = if is_first {
+                is_first = false;
+                first_prefix
+            } else {
+                cont_prefix
+            };
+            out.push(Line::from(vec![
+                Span::styled(p_str, p_st),
+                Span::styled(seg, text_style),
+            ]));
+        }
+    }
+}
+
+/// Replaces raw `https://...` URLs inside a short line with clean display URLs (tracking params stripped).
+fn clean_urls_in_line(line: &str) -> String {
+    if !line.contains("https://") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    for (idx, tok) in line.split(' ').enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.starts_with("https://") {
+            let trimmed = tok.trim_end_matches([')', ']', ',', ';', '>']);
+            let trail = &tok[trimmed.len()..];
+            out.push_str(&crate::link_preview::clean_display_url(trimmed));
+            out.push_str(trail);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
 /// Clean word-wrapper preserving readability for compact user query pills.
 fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
     let w = max_width.max(8);
@@ -3125,10 +3197,20 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ),
         ),
         UiMode::Chat => (None, String::new()),
-        UiMode::Search => match app.last_search_ms {
-            Some(ms) => (None, format!("{} hits · {ms}ms  ", app.items.len())),
-            None => (None, format!("{} hits  ", app.items.len())),
-        },
+        UiMode::Search => {
+            if area.height < 3 {
+                if app.search_in_flight {
+                    (Some(t.accent), "searching…  ".to_string())
+                } else {
+                    (None, String::new())
+                }
+            } else {
+                match app.last_search_ms {
+                    Some(ms) => (None, format!("{} hits · {ms}ms  ", app.items.len())),
+                    None => (None, format!("{} hits  ", app.items.len())),
+                }
+            }
+        }
         UiMode::History => {
             let n = app.filtered_history_threads().len();
             (None, format!("{n} chat{}  ", if n == 1 { "" } else { "s" }))
@@ -3525,14 +3607,24 @@ fn clean_preview_excerpt(raw: &str) -> String {
             total_chars += tok.chars().count() + 1;
             words.push(tok.to_string());
             if total_chars >= 120 {
-                return words.join(" ");
+                let joined = words.join(" ");
+                return if joined.contains('&') {
+                    crate::link_preview::decode_html_entities(&joined)
+                } else {
+                    joined
+                };
             }
         }
     }
-    if words.is_empty() {
+    let joined = if words.is_empty() {
         code_fallback.join(" ")
     } else {
         words.join(" ")
+    };
+    if joined.contains('&') {
+        crate::link_preview::decode_html_entities(&joined)
+    } else {
+        joined
     }
 }
 
@@ -5755,8 +5847,15 @@ fn draw_results_list(
         let (title, detail) = if app.sources_view {
             ("SOURCES", format!("{hit_n} from this answer · Esc back"))
         } else {
+            let hdr = match app.scope {
+                ScopeTab::Docs => "DOCS",
+                ScopeTab::Images => "IMAGES",
+                ScopeTab::WhatsApp => "WHATSAPP",
+                ScopeTab::Drafts => "DRAFTS",
+                ScopeTab::All | ScopeTab::Mail => "RESULTS",
+            };
             (
-                "RESULTS",
+                hdr,
                 format!("{hit_n} {}", if hit_n == 1 { "match" } else { "matches" }),
             )
         };
@@ -5967,19 +6066,30 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
             };
             let (clean_title, _) = clean_sender_parts(raw_title);
             let (sender_name, _) = clean_sender_parts(&msg.sender);
-            let excerpt = if msg.connector == "whatsapp" && msg.snippet.contains("https://") {
-                let urls = crate::link_preview::extract_public_https_urls(&msg.snippet);
-                if let Some(first_url) = urls.first().filter(|u| msg.snippet.trim() == u.as_str())
-                {
-                    if let Some((dom, maybe_t)) =
-                        crate::link_preview::load_cached_link_meta(first_url)
-                    {
-                        maybe_t.unwrap_or(dom)
-                    } else {
-                        crate::link_preview::clean_display_url(first_url)
+            let excerpt = if msg.connector == "whatsapp" {
+                match msg.snippet.trim() {
+                    "[Image]" => "◻ photo".to_string(),
+                    "[Sticker]" => "◻ sticker".to_string(),
+                    "[Video]" => "◻ video".to_string(),
+                    "[Audio]" => "◻ audio".to_string(),
+                    "[Document]" => "◻ file".to_string(),
+                    _ if msg.snippet.contains("https://") => {
+                        let urls = crate::link_preview::extract_public_https_urls(&msg.snippet);
+                        if let Some(first_url) =
+                            urls.first().filter(|u| msg.snippet.trim() == u.as_str())
+                        {
+                            if let Some((dom, maybe_t)) =
+                                crate::link_preview::load_cached_link_meta(first_url)
+                            {
+                                maybe_t.unwrap_or(dom)
+                            } else {
+                                crate::link_preview::clean_display_url(first_url)
+                            }
+                        } else {
+                            clean_preview_excerpt(&msg.snippet)
+                        }
                     }
-                } else {
-                    clean_preview_excerpt(&msg.snippet)
+                    _ => clean_preview_excerpt(&msg.snippet),
                 }
             } else {
                 clean_preview_excerpt(&msg.snippet)
@@ -6587,26 +6697,81 @@ fn build_preview_lines(
                 out.push(Line::from(hdr));
 
                 let trimmed_body = m.body_text.trim();
-                let urls = if is_wa && m.body_text.contains("https://") {
-                    crate::link_preview::extract_public_https_urls(&m.body_text)
+                let unquoted_body: String = if is_wa {
+                    m.body_text
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with('>'))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                };
+                let mut urls = if is_wa && unquoted_body.contains("https://") {
+                    crate::link_preview::extract_public_https_urls(&unquoted_body)
                 } else {
                     Vec::new()
                 };
+                if urls.len() > 1 {
+                    let mut seen_clean: Vec<String> = Vec::with_capacity(urls.len());
+                    urls.retain(|u| {
+                        let c = crate::link_preview::clean_display_url(u);
+                        if seen_clean.contains(&c) {
+                            false
+                        } else {
+                            seen_clean.push(c);
+                            true
+                        }
+                    });
+                }
                 let pure_url_msg = urls.len() == 1 && trimmed_body == urls[0];
-                let hide_raw_img_tag =
-                    !m.attachments.is_empty() && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]");
+                let is_media_tag = matches!(
+                    trimmed_body,
+                    "[Image]" | "[Sticker]" | "[Video]" | "[Audio]" | "[Document]"
+                );
+                let hide_raw_img_tag = is_wa && is_media_tag;
 
                 if !hide_raw_img_tag && !pure_url_msg {
                     let body_col = if is_latest { t.fg } else { t.fg_dim };
+                    let quote_bar_style = Style::default().fg(t.border_muted);
+                    let quote_text_style = Style::default().fg(t.fg_dim);
+                    let body_style = Style::default().fg(body_col);
                     for bl in m.body_text.lines() {
                         let trimmed = bl.trim_end();
                         if trimmed.is_empty() {
                             out.push(Line::raw(""));
+                        } else if is_wa && urls.iter().any(|u| u == trimmed.trim()) {
+                            continue;
+                        } else if let Some(q_after) = trimmed.trim_start().strip_prefix('>') {
+                            let q_clean = clean_urls_in_line(q_after.trim_start());
+                            if q_clean.is_empty() {
+                                out.push(Line::from(vec![
+                                    Span::raw("  "),
+                                    Span::styled("│", quote_bar_style),
+                                ]));
+                            } else {
+                                push_wrapped_prefixed(
+                                    &mut out,
+                                    ("  │ ", quote_bar_style),
+                                    ("  │ ", quote_bar_style),
+                                    &q_clean,
+                                    quote_text_style,
+                                    inner_width,
+                                );
+                            }
                         } else {
-                            out.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(trimmed.to_string(), Style::default().fg(body_col)),
-                            ]));
+                            let cleaned = if is_wa {
+                                clean_urls_in_line(trimmed)
+                            } else {
+                                trimmed.to_string()
+                            };
+                            push_wrapped_prefixed(
+                                &mut out,
+                                ("  ", Style::default()),
+                                ("  ", Style::default()),
+                                &cleaned,
+                                body_style,
+                                inner_width,
+                            );
                         }
                     }
                 }
@@ -6628,22 +6793,22 @@ fn build_preview_lines(
                 }
 
                 if is_wa && !urls.is_empty() {
+                    let title_style = Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD);
+                    let meta_style = Style::default().fg(t.fg_dim);
                     for url in &urls {
                         let clean_u = crate::link_preview::clean_display_url(url);
                         if let Some(lt) = link_thumbs.iter().find(|t| &t.url == url) {
-                            let heading = lt
-                                .title
-                                .as_deref()
-                                .unwrap_or(&clean_u);
-                            out.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(
-                                    format!("↗ {heading}"),
-                                    Style::default()
-                                        .fg(t.fg_bright)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                            ]));
+                            let heading = lt.title.as_deref().unwrap_or(&clean_u);
+                            push_wrapped_prefixed(
+                                &mut out,
+                                ("  ↗ ", title_style),
+                                ("    ", title_style),
+                                heading,
+                                title_style,
+                                inner_width,
+                            );
                             let mut sub_meta = String::new();
                             if let Some(ref site) = lt.site_name {
                                 if !site.eq_ignore_ascii_case(&lt.domain) {
@@ -6652,32 +6817,48 @@ fn build_preview_lines(
                                 }
                             }
                             sub_meta.push_str(&clean_u);
-                            out.push(Line::from(vec![
-                                Span::raw("    "),
-                                Span::styled(sub_meta, Style::default().fg(t.fg_dim)),
-                            ]));
+                            push_wrapped_prefixed(
+                                &mut out,
+                                ("    ", meta_style),
+                                ("    ", meta_style),
+                                &sub_meta,
+                                meta_style,
+                                inner_width,
+                            );
                             if let Some(ref desc) = lt.description {
                                 if lt.title.as_deref() != Some(desc.as_str()) {
-                                    out.push(Line::from(vec![
-                                        Span::raw("    "),
-                                        Span::styled(desc.clone(), Style::default().fg(t.fg_dim)),
-                                    ]));
+                                    push_wrapped_prefixed(
+                                        &mut out,
+                                        ("    ", meta_style),
+                                        ("    ", meta_style),
+                                        desc,
+                                        meta_style,
+                                        inner_width,
+                                    );
                                 }
                             }
                         } else {
-                            out.push(Line::from(vec![
-                                Span::raw("  "),
-                                Span::styled(format!("↗ {clean_u}"), Style::default().fg(t.fg_dim)),
-                            ]));
+                            push_wrapped_prefixed(
+                                &mut out,
+                                ("  ↗ ", meta_style),
+                                ("    ", meta_style),
+                                &clean_u,
+                                meta_style,
+                                inner_width,
+                            );
                         }
                     }
-                } else if is_wa && m.attachments.is_empty() && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]") {
+                } else if is_wa && m.attachments.is_empty() && is_media_tag {
+                    let placeholder = match trimmed_body {
+                        "[Sticker]" => "◻ sticker",
+                        "[Video]" => "◻ video",
+                        "[Audio]" => "◻ audio",
+                        "[Document]" => "◻ file",
+                        _ => "◻ photo",
+                    };
                     out.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(
-                            "image unavailable locally",
-                            Style::default().fg(t.fg_dim),
-                        ),
+                        Span::styled(placeholder, Style::default().fg(t.fg_dim)),
                     ]));
                 }
                 out.push(Line::raw(""));
@@ -8099,5 +8280,87 @@ dest = "~/Documents/KIRAN/"
         assert!(a_dump.contains("Kiran PAP"));
         assert!(a_dump.contains("Alt+D digest"));
         assert!(!att_app.landing_hitboxes.is_empty());
+
+        // 14. WhatsApp quoted links do not duplicate link cards, long URL titles wrap with indent,
+        // uncached images collapse to `◻ photo`, and scope header reads `WHATSAPP`.
+        let mut wa_q_app = AppState::new(TuiLaunchOptions::default());
+        wa_q_app.mode = UiMode::Search;
+        wa_q_app.scope = ScopeTab::WhatsApp;
+        wa_q_app.last_search_ms = Some(4);
+        wa_q_app.items = vec![ResultItem::Message(omafind_core::db::MessageHit {
+            id: "wa-q".into(),
+            connector: "whatsapp".into(),
+            chat_or_folder: "The Tea Group".into(),
+            thread_id: "t-tea".into(),
+            sender: "Aravind".into(),
+            subject: "The Tea Group".into(),
+            sent_at: 1_796_900_000,
+            sensitivity: "private_local".into(),
+            snippet: "3.2&#xa0;K views | Clean clip".into(),
+            attachments: Vec::new(),
+            score: 10.0,
+            archived: false,
+            mail_category: String::new(),
+        })];
+        wa_q_app.set_preview(PreviewContent::Thread {
+            thread_id: "t-tea".into(),
+            connector: "whatsapp".into(),
+            title: "The Tea Group".into(),
+            messages: vec![
+                omafind_core::db::MessageRecord {
+                    id: "m1".into(),
+                    connector: "whatsapp".into(),
+                    chat_or_folder: "The Tea Group".into(),
+                    thread_id: "t-tea".into(),
+                    sender: "Rishi".into(),
+                    recipients: Vec::new(),
+                    subject: String::new(),
+                    sent_at: 1_796_899_000,
+                    sensitivity: "private_local".into(),
+                    body_text: "[Image]".into(),
+                    attachments: Vec::new(),
+                    archived: false,
+                },
+                omafind_core::db::MessageRecord {
+                    id: "m2".into(),
+                    connector: "whatsapp".into(),
+                    chat_or_folder: "The Tea Group".into(),
+                    thread_id: "t-tea".into(),
+                    sender: "Aravind".into(),
+                    recipients: Vec::new(),
+                    subject: String::new(),
+                    sent_at: 1_796_900_000,
+                    sensitivity: "private_local".into(),
+                    body_text: "> https://youtu.be/Gh_NDW6c7Qc?si=abc\nhttps://youtu.be/RealLink99\nLong thoughtful commentary about systems programming."
+                        .into(),
+                    attachments: Vec::new(),
+                    archived: false,
+                },
+            ],
+            images: Vec::new(),
+            link_thumbs: vec![crate::state::ThreadLinkThumb {
+                url: "https://youtu.be/RealLink99".into(),
+                domain: "youtu.be".into(),
+                title: Some(
+                    "Very Long YouTube Title That Should Wrap Cleanly With Hanging Indentation Inside Right Pane"
+                        .into(),
+                ),
+                description: None,
+                site_name: Some("YouTube".into()),
+            }],
+        });
+        term.draw(|f| draw_ui(f, &mut wa_q_app)).unwrap();
+        let wq_buf = term.backend().buffer();
+        let wq_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| wq_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wq_dump.contains("WHATSAPP"), "expected WHATSAPP header:\n{wq_dump}");
+        assert!(wq_dump.contains("3.2 K views | Clean clip"), "expected decoded entities:\n{wq_dump}");
+        assert!(wq_dump.contains("◻ photo"), "expected single quiet photo tag:\n{wq_dump}");
+        assert!(!wq_dump.contains("image unavailable"), "must not render verbose unavailable msg:\n{wq_dump}");
+        assert!(!wq_dump.contains("si=abc"), "must strip tracking query inside quote:\n{wq_dump}");
+        assert_eq!(wq_dump.matches("↗ ").count(), 1, "must not duplicate quoted URL cards:\n{wq_dump}");
+        assert!(!wq_dump.contains("1 hits"), "slim bar must not duplicate hit count:\n{wq_dump}");
     }
 }

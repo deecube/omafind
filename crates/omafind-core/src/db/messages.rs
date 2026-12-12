@@ -942,80 +942,94 @@ impl IndexDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Indexed recent-thread lookup using `idx_messages_sent(sent_at DESC)` with streaming
-    /// Rust thread deduplication — reads only ~limit*20 newest rows (<3ms) instead of sorting
-    /// all 15k+ encrypted messages via a full-table window function.
+    /// Indexed recent-thread lookup using `idx_messages_connector_sent` / `idx_messages_sent`
+    /// with streaming Rust thread deduplication — reads only ~limit*24 newest rows (<3ms) instead
+    /// of full-table sorting 15k+ encrypted messages via `CASE WHEN` expressions.
     fn recent_messages(
         &self,
         filter: &MessageFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
-        let mut sql = String::from(
-            "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
-                    EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1) AS thread_archived,
-                    m.mail_category
-             FROM messages m
-             WHERE 1=1",
-        );
-        let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut sql, &mut bind, filter, false);
-        match filter.archived {
-            Some(true) => sql.push_str(
-                " AND EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
-            ),
-            Some(false) => sql.push_str(
-                " AND NOT EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
-            ),
-            None => {}
-        }
-        if filter.sender.is_some() {
-            sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
-        } else {
-            sql.push_str(
-                " ORDER BY CASE WHEN m.connector = 'email' AND m.mail_category IN ('promo', 'automated') THEN 1 ELSE 0 END ASC,
-                           m.sent_at DESC, m.rowid DESC LIMIT ?",
-            );
-        }
-        let scan_cap = (limit * 24).clamp(160, 1200) as i64;
-        bind.push(Value::Integer(scan_cap));
-
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params_from_iter(bind)).map_err(|e| e.to_string())?;
         let mut seen_threads = std::collections::HashSet::with_capacity(limit * 2);
         let mut out = Vec::with_capacity(limit);
 
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let thread_id: String = row.get(3).map_err(|e| e.to_string())?;
-            if !seen_threads.insert(thread_id.clone()) {
-                continue;
-            }
-            let archived = row.get::<_, i64>(10).map_err(|e| e.to_string())? != 0;
-            if let Some(want_arch) = filter.archived {
-                if archived != want_arch {
-                    continue;
-                }
-            }
-            let body: String = row.get(8).map_err(|e| e.to_string())?;
-            let att_raw: String = row.get(9).map_err(|e| e.to_string())?;
-            let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
-            out.push(MessageHit {
-                id: row.get(0).map_err(|e| e.to_string())?,
-                connector: row.get(1).map_err(|e| e.to_string())?,
-                chat_or_folder: row.get(2).map_err(|e| e.to_string())?,
-                thread_id,
-                sender: row.get(4).map_err(|e| e.to_string())?,
-                subject: row.get(5).map_err(|e| e.to_string())?,
-                sent_at: row.get(6).map_err(|e| e.to_string())?,
-                sensitivity: row.get(7).map_err(|e| e.to_string())?,
-                snippet: trim_snippet(&redact_secrets(&body), 500),
-                attachments,
-                score: 1.0,
-                archived,
-                mail_category: row.get(11).map_err(|e| e.to_string())?,
-            });
+        let prioritize_non_promo = filter.sender.is_none()
+            && filter.connector != Some("whatsapp");
+
+        let passes: &[Option<&str>] = if prioritize_non_promo {
+            &[
+                Some(" AND NOT (m.connector = 'email' AND m.mail_category IN ('promo', 'automated'))"),
+                Some(" AND m.connector = 'email' AND m.mail_category IN ('promo', 'automated')"),
+            ]
+        } else {
+            &[None]
+        };
+
+        for extra_clause in passes {
             if out.len() >= limit {
                 break;
+            }
+            let mut sql = String::from(
+                "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                        m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
+                        EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1) AS thread_archived,
+                        m.mail_category
+                 FROM messages m
+                 WHERE 1=1",
+            );
+            let mut bind: Vec<Value> = Vec::new();
+            append_msg_filters(&mut sql, &mut bind, filter, false);
+            if let Some(clause) = extra_clause {
+                sql.push_str(clause);
+            }
+            match filter.archived {
+                Some(true) => sql.push_str(
+                    " AND EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
+                ),
+                Some(false) => sql.push_str(
+                    " AND NOT EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
+                ),
+                None => {}
+            }
+            sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+            let scan_cap = (limit * 24).clamp(160, 1200) as i64;
+            bind.push(Value::Integer(scan_cap));
+
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut rows = stmt.query(params_from_iter(bind)).map_err(|e| e.to_string())?;
+
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let thread_id: String = row.get(3).map_err(|e| e.to_string())?;
+                if !seen_threads.insert(thread_id.clone()) {
+                    continue;
+                }
+                let archived = row.get::<_, i64>(10).map_err(|e| e.to_string())? != 0;
+                if let Some(want_arch) = filter.archived {
+                    if archived != want_arch {
+                        continue;
+                    }
+                }
+                let body: String = row.get(8).map_err(|e| e.to_string())?;
+                let att_raw: String = row.get(9).map_err(|e| e.to_string())?;
+                let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+                out.push(MessageHit {
+                    id: row.get(0).map_err(|e| e.to_string())?,
+                    connector: row.get(1).map_err(|e| e.to_string())?,
+                    chat_or_folder: row.get(2).map_err(|e| e.to_string())?,
+                    thread_id,
+                    sender: row.get(4).map_err(|e| e.to_string())?,
+                    subject: row.get(5).map_err(|e| e.to_string())?,
+                    sent_at: row.get(6).map_err(|e| e.to_string())?,
+                    sensitivity: row.get(7).map_err(|e| e.to_string())?,
+                    snippet: trim_snippet(&redact_secrets(&body), 500),
+                    attachments,
+                    score: 1.0,
+                    archived,
+                    mail_category: row.get(11).map_err(|e| e.to_string())?,
+                });
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
         Ok(out)

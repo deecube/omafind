@@ -165,6 +165,7 @@ pub enum WorkerEvent {
     MailDigestLoaded {
         digest: MailDigest,
     },
+    AttentionDigestUpdated(MailDigest),
     Banner(String),
 }
 
@@ -191,18 +192,22 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
             None => (false, String::new()),
         };
 
-        let (status_res, digest_res) = tokio::join!(
-            send_ipc_request(&DaemonRequest::Status),
-            send_ipc_request(&DaemonRequest::MailDigest {
+        let tx_digest = tx.clone();
+        tokio::spawn(async move {
+            // Defer background digest slightly so instant startup searches (/wa, /mail, Ctrl+F)
+            // never contend for the daemon's DB lock on the first interactive keystroke.
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            if let Ok(DaemonResponse::MailDigest(d)) = send_ipc_request(&DaemonRequest::MailDigest {
                 since_days: 14,
                 limit: 3,
-            }),
-        );
-        let attention_digest = match digest_res {
-            Ok(DaemonResponse::MailDigest(d)) => Some(d),
-            _ => None,
-        };
+            })
+            .await
+            {
+                let _ = tx_digest.send(WorkerEvent::AttentionDigestUpdated(d));
+            }
+        });
 
+        let status_res = send_ipc_request(&DaemonRequest::Status).await;
         let snap = match status_res {
             Ok(DaemonResponse::Status {
                 pid,
@@ -239,7 +244,7 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
                     has_cloud_key: has_cloud_key || env_cloud,
                     has_tavily_key: has_tavily_key || env_tavily,
                     ai_provider_label,
-                    attention_digest,
+                    attention_digest: None,
                 }
             }
             _ => {
@@ -610,7 +615,7 @@ pub fn spawn_preview_debounced(
     tx: mpsc::UnboundedSender<WorkerEvent>,
     item: ResultItem,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_preview_after(tx, item, std::time::Duration::from_millis(60))
+    spawn_preview_after(tx, item, std::time::Duration::from_millis(20))
 }
 
 fn spawn_preview_after(
