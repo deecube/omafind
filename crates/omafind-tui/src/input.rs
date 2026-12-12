@@ -123,6 +123,19 @@ pub fn handle_mouse_event(
                         }
                     } else {
                         app.selection = None;
+                        if app.mode == UiMode::Search && app.scope == ScopeTab::Mail {
+                            if let Some(&(_, _, _, tab)) =
+                                app.mail_filter_hitboxes.iter().find(|&&(r, x0, x1, _)| {
+                                    mouse.row == r && mouse.column >= x0 && mouse.column < x1
+                                })
+                            {
+                                app.sources_view = false;
+                                app.confirm_prune_promo = false;
+                                app.mail_filter = tab;
+                                trigger_search(app, tx);
+                                return;
+                            }
+                        }
                         if app.mode == UiMode::Chat && !app.show_observability {
                             crate::sources_nav::click(app, mouse.row, tx);
                         }
@@ -329,11 +342,31 @@ pub fn handle_key_event(
             return AppAction::None;
         }
         (KeyCode::Left, _) => {
-            app.move_cursor_left();
+            if app.mode == UiMode::Search
+                && app.scope == ScopeTab::Mail
+                && app.query.is_empty()
+            {
+                app.sources_view = false;
+                app.confirm_prune_promo = false;
+                app.mail_filter = app.mail_filter.prev();
+                trigger_search(app, tx);
+            } else {
+                app.move_cursor_left();
+            }
             return AppAction::None;
         }
         (KeyCode::Right, _) => {
-            app.move_cursor_right();
+            if app.mode == UiMode::Search
+                && app.scope == ScopeTab::Mail
+                && app.query.is_empty()
+            {
+                app.sources_view = false;
+                app.confirm_prune_promo = false;
+                app.mail_filter = app.mail_filter.next();
+                trigger_search(app, tx);
+            } else {
+                app.move_cursor_right();
+            }
             return AppAction::None;
         }
         (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {

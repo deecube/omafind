@@ -523,6 +523,7 @@ pub struct DaemonStatusSnapshot {
     pub has_cloud_key: bool,
     pub has_tavily_key: bool,
     pub ai_provider_label: String,
+    pub attention_digest: Option<omafind_core::db::MailDigest>,
 }
 
 #[derive(Debug, Clone)]
@@ -662,6 +663,7 @@ pub struct AppState {
     pub recall_expanded: bool,
     pub scope: ScopeTab,
     pub mail_filter: MailFilterTab,
+    pub mail_filter_hitboxes: Vec<(u16, u16, u16, MailFilterTab)>,
     pub confirm_prune_promo: bool,
     pub items: Vec<ResultItem>,
     pub selected: usize,
@@ -795,6 +797,7 @@ impl AppState {
             recall_expanded: false,
             scope: opts.initial_scope,
             mail_filter: MailFilterTab::All,
+            mail_filter_hitboxes: Vec::new(),
             confirm_prune_promo: false,
             items: Vec::new(),
             selected: 0,

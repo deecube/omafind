@@ -191,7 +191,19 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
             None => (false, String::new()),
         };
 
-        let snap = match send_ipc_request(&DaemonRequest::Status).await {
+        let (status_res, digest_res) = tokio::join!(
+            send_ipc_request(&DaemonRequest::Status),
+            send_ipc_request(&DaemonRequest::MailDigest {
+                since_days: 7,
+                limit: 3,
+            }),
+        );
+        let attention_digest = match digest_res {
+            Ok(DaemonResponse::MailDigest(d)) => Some(d),
+            _ => None,
+        };
+
+        let snap = match status_res {
             Ok(DaemonResponse::Status {
                 pid,
                 stats,
@@ -227,6 +239,7 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
                     has_cloud_key: has_cloud_key || env_cloud,
                     has_tavily_key: has_tavily_key || env_tavily,
                     ai_provider_label,
+                    attention_digest,
                 }
             }
             _ => {

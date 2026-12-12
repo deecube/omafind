@@ -953,7 +953,94 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         ]));
     }
 
-    // 2. Actionable Recent Conversations (instant resume via Alt+1..4).
+    // 2. Attention Now (high-signal digest highlights: pending replies, recent receipts, drafts).
+    if let Some(ref dig) = app.status.attention_digest {
+        let pending_drafts = app
+            .status
+            .stats
+            .as_ref()
+            .map(|s| s.pending_drafts_count)
+            .unwrap_or(0);
+        if !dig.awaiting_reply.is_empty() || !dig.recent_receipts.is_empty() || pending_drafts > 0 {
+            out.push(Line::raw(""));
+            out.push(Line::raw(""));
+            let hdr_right = "/digest  ·  /mail reply";
+            let hdr_gap = usable_w.saturating_sub(9 + hdr_right.chars().count()).max(2);
+            out.push(Line::from(vec![
+                Span::styled(
+                    "ATTENTION",
+                    Style::default()
+                        .fg(t.fg_dim)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".repeat(hdr_gap)),
+                Span::styled(hdr_right, Style::default().fg(t.border_muted)),
+            ]));
+
+            if let Some(first) = dig.awaiting_reply.first() {
+                let n = dig.awaiting_reply.len();
+                let (sender_name, _) = clean_sender_parts(&first.sender);
+                let age = if first.days_waiting <= 0 {
+                    "today".to_string()
+                } else {
+                    format!("{}d", first.days_waiting)
+                };
+                let summary = format!(
+                    "{n} awaiting reply · {sender_name} ({age}) — {}",
+                    first.subject.trim()
+                );
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.yellow)),
+                    Span::styled(
+                        "REPLY ",
+                        Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_line(&summary, usable_w.saturating_sub(9)),
+                        Style::default().fg(t.fg),
+                    ),
+                ]));
+            }
+            if let Some(r) = dig.recent_receipts.first() {
+                let n = dig.recent_receipts.len();
+                let (sender_name, _) = clean_sender_parts(&r.sender);
+                let summary = format!(
+                    "{n} receipt{} (7d) · {sender_name} — {}",
+                    if n == 1 { "" } else { "s" },
+                    r.subject.trim()
+                );
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.cyan)),
+                    Span::styled(
+                        "RCPTS ",
+                        Style::default().fg(t.cyan).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_line(&summary, usable_w.saturating_sub(9)),
+                        Style::default().fg(t.fg_dim),
+                    ),
+                ]));
+            }
+            if pending_drafts > 0 {
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.accent)),
+                    Span::styled(
+                        "DRAFT ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{pending_drafts} pending draft{} — review & send via /drafts",
+                            if pending_drafts == 1 { "" } else { "s" }
+                        ),
+                        Style::default().fg(t.fg_dim),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    // 3. Actionable Recent Conversations (instant resume via Alt+1..4).
     if !app.history_threads.is_empty() {
         out.push(Line::raw(""));
         out.push(Line::raw(""));
@@ -1060,6 +1147,7 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     )]));
 
     let grid = [
+        (("/digest", "High-signal mail digest"), ("/mail", "Mail triage & replies")),
         (("/images", "Local images & Sixel"), ("/protocols", "Composable TOML recipes")),
         (("/screen", "Capture active window"), ("/audit", "WhatsApp Command Centre")),
         (("/drafts", "Review & send drafts"), ("/agy", "Antigravity handoff (Ctrl+G)")),
@@ -5467,14 +5555,20 @@ fn draw_main_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     draw_preview_pane(frame, app, panes[2], false);
 }
 
-fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_recall: bool) {
-    let t = &app.theme;
+fn draw_results_list(
+    frame: &mut Frame<'_>,
+    app: &mut AppState,
+    area: Rect,
+    inline_recall: bool,
+) {
+    let t = app.theme;
     let bg = if inline_recall { t.bg_dark } else { t.bg };
     let sel_idx = if app.items.is_empty() {
         0
     } else {
         app.selected.min(app.items.len() - 1)
     };
+    app.mail_filter_hitboxes.clear();
 
     let list_area = if inline_recall {
         area
@@ -5502,10 +5596,11 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
             &right,
             3,
             2,
-            t,
+            &t,
             bg,
         );
         let mut f_spans = vec![Span::raw("   ")];
+        let mut cursor_x = rows[1].x + 3;
         for tab in MailFilterTab::ALL {
             let active = tab == app.mail_filter;
             let st = if active {
@@ -5516,8 +5611,21 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
             } else {
                 Style::default().fg(t.fg_dim)
             };
-            f_spans.push(Span::styled(format!(" {} ", tab.label()), st));
+            let pill = format!(" {} ", tab.label());
+            let pill_w = Span::raw(&pill).width() as u16;
+            app.mail_filter_hitboxes
+                .push((rows[1].y, cursor_x, cursor_x.saturating_add(pill_w), tab));
+            cursor_x = cursor_x.saturating_add(pill_w).saturating_add(1);
+            f_spans.push(Span::styled(pill, st));
             f_spans.push(Span::raw(" "));
+        }
+        let hint = "←→/Ctrl+B";
+        let hint_w = hint.chars().count() as u16;
+        if cursor_x + hint_w + 3 <= rows[1].x + rows[1].width {
+            let pad = (rows[1].x + rows[1].width)
+                .saturating_sub(cursor_x + hint_w + 2) as usize;
+            f_spans.push(Span::raw(" ".repeat(pad)));
+            f_spans.push(Span::styled(hint, Style::default().fg(t.border_muted)));
         }
         frame.render_widget(
             Paragraph::new(Line::from(f_spans)).style(Style::default().bg(bg)),
@@ -5546,7 +5654,7 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
             (true, Some(ms)) => format!("{ms}ms"),
             (true, None) => String::new(),
         };
-        draw_pane_micro_header(frame, rows[0], title, &detail, &right, 3, 2, t, bg);
+        draw_pane_micro_header(frame, rows[0], title, &detail, &right, 3, 2, &t, bg);
         rows[1]
     };
 
@@ -5556,7 +5664,7 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
             list_area,
             "No matching results",
             "Try another query, switch scope (Tab), or Esc for Chat.",
-            t,
+            &t,
             bg,
         );
         return;
@@ -5566,16 +5674,16 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
         let compact_rows: Vec<CompactNavRow> = app
             .items
             .iter()
-            .map(|item| build_compact_result_row(item, t))
+            .map(|item| build_compact_result_row(item, &t))
             .collect();
-        draw_compact_nav_list(frame, list_area, &compact_rows, sel_idx, t, bg);
+        draw_compact_nav_list(frame, list_area, &compact_rows, sel_idx, &t, bg);
     } else {
         let cards: Vec<NavCard> = app
             .items
             .iter()
-            .map(|item| build_detailed_result_card(item, t))
+            .map(|item| build_detailed_result_card(item, &t))
             .collect();
-        draw_nav_card_list(frame, list_area, &cards, sel_idx, t, bg);
+        draw_nav_card_list(frame, list_area, &cards, sel_idx, &t, bg);
     }
 }
 
@@ -6428,7 +6536,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             UiMode::Search => {
                 let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
-                    v.push(("Ctrl+B", "filter"));
+                    v.push(("←→/Ctrl+B", "filter"));
                     if app.mail_filter == MailFilterTab::Promo {
                         v.push(("Ctrl+X", "prune >90d"));
                     }
@@ -7460,5 +7568,46 @@ dest = "~/Documents/KIRAN/"
         assert!(m_dump.contains("Receipts"));
         assert!(m_dump.contains("CORE"));
         assert!(m_dump.contains("RCPT"));
+        assert_eq!(m_app.mail_filter_hitboxes.len(), 6);
+
+        // 13. Landing renders ATTENTION digest block when awaiting_reply or receipts are present.
+        let mut att_app = AppState::new(TuiLaunchOptions::default());
+        att_app.mode = UiMode::Chat;
+        att_app.status.loaded = true;
+        att_app.status.stats = Some(omafind_core::db::IndexStats {
+            document_count: 100,
+            email_count: 500,
+            email_personal_count: 80,
+            email_promo_count: 200,
+            whatsapp_count: 40,
+            ..Default::default()
+        });
+        att_app.status.attention_digest = Some(omafind_core::db::MailDigest {
+            since_days: 7,
+            generated_at: 1_796_900_000,
+            stats: omafind_core::db::MailTriageStats::default(),
+            awaiting_reply: vec![omafind_core::db::MailAwaitReplyItem {
+                thread_id: "t1".into(),
+                sender: "Kiran PAP <kiran@example.org>".into(),
+                subject: "Keytruda ICF Pending".into(),
+                sent_at: 1_796_800_000,
+                days_waiting: 2,
+                snippet: "Share form.".into(),
+                category: "personal".into(),
+            }],
+            recent_receipts: Vec::new(),
+            recent_personal: Vec::new(),
+            notable_newsletters: Vec::new(),
+        });
+        term.draw(|f| draw_ui(f, &mut att_app)).unwrap();
+        let a_buf = term.backend().buffer();
+        let a_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| a_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(a_dump.contains("ATTENTION"));
+        assert!(a_dump.contains("1 awaiting reply"));
+        assert!(a_dump.contains("Kiran PAP"));
+        assert!(a_dump.contains("/digest"));
     }
 }

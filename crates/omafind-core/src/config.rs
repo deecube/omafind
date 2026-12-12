@@ -314,11 +314,11 @@ pub enum PlannerMode {
 }
 
 fn default_fast_planner_model() -> String {
-    "Gemini 4 Hydrogen (Low)".to_string()
+    "gemini-4-neon-low".to_string()
 }
 
 fn default_fallback_planner_model() -> String {
-    "Gemini 4 Hydrogen (Medium)".to_string()
+    "claude-opus-5-5-low".to_string()
 }
 
 fn default_quota_cooldown_secs() -> u64 {
@@ -358,7 +358,7 @@ impl Default for PlannerConfig {
         Self {
             mode: PlannerMode::Adaptive,
             fast_model: default_fast_planner_model(),
-            model: "Gemini 4 Hydrogen (High)".to_string(),
+            model: "gemini-4-neon-high".to_string(),
             fallback_model: default_fallback_planner_model(),
             quota_cooldown_secs: default_quota_cooldown_secs(),
             timeout_secs: 45,

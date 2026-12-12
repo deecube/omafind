@@ -132,6 +132,9 @@ pub struct AgyPlannerWorker {
     fallback_session: AsyncMutex<Option<WarmAgySession>>,
     /// Primary models currently in quota cooldown (`model -> skip until`).
     exhausted_until: StdMutex<HashMap<String, Instant>>,
+    /// Account-compatible substitutes auto-discovered when `agy` rejects a model with
+    /// `Available models: ...` (e.g. switching Google accounts): `configured_model -> (override_model, expires_at)`.
+    account_overrides: StdMutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Default for AgyPlannerWorker {
@@ -147,6 +150,7 @@ impl AgyPlannerWorker {
             deep_session: AsyncMutex::new(None),
             fallback_session: AsyncMutex::new(None),
             exhausted_until: StdMutex::new(HashMap::new()),
+            account_overrides: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -175,6 +179,33 @@ impl AgyPlannerWorker {
     fn mark_exhausted(&self, model: &str, cooldown: Duration) {
         if let Ok(mut map) = self.exhausted_until.lock() {
             map.insert(model.to_string(), Instant::now() + cooldown);
+        }
+    }
+
+    fn active_override(&self, model: &str) -> Option<String> {
+        let mut map = self.account_overrides.lock().ok()?;
+        match map.get(model) {
+            Some((resolved, until)) if Instant::now() < *until => Some(resolved.clone()),
+            Some(_) => {
+                map.remove(model);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn set_override(&self, configured: &str, resolved: &str, ttl: Duration) {
+        if let Ok(mut map) = self.account_overrides.lock() {
+            map.insert(
+                configured.to_string(),
+                (resolved.to_string(), Instant::now() + ttl),
+            );
+        }
+    }
+
+    fn clear_override(&self, configured: &str) {
+        if let Ok(mut map) = self.account_overrides.lock() {
+            map.remove(configured);
         }
     }
 
@@ -230,6 +261,9 @@ impl AgyPlannerWorker {
         deep_plan: bool,
     ) -> (String, Option<(String, &'static str)>) {
         let primary = primary_model(cfg, deep_plan);
+        if let Some(alt) = self.active_override(primary) {
+            return (alt, Some((primary.to_string(), "unavailable")));
+        }
         let fallback = cfg.fallback_model.trim();
         if !fallback.is_empty() && fallback != primary && self.is_in_cooldown(primary) {
             return (fallback.to_string(), Some((primary.to_string(), "cooldown")));
@@ -238,7 +272,7 @@ impl AgyPlannerWorker {
     }
 
     /// Executes a single zero-PII planning turn: primary model first (fast or deep), then the
-    /// configured secondary cloud model on provider-level failure (quota, rate-limit, outage).
+    /// configured secondary cloud model or account-available substitute on provider-level failure.
     /// Returns `(raw_response, used_model, fallback)`.
     pub async fn run_blind_plan(
         &self,
@@ -259,6 +293,30 @@ impl AgyPlannerWorker {
         } else {
             &self.fast_session
         };
+
+        // If this account previously mapped `primary` to an available model, reuse it cleanly;
+        // if that cached model fails (e.g. account switched again), clear and fall through to normal probe.
+        if let Some(alt) = self.active_override(primary) {
+            match self
+                .run_on_slot(&self.fallback_session, &agy_bin, &alt, cfg, blind_prompt)
+                .await
+            {
+                Ok(resp) => {
+                    return Ok((
+                        resp,
+                        alt.clone(),
+                        Some(PlannerFallback {
+                            from_model: primary.to_string(),
+                            kind: "unavailable",
+                            detail: format!("{primary} mapped to {alt}"),
+                        }),
+                    ));
+                }
+                Err(_) => {
+                    self.clear_override(primary);
+                }
+            }
+        }
 
         // Skip a primary that recently reported quota exhaustion (no wasted round-trip).
         if has_fallback && self.is_in_cooldown(primary) {
@@ -285,29 +343,79 @@ impl AgyPlannerWorker {
         let PlanTurnError::Provider(ref msg) = primary_err else {
             return Err(primary_err.message().to_string());
         };
-        if !has_fallback {
-            return Err(msg.clone());
-        }
-        // Classify on the error text with the model slug removed so a model name can never
-        // masquerade as a quota keyword.
+
+        let available_from_primary = parse_available_models_from_agy_error(msg);
+        let fallback_is_possible = has_fallback
+            && (available_from_primary.is_empty()
+                || model_in_available_list(fallback, &available_from_primary));
+
         let quota = is_quota_error(&msg.replace(primary, ""));
         if quota {
             self.mark_exhausted(primary, Duration::from_secs(cfg.quota_cooldown_secs.max(60)));
         }
-        let detail: String = msg.chars().take(160).collect();
-        let info = PlannerFallback {
-            from_model: primary.to_string(),
-            kind: if quota { "quota" } else { "unavailable" },
-            detail: detail.clone(),
-        };
-        eprintln!(
-            "[omafind-d] agy planner primary {primary} failed ({}: {detail}); retrying blind plan on {fallback}",
-            info.kind
-        );
-        self.run_on_slot(&self.fallback_session, &agy_bin, fallback, cfg, blind_prompt)
-            .await
-            .map(|resp| (resp, fallback.to_string(), Some(info)))
-            .map_err(|e| format!("primary {primary} failed ({msg}); fallback {fallback} failed: {}", e.message()))
+
+        let mut last_err = msg.clone();
+        if fallback_is_possible {
+            let detail: String = msg.chars().take(160).collect();
+            let info = PlannerFallback {
+                from_model: primary.to_string(),
+                kind: if quota { "quota" } else { "unavailable" },
+                detail: detail.clone(),
+            };
+            eprintln!(
+                "[omafind-d] agy planner primary {primary} failed ({}: {detail}); retrying blind plan on {fallback}",
+                info.kind
+            );
+            match self
+                .run_on_slot(&self.fallback_session, &agy_bin, fallback, cfg, blind_prompt)
+                .await
+            {
+                Ok(resp) => return Ok((resp, fallback.to_string(), Some(info))),
+                Err(fb_err) => {
+                    last_err = fb_err.message().to_string();
+                }
+            }
+        }
+
+        // Last cloud resort before local Ollama: if `agy` told us the current account's
+        // `Available models:` list (e.g. logged into another Google account without Neon/Opus),
+        // dynamically pick the closest effort-matched model and cache it temporarily.
+        let mut available = parse_available_models_from_agy_error(&last_err);
+        if available.is_empty() {
+            available = available_from_primary;
+        }
+        if let Some(alt) = pick_compatible_model(&available, deep_plan, &[primary, fallback]) {
+            let detail: String = msg.chars().take(160).collect();
+            eprintln!(
+                "[omafind-d] agy planner auto-adapted {primary} -> {alt} from account Available models"
+            );
+            match self
+                .run_on_slot(&self.fallback_session, &agy_bin, &alt, cfg, blind_prompt)
+                .await
+            {
+                Ok(resp) => {
+                    self.set_override(
+                        primary,
+                        &alt,
+                        Duration::from_secs(cfg.quota_cooldown_secs.clamp(300, 1800)),
+                    );
+                    return Ok((
+                        resp,
+                        alt,
+                        Some(PlannerFallback {
+                            from_model: primary.to_string(),
+                            kind: "unavailable",
+                            detail,
+                        }),
+                    ));
+                }
+                Err(alt_err) => {
+                    last_err = alt_err.message().to_string();
+                }
+            }
+        }
+
+        Err(format!("primary {primary} failed ({msg}); recovery failed: {last_err}"))
     }
 
     async fn run_on_slot(
@@ -382,6 +490,73 @@ fn primary_model(cfg: &PlannerConfig, deep_plan: bool) -> &str {
     } else {
         fm
     }
+}
+
+fn parse_available_models_from_agy_error(err: &str) -> Vec<String> {
+    let mut collecting = false;
+    let mut out = Vec::new();
+    for line in err.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("Available models:") {
+            collecting = true;
+            if !after.trim().is_empty() {
+                out.push(after.trim().to_string());
+            }
+            continue;
+        }
+        if collecting {
+            if trimmed.is_empty() {
+                break;
+            }
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn model_in_available_list(model: &str, available: &[String]) -> bool {
+    let want = model.trim().to_ascii_lowercase();
+    let want_norm = want.replace(['(', ')', '-', ' '], "");
+    available.iter().any(|cand| {
+        let c = cand.trim().to_ascii_lowercase();
+        c == want || c.replace(['(', ')', '-', ' '], "") == want_norm
+    })
+}
+
+fn pick_compatible_model(
+    available: &[String],
+    deep_plan: bool,
+    exclude: &[&str],
+) -> Option<String> {
+    let candidates: Vec<&String> = available
+        .iter()
+        .filter(|m| {
+            let ml = m.trim().to_ascii_lowercase();
+            !ml.is_empty() && !exclude.iter().any(|ex| ex.trim().eq_ignore_ascii_case(&ml))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let effort_tiers: &[&str] = if deep_plan {
+        &["(high)", "high", "(medium)", "medium", "(xhigh)", "xhigh"]
+    } else {
+        &["(low)", "low", "(medium)", "medium", "flash", "fast"]
+    };
+    for &tier in effort_tiers {
+        if let Some(hit) = candidates
+            .iter()
+            .find(|m| {
+                let l = m.to_ascii_lowercase();
+                l.contains(tier) && l.contains("gemini")
+            })
+            .or_else(|| candidates.iter().find(|m| m.to_ascii_lowercase().contains(tier)))
+        {
+            return Some((*hit).clone());
+        }
+    }
+    candidates.first().map(|m| (*m).clone())
 }
 
 fn spawn_warm_session(agy_bin: &PathBuf, model: &str) -> Result<WarmAgySession, String> {
@@ -712,20 +887,17 @@ mod tests {
         let w = AgyPlannerWorker::new();
         let cfg = PlannerConfig::default();
         let (m, fb) = w.predicted_route(&cfg, false);
-        assert_eq!(m, "Gemini 4 Hydrogen (Low)");
+        assert_eq!(m, "gemini-4-neon-low");
         assert!(fb.is_none());
 
-        w.mark_exhausted("Gemini 4 Hydrogen (Low)", Duration::from_secs(60));
+        w.mark_exhausted("gemini-4-neon-low", Duration::from_secs(60));
         let (m, fb) = w.predicted_route(&cfg, false);
-        assert_eq!(m, "Gemini 4 Hydrogen (Medium)");
-        assert_eq!(
-            fb,
-            Some(("Gemini 4 Hydrogen (Low)".to_string(), "cooldown"))
-        );
+        assert_eq!(m, "claude-opus-5-5-low");
+        assert_eq!(fb, Some(("gemini-4-neon-low".to_string(), "cooldown")));
 
         // Deep planning uses its own primary, unaffected by the fast model's cooldown.
         let (m, fb) = w.predicted_route(&cfg, true);
-        assert_eq!(m, "Gemini 4 Hydrogen (High)");
+        assert_eq!(m, "gemini-4-neon-high");
         assert!(fb.is_none());
 
         // Disabled fallback never reroutes.
@@ -733,6 +905,28 @@ mod tests {
             fallback_model: String::new(),
             ..PlannerConfig::default()
         };
-        assert_eq!(w.predicted_route(&off, false).0, "Gemini 4 Hydrogen (Low)");
+        assert_eq!(w.predicted_route(&off, false).0, "gemini-4-neon-low");
+    }
+
+    #[test]
+    fn parses_available_models_and_adapts_effort_tier_on_account_mismatch() {
+        let err = r#"agy planner returned status=ERROR: invalid model selection (--model "gemini-4-neon-low" --effort ""): model gemini-4-neon-low is not recognized
+Available models:
+  Gemini 4 Hydrogen (High)
+  Gemini 4 Hydrogen (XHigh)
+  Gemini 4 Hydrogen (Medium)
+  Gemini 4 Hydrogen (Low)"#;
+        let models = parse_available_models_from_agy_error(err);
+        assert_eq!(models.len(), 4);
+        assert_eq!(
+            pick_compatible_model(&models, false, &["gemini-4-neon-low"]),
+            Some("Gemini 4 Hydrogen (Low)".to_string())
+        );
+        assert_eq!(
+            pick_compatible_model(&models, true, &["gemini-4-neon-high"]),
+            Some("Gemini 4 Hydrogen (High)".to_string())
+        );
+        assert!(!model_in_available_list("claude-opus-5-5-low", &models));
+        assert!(model_in_available_list("Gemini 4 Hydrogen (Low)", &models));
     }
 }
