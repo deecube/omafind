@@ -1594,6 +1594,7 @@ fn append_turn_lines(
         append_turn_image_cards(out, slots, &turn.images, t, width, use_sixel, font_size);
     }
 
+    let vis_answer = turn.visible_answer();
     if let Some(ref err) = turn.error {
         for l in err.lines() {
             out.push(Line::from(vec![
@@ -1601,7 +1602,7 @@ fn append_turn_lines(
                 Span::styled(l.to_string(), Style::default().fg(t.red)),
             ]));
         }
-    } else if turn.streaming && turn.answer.is_empty() {
+    } else if turn.streaming && vis_answer.trim().is_empty() {
         if !has_running_step {
             let label = if turn.model_label.is_empty() {
                 "Thinking".to_string()
@@ -1618,8 +1619,18 @@ fn append_turn_lines(
             ));
             out.push(Line::from(spans));
         }
-    } else if !turn.answer.trim().is_empty() {
-        render_markdown_lines(out, &turn.answer, t, width);
+    } else if !vis_answer.trim().is_empty() {
+        let start_len = out.len();
+        render_markdown_lines_with_mode(out, vis_answer, t, width, turn.streaming);
+        if turn.streaming && !turn.is_system_note && out.len() > start_len {
+            if let Some(last_line) = out[start_len..].iter_mut().rfind(|l| l.width() > 0) {
+                if last_line.width() < width {
+                    last_line
+                        .spans
+                        .push(Span::styled("▍", Style::default().fg(t.accent)));
+                }
+            }
+        }
     }
 
     // Structured inline Draft Card (Email or WhatsApp).
@@ -1801,7 +1812,7 @@ fn append_turn_lines(
 
     // Quiet single-line metadata footer below the answer: step count, elapsed time, and the
     // collapsed `▸ N sources` pill. (Route/model labels live in the top-right chips & Plan card.)
-    if !turn.streaming || !turn.answer.is_empty() {
+    if !turn.streaming || !vis_answer.trim().is_empty() {
         let mut meta = vec![Span::styled("✦", Style::default().fg(t.border_muted))];
         // Privacy route tag only (`local` / `hybrid` / `cloud` / `web`), without engine details.
         let route_tag = turn
@@ -1848,7 +1859,7 @@ fn append_turn_lines(
                 Style::default().fg(t.fg_dim),
             ));
         }
-        if total_sources > 0 {
+        if !turn.streaming && total_sources > 0 {
             meta.push(Span::raw("  "));
             let arrow = if show_sources { "▾" } else { "▸" };
             let src_label = format!(
@@ -2285,13 +2296,155 @@ fn render_markdown_lines(
     t: &ThemePalette,
     width: usize,
 ) {
+    render_markdown_lines_with_mode(out, text, t, width, false);
+}
+
+fn trim_streaming_dangling_tail(text: &str) -> &str {
+    let last_nl = text.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let tail = &text[last_nl..];
+    let trim = tail.trim_start();
+    if matches!(
+        trim,
+        "#" | "##" | "###" | "####" | "-" | "*" | "`" | "``" | "```" | "**" | "_"
+    ) {
+        &text[..last_nl]
+    } else {
+        text
+    }
+}
+
+fn parse_md_table_row(line: &str) -> Vec<String> {
+    let mut s = line.trim();
+    if let Some(rest) = s.strip_prefix('|') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('|') {
+        s = rest;
+    }
+    s.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let t = line.trim();
+    if !t.starts_with('|') || !t.contains('-') {
+        return false;
+    }
+    let cells = parse_md_table_row(t);
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+}
+
+fn render_markdown_table(
+    out: &mut Vec<Line<'_>>,
+    rows: &[&str],
+    t: &ThemePalette,
+    width: usize,
+) {
+    let header = parse_md_table_row(rows[0]);
+    let body: Vec<Vec<String>> = rows[2..].iter().map(|r| parse_md_table_row(r)).collect();
+    let ncols = header
+        .len()
+        .max(body.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let mut col_w = vec![3usize; ncols];
+    for (ci, cell) in header.iter().enumerate() {
+        col_w[ci] = col_w[ci].max(cell.chars().count());
+    }
+    for row in &body {
+        for (ci, cell) in row.iter().enumerate() {
+            col_w[ci] = col_w[ci].max(cell.chars().count());
+        }
+    }
+    let sep_budget = ncols.saturating_sub(1) * 3;
+    let avail = width.saturating_sub(sep_budget).max(ncols * 4);
+    let sum_w: usize = col_w.iter().sum();
+    if sum_w > avail {
+        let mut remaining = avail;
+        for (i, w) in col_w.iter_mut().enumerate() {
+            let scaled = if i + 1 == ncols {
+                remaining.max(4)
+            } else {
+                ((*w * avail) / sum_w.max(1)).clamp(4, remaining.saturating_sub((ncols - i - 1) * 4))
+            };
+            *w = scaled;
+            remaining = remaining.saturating_sub(scaled);
+        }
+    }
+
+    let push_table_row = |out: &mut Vec<Line<'_>>, cells: &[String], is_hdr: bool| {
+        let wrapped_cols: Vec<Vec<String>> = (0..ncols)
+            .map(|ci| {
+                let raw = cells.get(ci).map(String::as_str).unwrap_or("");
+                if raw.is_empty() {
+                    vec![String::new()]
+                } else {
+                    wrap_words(raw, col_w[ci])
+                }
+            })
+            .collect();
+        let row_h = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+        let cell_style = if is_hdr {
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg)
+        };
+        let sep_style = Style::default().fg(t.border_muted);
+        for sub_r in 0..row_h {
+            let mut spans = Vec::with_capacity(ncols * 2);
+            for (ci, lines) in wrapped_cols.iter().enumerate() {
+                if ci > 0 {
+                    spans.push(Span::styled(" │ ", sep_style));
+                }
+                let text = lines.get(sub_r).map(String::as_str).unwrap_or("");
+                let pad = col_w[ci].saturating_sub(text.chars().count());
+                spans.push(Span::styled(format!("{text}{}", " ".repeat(pad)), cell_style));
+            }
+            out.push(Line::from(spans));
+        }
+    };
+
+    push_table_row(out, &header, true);
+    let mut div = String::new();
+    for (ci, w) in col_w.iter().enumerate() {
+        if ci > 0 {
+            div.push_str("─┼─");
+        }
+        div.push_str(&"─".repeat(*w));
+    }
+    out.push(Line::styled(div, Style::default().fg(t.border_muted)));
+    for r in &body {
+        push_table_row(out, r, false);
+    }
+}
+
+fn render_markdown_lines_with_mode(
+    out: &mut Vec<Line<'_>>,
+    text: &str,
+    t: &ThemePalette,
+    width: usize,
+    streaming: bool,
+) {
+    let source = if streaming {
+        trim_streaming_dangling_tail(text)
+    } else {
+        text
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    let last_idx = lines.len().saturating_sub(1);
     let mut in_code = false;
     let mut code_fence_len = 0usize;
     let mut code_lang = String::new();
     let mut code_fence_indent = 0usize;
     let mut code_lines: Vec<String> = Vec::new();
 
-    for (idx, raw) in text.lines().enumerate() {
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let raw = lines[idx];
+        let is_tail = streaming && idx == last_idx;
         let trimmed_start = raw.trim_start();
         let fence_ticks = trimmed_start.bytes().take_while(|&b| b == b'`').count();
         if fence_ticks >= 3 {
@@ -2302,6 +2455,7 @@ fn render_markdown_lines(
                 code_lang = after_fence.trim().to_string();
                 code_fence_indent = raw.len() - trimmed_start.len();
                 code_lines.clear();
+                idx += 1;
                 continue;
             } else if fence_ticks >= code_fence_len && after_fence.trim().is_empty() {
                 crate::code_render::render_code_block(out, &code_lang, &code_lines, t, width);
@@ -2309,6 +2463,7 @@ fn render_markdown_lines(
                 code_fence_len = 0;
                 code_lang.clear();
                 code_lines.clear();
+                idx += 1;
                 continue;
             }
         }
@@ -2321,6 +2476,24 @@ fn render_markdown_lines(
                 raw.to_string()
             };
             code_lines.push(line);
+            idx += 1;
+            continue;
+        }
+        if trimmed_start.starts_with('|')
+            && trimmed_start.matches('|').count() >= 2
+            && lines.get(idx + 1).is_some_and(|n| is_md_table_separator(n))
+        {
+            let mut end = idx + 2;
+            while end < lines.len() {
+                let nt = lines[end].trim_start();
+                if nt.starts_with('|') && nt.matches('|').count() >= 2 {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            render_markdown_table(out, &lines[idx..end], t, width);
+            idx = end;
             continue;
         }
         if trimmed_start == "---" || trimmed_start == "***" {
@@ -2332,15 +2505,16 @@ fn render_markdown_lines(
             if idx > 0 && out.last().is_some_and(|l| l.width() > 0) {
                 out.push(Line::raw(""));
             }
-            let heading_spans: Vec<Span<'static>> = parse_inline_markdown(h, t)
-                .into_iter()
-                .map(|sp| {
-                    Span::styled(
-                        sp.content,
-                        sp.style.fg(t.fg_bright).add_modifier(Modifier::BOLD),
-                    )
-                })
-                .collect();
+            let heading_spans: Vec<Span<'static>> =
+                parse_inline_markdown(h, t, is_tail)
+                    .into_iter()
+                    .map(|sp| {
+                        Span::styled(
+                            sp.content,
+                            sp.style.fg(t.fg_bright).add_modifier(Modifier::BOLD),
+                        )
+                    })
+                    .collect();
             push_prewrapped_spans(out, heading_spans, width, 0);
         } else if trimmed_start == ">" || trimmed_start.starts_with("> ") {
             let quote = trimmed_start.strip_prefix("> ").unwrap_or("");
@@ -2352,10 +2526,11 @@ fn render_markdown_lines(
                     Span::styled("▎ ", Style::default().fg(t.border_muted)),
                 ]));
             } else {
-                let q_spans: Vec<Span<'static>> = parse_inline_markdown(quote, t)
-                    .into_iter()
-                    .map(|sp| Span::styled(sp.content, sp.style.fg(t.fg_dim)))
-                    .collect();
+                let q_spans: Vec<Span<'static>> =
+                    parse_inline_markdown(quote, t, is_tail)
+                        .into_iter()
+                        .map(|sp| Span::styled(sp.content, sp.style.fg(t.fg_dim)))
+                        .collect();
                 for row in
                     wrap_inline_spans_words(q_spans, width.saturating_sub(prefix_w).max(10), 0)
                 {
@@ -2375,7 +2550,6 @@ fn render_markdown_lines(
         {
             let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
             let pad = " ".repeat(indent_spaces);
-            // Normalize `- 1. Foo` double-bulleted numbered items cleanly to `1. Foo`.
             if let Some((num_prefix, rest)) = parse_numbered_list_item(item.trim_start()) {
                 let bullet = format!("{num_prefix} ");
                 let hang = indent_spaces + bullet.len();
@@ -2383,14 +2557,14 @@ fn render_markdown_lines(
                     Span::raw(pad),
                     Span::styled(bullet, Style::default().fg(t.accent)),
                 ];
-                spans.extend(parse_inline_markdown(rest, t));
+                spans.extend(parse_inline_markdown(rest, t, is_tail));
                 push_prewrapped_spans(out, spans, width, hang);
             } else {
                 let mut spans = vec![
                     Span::raw(pad),
                     Span::styled("• ", Style::default().fg(t.accent)),
                 ];
-                spans.extend(parse_inline_markdown(item, t));
+                spans.extend(parse_inline_markdown(item.trim_start(), t, is_tail));
                 push_prewrapped_spans(out, spans, width, indent_spaces + 2);
             }
         } else if let Some((num_prefix, rest)) = parse_numbered_list_item(trimmed_start) {
@@ -2402,19 +2576,25 @@ fn render_markdown_lines(
                 Span::raw(pad),
                 Span::styled(bullet, Style::default().fg(t.accent)),
             ];
-            spans.extend(parse_inline_markdown(rest, t));
+            spans.extend(parse_inline_markdown(rest, t, is_tail));
             push_prewrapped_spans(out, spans, width, hang);
         } else {
-            // Avoid double blank lines right after a code block's trailing spacer.
             if trimmed_start.is_empty() && out.last().is_some_and(|l| l.width() == 0) {
+                idx += 1;
                 continue;
             }
             if trimmed_start.is_empty() {
                 out.push(Line::raw(""));
             } else {
-                push_prewrapped_spans(out, parse_inline_markdown(raw, t), width, 0);
+                push_prewrapped_spans(
+                    out,
+                    parse_inline_markdown(raw, t, is_tail),
+                    width,
+                    0,
+                );
             }
         }
+        idx += 1;
     }
 
     // Flush live unclosed code blocks cleanly while tokens are still streaming.
@@ -2505,7 +2685,47 @@ fn parse_numbered_list_item(s: &str) -> Option<(&str, &str)> {
     Some((&s[..=dot], &s[dot + 2..]))
 }
 
-fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
+fn is_citation_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 5 {
+        return false;
+    }
+    let letters = bytes.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    if !(1..=2).contains(&letters) || letters == bytes.len() {
+        return false;
+    }
+    let suffix = &tok[letters..];
+    suffix == "N" || suffix.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn find_next_citation(s: &str) -> Option<(usize, usize)> {
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find('[') {
+        let open = from + rel;
+        let prev_ok = open == 0
+            || s[..open]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric());
+        if prev_ok {
+            if let Some(close_rel) = s[open + 1..].find(']').filter(|&c| (2..=5).contains(&c)) {
+                let inner = &s[open + 1..open + 1 + close_rel];
+                let after = &s[open + 2 + close_rel..];
+                if !after.starts_with('(') && is_citation_token(inner) {
+                    return Some((open, close_rel + 2));
+                }
+            }
+        }
+        from = open + 1;
+    }
+    None
+}
+
+fn parse_inline_markdown(
+    line: &str,
+    t: &ThemePalette,
+    provisional_unclosed: bool,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = line;
     while !rest.is_empty() {
@@ -2529,10 +2749,16 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                 prev_ok && next_ok
             })
             .map(|(i, _)| i);
+        let next_cite = find_next_citation(rest);
 
         // Pick whichever inline marker comes earliest in `rest`.
         let mut earliest: Option<(usize, u8)> = None;
-        for (pos, kind) in [(next_bold, 0u8), (next_code, 1u8), (next_italic, 2u8)] {
+        for (pos, kind) in [
+            (next_bold, 0u8),
+            (next_code, 1u8),
+            (next_italic, 2u8),
+            (next_cite.map(|(p, _)| p), 3u8),
+        ] {
             if let Some(p) = pos {
                 if earliest.is_none_or(|(ep, _)| p < ep) {
                     earliest = Some((p, kind));
@@ -2554,6 +2780,16 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                             .add_modifier(Modifier::BOLD),
                     ));
                     rest = &after[end + 2..];
+                } else if provisional_unclosed {
+                    if !after.is_empty() {
+                        spans.push(Span::styled(
+                            after.to_string(),
+                            Style::default()
+                                .fg(t.fg_bright)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    break;
                 } else {
                     spans.push(Span::styled(rest[b..].to_string(), Style::default().fg(t.fg)));
                     break;
@@ -2572,6 +2808,15 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                         Style::default().fg(t.accent).bg(t.bg_dark),
                     ));
                     rest = &after[end + tick_len..];
+                } else if provisional_unclosed {
+                    let body = after.trim_start();
+                    if !body.is_empty() {
+                        spans.push(Span::styled(
+                            body.to_string(),
+                            Style::default().fg(t.accent).bg(t.bg_dark),
+                        ));
+                    }
+                    break;
                 } else {
                     spans.push(Span::styled(rest[c..].to_string(), Style::default().fg(t.fg)));
                     break;
@@ -2602,6 +2847,16 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                             .add_modifier(Modifier::ITALIC),
                     ));
                     rest = &after[end + 1..];
+                } else if provisional_unclosed {
+                    if !after.is_empty() {
+                        spans.push(Span::styled(
+                            after.to_string(),
+                            Style::default()
+                                .fg(t.fg_dim)
+                                .add_modifier(Modifier::ITALIC),
+                        ));
+                    }
+                    break;
                 } else {
                     spans.push(Span::styled(
                         rest[it..it + 1].to_string(),
@@ -2609,6 +2864,17 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                     ));
                     rest = &rest[it + 1..];
                 }
+            }
+            Some((cp, 3)) => {
+                let len = next_cite.map(|(_, l)| l).unwrap_or(0);
+                if cp > 0 {
+                    spans.push(Span::styled(rest[..cp].to_string(), Style::default().fg(t.fg)));
+                }
+                spans.push(Span::styled(
+                    rest[cp..cp + len].to_string(),
+                    Style::default().fg(t.cyan),
+                ));
+                rest = &rest[cp + len..];
             }
             _ => {
                 spans.push(Span::styled(rest.to_string(), Style::default().fg(t.fg)));
@@ -8588,5 +8854,30 @@ dest = "~/Documents/KIRAN/"
             right_half.iter().any(|l| l.contains("│           ") && l.contains("draft email")),
             "expected hanging indent under Summary column:\n{p_dump}"
         );
+
+        // 16. Streaming markdown suppresses raw unclosed `**`, shows slim live caret `▍`,
+        // renders pipe tables cleanly, and highlights inline citations like [M1].
+        let mut s_stream = AppState::new(TuiLaunchOptions::default());
+        s_stream.mode = UiMode::Chat;
+        let mut st_turn = ChatTurn::pending(1, "compare local models".into());
+        st_turn.route_label = "local".into();
+        st_turn.answer = concat!(
+            "| Model | Latency |\n",
+            "|---|---|\n",
+            "| qwen3.5:2b | Fast |\n\n",
+            "- Evidence from [M1] and **Clone"
+        )
+        .into();
+        st_turn.revealed_bytes = st_turn.answer.len();
+        s_stream.turns.push(st_turn);
+        term.draw(|f| draw_ui(f, &mut s_stream)).unwrap();
+        let st_buf = term.backend().buffer();
+        let st_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| st_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(st_dump.contains("─┼─"), "expected formatted markdown table divider:\n{st_dump}");
+        assert!(st_dump.contains("• Evidence from [M1] and Clone▍"), "expected provisional bold + live caret without raw `**`:\n{st_dump}");
+        assert!(!st_dump.contains("**Clone"), "raw unclosed bold marker must not flash during streaming:\n{st_dump}");
     }
 }

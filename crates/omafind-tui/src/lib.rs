@@ -139,7 +139,7 @@ where
             if initial_paint_pending {
                 continue;
             }
-            if is_tok && last_draw_at.elapsed() < Duration::from_millis(25) {
+            if is_tok {
                 token_redraw_pending = true;
             } else {
                 needs_redraw = true;
@@ -188,10 +188,30 @@ where
             }
         }
 
-        if !initial_paint_pending
-            && token_redraw_pending
-            && last_draw_at.elapsed() >= Duration::from_millis(25)
-        {
+        const STREAM_FRAME_MS: u64 = 16;
+        const SPINNER_FRAME_MS: u64 = 55;
+        let is_streaming = app.is_ai_streaming();
+        let has_unrevealed = app
+            .turns
+            .last()
+            .is_some_and(state::ChatTurn::has_unrevealed_text);
+
+        if !initial_paint_pending && is_streaming {
+            let since_draw = last_draw_at.elapsed();
+            if (has_unrevealed || token_redraw_pending)
+                && since_draw >= Duration::from_millis(STREAM_FRAME_MS)
+            {
+                if let Some(turn) = app.turns.last_mut() {
+                    turn.advance_reveal(since_draw.as_millis() as u64);
+                }
+                needs_redraw = true;
+                token_redraw_pending = false;
+            } else if !has_unrevealed
+                && last_anim_tick.elapsed() >= Duration::from_millis(SPINNER_FRAME_MS)
+            {
+                needs_redraw = true;
+            }
+        } else if !initial_paint_pending && token_redraw_pending {
             needs_redraw = true;
             token_redraw_pending = false;
         }
@@ -235,15 +255,7 @@ where
             }
         }
 
-        // Silky 65ms (~15 FPS) animation cadence ONLY while actively streaming (wrapped in
-        // DEC Mode 2026 synchronized output for zero flicker) — 0 idle redraws.
-        if !initial_paint_pending
-            && app.is_ai_streaming()
-            && last_anim_tick.elapsed() >= Duration::from_millis(65)
-        {
-            needs_redraw = true;
-        }
-
+        // Advance poll pacing only while streaming (60 FPS text glide / ~18 FPS spinner) — 0 idle redraws.
         let poll_ms = if needs_redraw {
             0
         } else if initial_paint_pending {
@@ -251,16 +263,22 @@ where
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .min(5) as u64
-        } else if token_redraw_pending {
-            Duration::from_millis(25)
+        } else if has_unrevealed || token_redraw_pending {
+            Duration::from_millis(STREAM_FRAME_MS)
                 .saturating_sub(last_draw_at.elapsed())
-                .as_millis() as u64
+                .as_millis()
+                .max(1) as u64
         } else if app.search_in_flight
             || app.preview_task.as_ref().is_some_and(|h| !h.is_finished())
             || !app.pending_sixel_keys.is_empty()
         {
             6
-        } else if app.is_ai_streaming() || app.search_dirty_at.is_some() {
+        } else if is_streaming {
+            Duration::from_millis(SPINNER_FRAME_MS)
+                .saturating_sub(last_anim_tick.elapsed())
+                .as_millis()
+                .clamp(1, u128::from(STREAM_FRAME_MS)) as u64
+        } else if app.search_dirty_at.is_some() {
             16
         } else {
             60
@@ -752,6 +770,7 @@ fn apply_worker_event(
                     if created_draft.is_some() || turn.answer.contains("<omafind_draft>") {
                         turn.answer = omafind_core::ai::strip_inline_draft(&turn.answer);
                     }
+                    turn.revealed_bytes = turn.answer.len();
                     if created_draft.is_some() {
                         turn.created_draft = created_draft;
                     }
@@ -766,6 +785,7 @@ fn apply_worker_event(
             if gen == app.ai_gen {
                 if let Some(turn) = find_turn_mut(app, gen) {
                     turn.streaming = false;
+                    turn.revealed_bytes = turn.answer.len();
                     turn.error = Some(message);
                 }
             }
@@ -970,6 +990,7 @@ fn apply_worker_event(
                 tool_steps: Vec::new(),
                 plan: None,
                 answer: digest.format_markdown(),
+                revealed_bytes: usize::MAX,
                 local_sources,
                 web_sources: Vec::new(),
                 images: Vec::new(),

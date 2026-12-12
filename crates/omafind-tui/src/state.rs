@@ -427,6 +427,7 @@ pub struct ChatTurn {
     /// Live DAG execution plan card (populated when the blind cloud/local planner runs).
     pub plan: Option<PlanSnapshot>,
     pub answer: String,
+    pub revealed_bytes: usize,
     pub local_sources: Vec<omafind_core::sources::SourceRef>,
     pub web_sources: Vec<WebSource>,
     pub images: Vec<ChatTurnImage>,
@@ -440,6 +441,43 @@ pub struct ChatTurn {
 impl ChatTurn {
     pub fn invalidate_cache(&self) {
         *self.rendered_cache.borrow_mut() = None;
+    }
+
+    /// Returns the currently visible slice of `answer` cleanly on a UTF-8 char boundary,
+    /// hiding any incomplete trailing `<omafind_draft` tag while streaming.
+    pub fn visible_answer(&self) -> &str {
+        if !self.streaming || self.revealed_bytes >= self.answer.len() {
+            return &self.answer;
+        }
+        let mut end = self.revealed_bytes.min(self.answer.len());
+        while end > 0 && !self.answer.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(draft_start) = self.answer[..end].find("<omafind_draft") {
+            end = draft_start;
+        }
+        &self.answer[..end]
+    }
+
+    pub fn has_unrevealed_text(&self) -> bool {
+        self.streaming && self.revealed_bytes < self.answer.len()
+    }
+
+    /// Advances smooth sub-token streaming reveal proportionally to buffered backlog and frame delta.
+    pub fn advance_reveal(&mut self, dt_ms: u64) -> bool {
+        if !self.streaming || self.revealed_bytes >= self.answer.len() {
+            return false;
+        }
+        let backlog = self.answer.len() - self.revealed_bytes;
+        let scale = (dt_ms.clamp(4, 32) as f64) / 16.0;
+        let base_step = ((backlog as f64) / 4.2).ceil().max(1.0);
+        let step = (base_step * scale).round().max(1.0) as usize;
+        let mut next = (self.revealed_bytes + step).min(self.answer.len());
+        while next < self.answer.len() && !self.answer.is_char_boundary(next) {
+            next += 1;
+        }
+        self.revealed_bytes = next;
+        true
     }
 
     /// Unified, ordered, actionable source list for this turn's Sources drawer: local documents
@@ -491,6 +529,7 @@ impl ChatTurn {
             tool_steps: Vec::new(),
             plan: None,
             answer: String::new(),
+            revealed_bytes: 0,
             local_sources: Vec::new(),
             web_sources: Vec::new(),
             images: Vec::new(),
@@ -513,6 +552,7 @@ impl ChatTurn {
             tool_steps: Vec::new(),
             plan: None,
             answer: body.into(),
+            revealed_bytes: usize::MAX,
             local_sources: Vec::new(),
             web_sources: Vec::new(),
             images: Vec::new(),
@@ -1060,6 +1100,7 @@ impl AppState {
                     p
                 }),
                 answer: pt.answer.clone(),
+                revealed_bytes: pt.answer.len(),
                 local_sources: pt.local_sources.clone(),
                 web_sources: pt.web_sources.clone(),
                 images: pt
