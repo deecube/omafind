@@ -162,6 +162,7 @@ cargo_build_fast() {
 }
 
 check_runtime_deps() {
+  local dry_run="${1:-false}"
   local missing_sys=()
   for bin in pdftotext tesseract slurp grim wl-paste; do
     if ! command -v "$bin" >/dev/null 2>&1; then
@@ -176,11 +177,19 @@ check_runtime_deps() {
   done
   if ((${#missing_sys[@]} > 0)); then
     log "WARN: Optional capture/PDF dependencies missing: ${missing_sys[*]}"
-    log "      Install on Arch/Omarchy: sudo pacman -S ${missing_sys[*]}"
+    if ! $dry_run && [[ -t 0 && -t 1 ]] && command -v pacman >/dev/null 2>&1; then
+      printf 'Install missing runtime packages via pacman (%s)? [Y/n]: ' "${missing_sys[*]}"
+      local ans=""
+      read -r ans || true
+      if [[ -z $ans || $ans =~ ^[Yy] ]]; then
+        sudo pacman -S --needed "${missing_sys[@]}" || true
+      fi
+    else
+      log "      Install on Arch/Omarchy: sudo pacman -S ${missing_sys[*]}"
+    fi
   fi
   if ! command -v ollama >/dev/null 2>&1; then
-    log "Note: 'ollama' not found (required only for local private_local AI & semantic vectors)."
-    log "      Install on Arch/Omarchy: sudo pacman -S ollama && sudo systemctl enable --now ollama"
+    log "Note: 'ollama' not found — 'omafind setup' can install Ollama & your chosen local model."
   fi
   if ! pgrep -x -u "$USER" 'gnome-keyring-daemon|kwalletd6|kwalletd5|keepassxc' >/dev/null 2>&1 \
     && ! (command -v busctl >/dev/null 2>&1 && busctl --user list 2>/dev/null | grep -q 'org.freedesktop.secrets'); then
@@ -216,7 +225,7 @@ cmd_install() {
     if $dry_run; then printf '[dry-run] %s\n' "$*"; else "$@"; fi
   }
 
-  check_runtime_deps
+  check_runtime_deps "$dry_run"
 
   # 1. Link CLI wrapper into ~/.local/bin (skip if already installed system-wide in /usr/bin)
   if [[ $SCRIPT_PATH != /usr/* ]]; then

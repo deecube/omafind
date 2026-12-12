@@ -60,12 +60,140 @@ fn restart_daemon_quiet() {
         .status();
 }
 
+async fn wait_for_ollama(
+    url: &str,
+    enabled: bool,
+    chat: &str,
+    embed: &str,
+    attempts: usize,
+) -> OllamaHealth {
+    for _ in 0..attempts {
+        if let Ok(client) = OllamaClient::new(url) {
+            let h = client.health_check(enabled, chat, embed).await;
+            if h.reachable {
+                return h;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    OllamaHealth::offline(enabled, url, chat, embed)
+}
+
+async fn install_and_start_ollama(
+    url: &str,
+    enabled: bool,
+    chat: &str,
+    embed: &str,
+) -> OllamaHealth {
+    let installed = if cmd_exists("pacman") {
+        println!("  Installing `ollama` via pacman (`sudo pacman -S --needed ollama`)...");
+        Command::new("sudo")
+            .args(["pacman", "-S", "--needed", "ollama"])
+            .status()
+            .is_ok_and(|s| s.success())
+    } else if cmd_exists("curl") {
+        println!("  Installing `ollama` via official install script (https://ollama.com/install.sh)...");
+        Command::new("sh")
+            .args(["-c", "curl -fsSL https://ollama.com/install.sh | sh"])
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        println!(
+            "  {} Neither `pacman` nor `curl` found; install Ollama manually from https://ollama.com/download",
+            yellow("[warn]")
+        );
+        false
+    };
+    if !installed {
+        return OllamaHealth::offline(enabled, url, chat, embed);
+    }
+    start_ollama_service(url, enabled, chat, embed).await
+}
+
+async fn start_ollama_service(
+    url: &str,
+    enabled: bool,
+    chat: &str,
+    embed: &str,
+) -> OllamaHealth {
+    if cmd_exists("systemctl") {
+        if Command::new("systemctl")
+            .args(["--user", "enable", "--now", "ollama.service"])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let h = wait_for_ollama(url, enabled, chat, embed, 12).await;
+            if h.reachable {
+                return h;
+            }
+        }
+        if Command::new("sudo")
+            .args(["systemctl", "enable", "--now", "ollama.service"])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let h = wait_for_ollama(url, enabled, chat, embed, 16).await;
+            if h.reachable {
+                return h;
+            }
+        }
+    }
+    if cmd_exists("ollama") {
+        use std::process::Stdio;
+        if Command::new("ollama")
+            .arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return wait_for_ollama(url, enabled, chat, embed, 16).await;
+        }
+    }
+    OllamaHealth::offline(enabled, url, chat, embed)
+}
+
+fn resolve_chat_model_choice(raw: &str, current: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "1" => "qwen3.5:2b".to_string(),
+        "2" => "qwen2.5:3b".to_string(),
+        "3" => "qwen3:4b".to_string(),
+        "" | "y" | "yes" | "n" | "no" => current.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 fn ollama_pull(model: &str) -> bool {
     println!("  Pulling `{model}` via `ollama pull {model}`...");
     Command::new("ollama")
         .args(["pull", model])
         .status()
         .is_ok_and(|s| s.success())
+}
+
+fn ensure_model_pulled(interactive: bool, has_model: bool, model: &str, role: &str) {
+    if has_model {
+        return;
+    }
+    if interactive && cmd_exists("ollama") {
+        if prompt_yes_no(&format!("Pull {role} model `{model}` now?"), true) {
+            if ollama_pull(model) {
+                println!("  {} Pulled {model}", green("[ok]"));
+            } else {
+                println!(
+                    "  {} Failed pulling `{model}`; retry later with `ollama pull {model}`.",
+                    yellow("[warn]")
+                );
+            }
+        }
+    } else {
+        println!(
+            "  {} {role} model `{model}` missing — run: ollama pull {model}",
+            yellow("[todo]")
+        );
+    }
 }
 
 pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
@@ -118,50 +246,13 @@ pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
     }
 
     if !cmd_exists("ollama") && !health.reachable {
-        println!(
-            "  {} `ollama` was not found on PATH. Install it for local `private_local` synthesis & vectors:",
-            yellow("[skip]")
-        );
-        println!("    sudo pacman -S ollama && sudo systemctl enable --now ollama");
-    } else if !health.reachable {
-        println!(
-            "  {} `ollama` binary is installed, but {} is unreachable.",
-            yellow("[warn]"),
-            cfg.ollama.url
-        );
-        println!("    Start it with: sudo systemctl enable --now ollama  (or `ollama serve`)");
-    } else {
-        println!(
-            "  {} Ollama online at {} (chat: {}, embed: {})",
-            green("[ok]"),
-            cfg.ollama.url,
-            cfg.ollama.chat_model,
-            cfg.ollama.embed_model
-        );
-
-        if interactive && !health.has_chat_model {
-            println!("  Recommended local CPU chat models:");
-            println!("    [1] qwen3.5:2b  — best accuracy/speed balance on laptops (~1.9 GB)");
-            println!("    [2] qwen2.5:3b  — fast baseline (~1.9 GB)");
-            let choice = prompt_line(
-                "Select local chat model [1/2 or custom tag]",
-                Some(if cfg.ollama.chat_model == "qwen2.5:3b" {
-                    "1"
-                } else {
-                    &cfg.ollama.chat_model
-                }),
-            );
-            let chosen = match choice.trim() {
-                "1" => "qwen3.5:2b".to_string(),
-                "2" => "qwen2.5:3b".to_string(),
-                other if !other.is_empty() => other.to_string(),
-                _ => cfg.ollama.chat_model.clone(),
-            };
-            if chosen != cfg.ollama.chat_model {
-                cfg.ollama.chat_model = chosen;
-                config_dirty = true;
-            }
-            health = probe_ollama(
+        if interactive
+            && prompt_yes_no(
+                "Ollama is not installed. Install & start Ollama now for private_local AI + vectors?",
+                true,
+            )
+        {
+            health = install_and_start_ollama(
                 &cfg.ollama.url,
                 cfg.ollama.enabled,
                 &cfg.ollama.chat_model,
@@ -169,63 +260,90 @@ pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
             )
             .await;
         }
+        if !cmd_exists("ollama") && !health.reachable {
+            println!(
+                "  {} Skipped Ollama install. Install later: sudo pacman -S ollama && sudo systemctl enable --now ollama",
+                yellow("[skip]")
+            );
+        }
+    } else if !health.reachable {
+        if interactive
+            && prompt_yes_no(
+                &format!(
+                    "`ollama` is installed, but {} is offline. Start Ollama service now?",
+                    cfg.ollama.url
+                ),
+                true,
+            )
+        {
+            health = start_ollama_service(
+                &cfg.ollama.url,
+                cfg.ollama.enabled,
+                &cfg.ollama.chat_model,
+                &cfg.ollama.embed_model,
+            )
+            .await;
+        }
+        if !health.reachable {
+            println!(
+                "  {} Ollama offline at {}. Start later: sudo systemctl enable --now ollama (or `ollama serve`)",
+                yellow("[warn]"),
+                cfg.ollama.url
+            );
+        }
+    }
 
-        if !health.has_chat_model {
-            if interactive && cmd_exists("ollama") {
-                if prompt_yes_no(
-                    &format!("Pull chat model `{}` now?", cfg.ollama.chat_model),
-                    true,
-                ) {
-                    if ollama_pull(&cfg.ollama.chat_model) {
-                        println!("  {} Pulled {}", green("[ok]"), cfg.ollama.chat_model);
-                    } else {
-                        println!(
-                            "  {} Failed pulling `{}`; retry later with `ollama pull {}`.",
-                            yellow("[warn]"),
-                            cfg.ollama.chat_model,
-                            cfg.ollama.chat_model
-                        );
-                    }
-                }
-            } else {
+    if health.reachable {
+        println!(
+            "  {} Ollama online at {} (active chat: {}, embed: {})",
+            green("[ok]"),
+            cfg.ollama.url,
+            cfg.ollama.chat_model,
+            cfg.ollama.embed_model
+        );
+
+        if interactive {
+            if !health.available_models.is_empty() {
                 println!(
-                    "  {} Chat model `{}` missing — run: ollama pull {}",
-                    yellow("[todo]"),
-                    cfg.ollama.chat_model,
-                    cfg.ollama.chat_model
+                    "  {} Installed locally: {}",
+                    dim("·"),
+                    health.available_models.join(", ")
                 );
+            }
+            println!("  Choose your local chat model (or enter any custom Ollama tag, e.g. `llama3.2:3b`):");
+            println!("    [1] qwen3.5:2b  — best quality/speed balance on CPU laptops (~1.9 GB)");
+            println!("    [2] qwen2.5:3b  — fast lightweight classic (~1.9 GB)");
+            println!("    [3] qwen3:4b    — stronger reasoning, heavier CPU/RAM (~2.6 GB)");
+            let default_sel = if health.has_chat_model {
+                cfg.ollama.chat_model.clone()
+            } else {
+                "1".to_string()
+            };
+            let choice = prompt_line(
+                "Local chat model [1/2/3 or custom tag]",
+                Some(&default_sel),
+            );
+            let chosen = resolve_chat_model_choice(&choice, &cfg.ollama.chat_model);
+            if chosen != cfg.ollama.chat_model {
+                cfg.ollama.chat_model = chosen;
+                config_dirty = true;
+                health = probe_ollama(
+                    &cfg.ollama.url,
+                    cfg.ollama.enabled,
+                    &cfg.ollama.chat_model,
+                    &cfg.ollama.embed_model,
+                )
+                .await;
             }
         }
 
-        if !health.has_embed_model {
-            if interactive && cmd_exists("ollama") {
-                if prompt_yes_no(
-                    &format!(
-                        "Pull semantic embedding model `{}` now?",
-                        cfg.ollama.embed_model
-                    ),
-                    true,
-                ) {
-                    if ollama_pull(&cfg.ollama.embed_model) {
-                        println!("  {} Pulled {}", green("[ok]"), cfg.ollama.embed_model);
-                    } else {
-                        println!(
-                            "  {} Failed pulling `{}`; retry later with `ollama pull {}`.",
-                            yellow("[warn]"),
-                            cfg.ollama.embed_model,
-                            cfg.ollama.embed_model
-                        );
-                    }
-                }
-            } else {
-                println!(
-                    "  {} Embed model `{}` missing — run: ollama pull {}",
-                    yellow("[todo]"),
-                    cfg.ollama.embed_model,
-                    cfg.ollama.embed_model
-                );
-            }
-        }
+        ensure_model_pulled(interactive, health.has_chat_model, &cfg.ollama.chat_model, "chat");
+        ensure_model_pulled(
+            interactive,
+            health.has_embed_model,
+            &cfg.ollama.embed_model,
+            "semantic embedding",
+        );
     }
     if config_dirty {
         save_config(&cfg)?;
@@ -405,4 +523,22 @@ pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
     println!("  • Press {} for zero-flash Ask Screen capture", bold("SUPER + ALT + A"));
     println!("  • Run {} to browse or edit automation recipes", bold("omafind protocol list"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_chat_model_choice;
+
+    #[test]
+    fn resolves_preset_and_custom_ollama_tags() {
+        assert_eq!(resolve_chat_model_choice("1", "qwen2.5:3b"), "qwen3.5:2b");
+        assert_eq!(resolve_chat_model_choice("2", "qwen3.5:2b"), "qwen2.5:3b");
+        assert_eq!(resolve_chat_model_choice("3", "qwen2.5:3b"), "qwen3:4b");
+        assert_eq!(resolve_chat_model_choice("", "qwen3.5:2b"), "qwen3.5:2b");
+        assert_eq!(resolve_chat_model_choice("y", "qwen3.5:2b"), "qwen3.5:2b");
+        assert_eq!(
+            resolve_chat_model_choice("llama3.2:3b", "qwen2.5:3b"),
+            "llama3.2:3b"
+        );
+    }
 }
