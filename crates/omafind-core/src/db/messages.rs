@@ -98,8 +98,8 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                      ON CONFLICT(id) DO UPDATE SET
                         chat_or_folder = CASE
                             WHEN excluded.archived = 1 AND messages.archived = 0 THEN messages.chat_or_folder
@@ -117,6 +117,7 @@ impl IndexDb {
                             WHEN excluded.archived = 0 THEN 0
                             ELSE messages.archived
                         END,
+                        mail_category = excluded.mail_category,
                         embedding = CASE
                             WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
                             THEN NULL
@@ -139,6 +140,18 @@ impl IndexDb {
                     serde_json::to_string(&m.recipients).unwrap_or_else(|_| "[]".into());
                 let attachments_json =
                     serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
+                let mail_cat = if m.connector == "email" {
+                    super::mail_triage::classify_email_message(
+                        &clean_sender,
+                        &clean_subject,
+                        &clean_body,
+                        &attachments_json,
+                        &clean_chat,
+                    )
+                    .as_str()
+                } else {
+                    ""
+                };
                 stmt.execute(params![
                     &m.id,
                     &m.connector,
@@ -152,6 +165,7 @@ impl IndexDb {
                     &clean_body,
                     &attachments_json,
                     if m.archived { 1 } else { 0 },
+                    mail_cat,
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
@@ -579,7 +593,9 @@ impl IndexDb {
             .conn
             .prepare(
                 "SELECT id, (subject || '\nFrom: ' || sender || '\n' || body_text) FROM messages
-                 WHERE embedding IS NULL ORDER BY sent_at DESC LIMIT ?1",
+                 WHERE embedding IS NULL
+                   AND (connector != 'email' OR mail_category NOT IN ('promo', 'automated'))
+                 ORDER BY sent_at DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -933,7 +949,10 @@ impl IndexDb {
             ),
             None => {}
         }
-        sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+        sql.push_str(
+            " ORDER BY CASE WHEN m.connector = 'email' AND m.mail_category IN ('promo', 'automated') THEN 1 ELSE 0 END ASC,
+                       m.sent_at DESC, m.rowid DESC LIMIT ?",
+        );
         let scan_cap = (limit * 24).clamp(160, 1200) as i64;
         bind.push(Value::Integer(scan_cap));
 
@@ -988,7 +1007,7 @@ impl IndexDb {
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity,
                     m.body_text, m.attachments_json, bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) AS rank,
-                    m.archived
+                    m.archived, m.mail_category
              FROM messages_fts
              JOIN messages m ON messages_fts.rowid = m.rowid
              WHERE messages_fts MATCH ?",
@@ -1001,13 +1020,20 @@ impl IndexDb {
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
+                let conn_kind: String = row.get(1)?;
                 let body: String = row.get(8)?;
                 let att_raw: String = row.get(9)?;
                 let rank: f64 = row.get(10)?;
                 let archived_int: i64 = row.get(11)?;
+                let mail_cat: String = row.get(12)?;
+                let cat_bonus = if conn_kind == "email" {
+                    super::mail_triage::MailCategory::search_bonus(&mail_cat)
+                } else {
+                    0.0
+                };
                 Ok(MessageHit {
                     id: row.get(0)?,
-                    connector: row.get(1)?,
+                    connector: conn_kind,
                     chat_or_folder: row.get(2)?,
                     thread_id: row.get(3)?,
                     sender: row.get(4)?,
@@ -1016,7 +1042,7 @@ impl IndexDb {
                     sensitivity: row.get(7)?,
                     snippet: center_snippet(&redact_secrets(&body), terms, 1000),
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
-                    score: (-rank).max(0.01),
+                    score: ((-rank) + cat_bonus).max(0.01),
                     archived: archived_int != 0,
                 })
             })

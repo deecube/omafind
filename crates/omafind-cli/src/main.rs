@@ -7,6 +7,7 @@ mod context;
 mod doctor;
 mod drafts;
 mod handoff;
+mod mail;
 mod mcp;
 mod output;
 mod search;
@@ -203,6 +204,11 @@ enum Commands {
         #[command(subcommand)]
         sub: ProtocolSubcommand,
     },
+    /// Analyze, triage, find receipts/awaiting-replies, or prune promo mail in local index
+    Mail {
+        #[command(subcommand)]
+        sub: mail::MailSubcommand,
+    },
     /// Inspect or follow WhatsApp Command Centre triggers, confirmations, traces, and responses
     Audit {
         #[arg(long, default_value_t = 30)]
@@ -350,17 +356,7 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                 let stats = if db_file.exists() {
                     IndexDb::open(&db_file)?.stats(Some(&db_file))?
                 } else {
-                    IndexStats {
-                        document_count: 0,
-                        chunk_count: 0,
-                        message_count: 0,
-                        email_count: 0,
-                        whatsapp_count: 0,
-                        pending_drafts_count: 0,
-                        embedded_chunks_count: 0,
-                        artifact_count: 0,
-                        db_size_bytes: 0,
-                    }
+                    IndexStats::default()
                 };
                 let roots = PolicyMatcher::from_config(&cfg)
                     .map(|p| {
@@ -920,6 +916,7 @@ async fn main() {
         Some(Commands::McpSetup { dry_run }) => cmd_mcp_setup(dry_run),
         Some(Commands::Roots { sub }) => cmd_roots(sub).await,
         Some(Commands::Protocol { sub }) => cmd_protocol(sub).await,
+        Some(Commands::Mail { sub }) => mail::cmd_mail(sub).await,
         Some(Commands::Audit {
             limit,
             status,

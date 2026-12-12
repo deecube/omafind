@@ -1,0 +1,286 @@
+//! Intelligent local email hygiene & analytics CLI (`omafind mail ...`):
+//! category stats, sender volume rollup, receipts/invoices finder, awaiting-reply radar,
+//! zero-LLM re-triage, and dry-run-default local promo pruning.
+
+use crate::output::{bold, cyan, dim, green, yellow};
+use clap::Subcommand;
+use omafind_core::config::load_or_init_config;
+use omafind_core::db::IndexDb;
+use omafind_core::ipc::{send_ipc_request, DaemonRequest, DaemonResponse};
+use omafind_core::paths::db_path;
+use omafind_core::util::format_unix_local;
+
+#[derive(Subcommand)]
+pub enum MailSubcommand {
+    /// Show email breakdown (personal, receipt, newsletter, automated, promo) & vector status
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rank top email senders by volume (or --promo-only bulk marketing volume)
+    Senders {
+        #[arg(long)]
+        promo_only: bool,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent invoices, bills, bookings, and receipts across indexed mail
+    Receipts {
+        #[arg(long)]
+        days: Option<u32>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent personal emails where someone else sent the last message (awaiting your reply)
+    AwaitReply {
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-run zero-LLM email classification across all indexed emails
+    Triage {
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove promo/spam emails from local index.db (dry-run by default; never touches IMAP)
+    PrunePromo {
+        #[arg(long)]
+        sender: Option<String>,
+        #[arg(long)]
+        older_than_days: Option<u32>,
+        #[arg(long)]
+        include_automated: bool,
+        /// Actually delete matched rows from local index.db (omit to preview dry-run counts)
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
+    match sub {
+        MailSubcommand::Stats { json } => {
+            let stats = match send_ipc_request(&DaemonRequest::MailStats).await {
+                Ok(DaemonResponse::MailStats(s)) => s,
+                _ => IndexDb::open(&db_path())?.mail_triage_stats()?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
+                );
+                return Ok(());
+            }
+            println!("{}", bold("Email Index Hygiene"));
+            println!("-------------------");
+            println!("  Total indexed:       {}", bold(&stats.total_emails.to_string()));
+            println!("  Personal (human):    {}", green(&stats.personal.to_string()));
+            println!("  Receipts & bills:    {}", cyan(&stats.receipt.to_string()));
+            println!("  Newsletters:         {}", stats.newsletter);
+            println!("  Automated & OTPs:    {}", dim(&stats.automated.to_string()));
+            println!("  Promos & bulk spam:  {}", yellow(&stats.promo.to_string()));
+            println!(
+                "  Vectors embedded:    {} ({} high-signal remaining)",
+                stats.embedded_emails, stats.embed_eligible_remaining
+            );
+            Ok(())
+        }
+        MailSubcommand::Senders {
+            promo_only,
+            limit,
+            json,
+        } => {
+            let senders = match send_ipc_request(&DaemonRequest::MailSenders { promo_only, limit })
+                .await
+            {
+                Ok(DaemonResponse::MailSenders { senders }) => senders,
+                _ => IndexDb::open(&db_path())?.mail_sender_rollup(promo_only, limit)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&senders).unwrap_or_else(|_| "[]".into())
+                );
+                return Ok(());
+            }
+            if senders.is_empty() {
+                println!("No matching email senders found.");
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(if promo_only {
+                    "Top Promo / Bulk Senders"
+                } else {
+                    "Top Email Senders by Volume"
+                })
+            );
+            println!("---------------------------");
+            for s in senders {
+                let ts = format_unix_local(s.last_sent_at);
+                println!(
+                    "  {:>5}  [{:<10}]  {}  {}",
+                    s.count,
+                    s.primary_category,
+                    bold(&s.sender),
+                    dim(&format!("(last: {ts})"))
+                );
+            }
+            Ok(())
+        }
+        MailSubcommand::Receipts { days, limit, json } => {
+            let hits = match send_ipc_request(&DaemonRequest::MailReceipts {
+                since_days: days,
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MessageResults { hits }) => hits,
+                _ => IndexDb::open(&db_path())?.mail_receipts(days, limit)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".into())
+                );
+                return Ok(());
+            }
+            if hits.is_empty() {
+                println!("No receipts or invoices found.");
+                return Ok(());
+            }
+            println!("{}", bold("Receipts, Invoices & Bookings"));
+            println!("-----------------------------");
+            for h in hits {
+                let ts = format_unix_local(h.sent_at);
+                let att = if h.attachments.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [att: {}]", h.attachments.join(", "))
+                };
+                println!("  {} · {} — {}{}", cyan(&ts), h.sender, bold(&h.subject), dim(&att));
+            }
+            Ok(())
+        }
+        MailSubcommand::AwaitReply { days, limit, json } => {
+            let cfg = load_or_init_config()?;
+            let items = match send_ipc_request(&DaemonRequest::MailAwaitReply {
+                since_days: days,
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailAwaitReply { items }) => items,
+                _ => IndexDb::open(&db_path())?.mail_awaiting_reply(
+                    &cfg.connectors.email.email_address,
+                    days,
+                    limit,
+                )?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                );
+                return Ok(());
+            }
+            if items.is_empty() {
+                println!("No unanswered personal emails in the last {days} day(s).");
+                return Ok(());
+            }
+            println!(
+                "{}",
+                bold(&format!("Personal Threads Awaiting Reply (last {days}d)"))
+            );
+            println!("------------------------------------------");
+            for item in items {
+                println!(
+                    "  {}d  {} — {}",
+                    yellow(&item.days_waiting.to_string()),
+                    bold(&item.sender),
+                    item.subject
+                );
+                if !item.snippet.is_empty() {
+                    println!("      {}", dim(&item.snippet));
+                }
+            }
+            Ok(())
+        }
+        MailSubcommand::Triage { force, json } => {
+            let stats = match send_ipc_request(&DaemonRequest::MailTriage { force_all: force }).await
+            {
+                Ok(DaemonResponse::MailStats(s)) => s,
+                _ => IndexDb::open(&db_path())?.triage_all_emails(force)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "[omafind] Triaged {} emails: {} personal, {} receipts, {} newsletters, {} automated, {} promo.",
+                    stats.total_emails,
+                    stats.personal,
+                    stats.receipt,
+                    stats.newsletter,
+                    stats.automated,
+                    stats.promo
+                );
+            }
+            Ok(())
+        }
+        MailSubcommand::PrunePromo {
+            sender,
+            older_than_days,
+            include_automated,
+            apply,
+            json,
+        } => {
+            let dry_run = !apply;
+            let res = match send_ipc_request(&DaemonRequest::MailPrunePromo {
+                sender_filter: sender.clone(),
+                older_than_days,
+                include_automated,
+                dry_run,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailPruned(r)) => r,
+                _ => IndexDb::open(&db_path())?.prune_promo_emails(
+                    sender.as_deref(),
+                    older_than_days,
+                    include_automated,
+                    dry_run,
+                )?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                );
+            } else if res.dry_run {
+                println!(
+                    "[dry-run] Matched {} local promo/noise email(s) (0 deleted; remote IMAP untouched).\nRe-run with `--apply` to remove them from local index.db.",
+                    res.matched
+                );
+            } else {
+                println!(
+                    "[omafind] Deleted {} promo/noise email(s) from local index.db (remote IMAP untouched).",
+                    res.deleted
+                );
+            }
+            Ok(())
+        }
+    }
+}

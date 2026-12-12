@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body_text TEXT NOT NULL,
     attachments_json TEXT NOT NULL DEFAULT '[]',
     archived INTEGER NOT NULL DEFAULT 0,
+    mail_category TEXT NOT NULL DEFAULT '',
     embedding BLOB
 );
 
@@ -376,18 +377,29 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed upgrading FTS5 update triggers: {e}"))?;
     }
 
+    if !table_has_column(conn, "messages", "mail_category")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN mail_category TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.mail_category column: {e}"))?;
+    }
+
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_documents_mtime ON documents(mtime_ns DESC);
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(doc_id, chunk_index);
          CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_connector ON messages(connector);
+         CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(connector, mail_category, sent_at DESC);
          CREATE INDEX IF NOT EXISTS idx_messages_sender_lower ON messages(LOWER(sender));
          CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));
          CREATE INDEX IF NOT EXISTS idx_messages_thread_archived ON messages(thread_id, archived);
          CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;",
     )
     .map_err(|e| format!("Failed creating performance indexes: {e}"))?;
+
+    super::mail_triage::backfill_unclassified_emails(conn)?;
 
     // Purge any legacy indexed compiler/runtime `.log` files so build logs never outrank authored docs.
     let _ = conn.execute("DELETE FROM documents WHERE LOWER(path) LIKE '%.log'", []);

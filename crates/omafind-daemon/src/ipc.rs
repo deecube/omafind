@@ -672,6 +672,89 @@ async fn dispatch_request(
             .await;
             Ok(DaemonResponse::ProtocolRunOutcome { run })
         }
+        DaemonRequest::MailStats => {
+            let st = Arc::clone(&state);
+            let stats = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .mail_triage_stats()
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailStats(stats))
+        }
+        DaemonRequest::MailTriage { force_all } => {
+            let st = Arc::clone(&state);
+            let stats = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.triage_all_emails(force_all)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("email");
+            Ok(DaemonResponse::MailStats(stats))
+        }
+        DaemonRequest::MailSenders { promo_only, limit } => {
+            let st = Arc::clone(&state);
+            let senders = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .mail_sender_rollup(promo_only, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailSenders { senders })
+        }
+        DaemonRequest::MailReceipts { since_days, limit } => {
+            let st = Arc::clone(&state);
+            let hits = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .mail_receipts(since_days, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MessageResults { hits })
+        }
+        DaemonRequest::MailAwaitReply { since_days, limit } => {
+            let st = Arc::clone(&state);
+            let user_email = state.config.connectors.email.email_address.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .mail_awaiting_reply(&user_email, since_days, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailAwaitReply { items })
+        }
+        DaemonRequest::MailPrunePromo {
+            sender_filter,
+            older_than_days,
+            include_automated,
+            dry_run,
+        } => {
+            let st = Arc::clone(&state);
+            let result = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.prune_promo_emails(
+                    sender_filter.as_deref(),
+                    older_than_days,
+                    include_automated,
+                    dry_run,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if !dry_run && result.deleted > 0 {
+                state.notify_update("email");
+            }
+            Ok(DaemonResponse::MailPruned(result))
+        }
     }
 }
 

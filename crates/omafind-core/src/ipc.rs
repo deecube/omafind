@@ -1,8 +1,8 @@
 //! Unix-socket NDJSON IPC protocol DTOs, same-UID peer authentication, and client transport.
 
 use crate::db::{
-    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord,
-    RemoteAuditRecord,
+    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAwaitReplyItem,
+    MailPruneResult, MailSenderStat, MailTriageStats, MessageHit, MessageRecord, RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -187,6 +187,38 @@ pub enum DaemonRequest {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Returns zero-LLM email triage counts (personal, receipt, newsletter, automated, promo).
+    MailStats,
+    /// Re-runs deterministic zero-LLM email classification over indexed email rows.
+    MailTriage {
+        #[serde(default)]
+        force_all: bool,
+    },
+    /// Lists top email senders ranked by volume or promo volume.
+    MailSenders {
+        #[serde(default)]
+        promo_only: bool,
+        limit: usize,
+    },
+    /// Lists recent invoices, bills, bookings, and receipts across email history.
+    MailReceipts {
+        since_days: Option<u32>,
+        limit: usize,
+    },
+    /// Detects personal threads where the latest message came from someone else and may need a reply.
+    MailAwaitReply {
+        since_days: u32,
+        limit: usize,
+    },
+    /// Safely removes local promo/spam rows from `index.db` (or dry-run counts them) without touching IMAP.
+    MailPrunePromo {
+        sender_filter: Option<String>,
+        older_than_days: Option<u32>,
+        #[serde(default)]
+        include_automated: bool,
+        #[serde(default)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,6 +365,14 @@ pub enum DaemonResponse {
         entries: Vec<PendingApprovalEntry>,
     },
     SendOutcome(SendOutcomePayload),
+    MailStats(MailTriageStats),
+    MailSenders {
+        senders: Vec<MailSenderStat>,
+    },
+    MailAwaitReply {
+        items: Vec<MailAwaitReplyItem>,
+    },
+    MailPruned(MailPruneResult),
     Error {
         message: String,
     },
@@ -361,6 +401,10 @@ impl DaemonRequest {
                 | Self::ListChatThreads { .. }
                 | Self::ListRemoteAudit { .. }
                 | Self::ListProtocols { .. }
+                | Self::MailStats
+                | Self::MailSenders { .. }
+                | Self::MailReceipts { .. }
+                | Self::MailAwaitReply { .. }
         )
     }
 }

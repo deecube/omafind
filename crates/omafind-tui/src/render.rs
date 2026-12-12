@@ -769,6 +769,22 @@ fn format_comma_usize(n: usize) -> String {
     out
 }
 
+fn format_compact_root_label(raw: &str) -> (String, Option<&'static str>) {
+    let trimmed = raw.trim();
+    if let Some(open) = trimmed.rfind(" (") {
+        if let Some(tier) = trimmed[open + 2..].strip_suffix(')') {
+            let clean_path = short_path_display(&trimmed[..open]);
+            let badge = match tier.trim() {
+                "private_local" => Some("private"),
+                "public" => Some("public"),
+                _ => None,
+            };
+            return (clean_path, badge);
+        }
+    }
+    (short_path_display(trimmed), None)
+}
+
 fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let t = &app.theme;
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -801,6 +817,14 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" mail", Style::default().fg(t.fg_dim)),
+        ];
+        if s.email_promo_count > 0 && s.email_personal_count > 0 {
+            pulse.push(Span::styled(
+                format!(" ({} core)", format_comma_usize(s.email_personal_count)),
+                Style::default().fg(t.border_muted),
+            ));
+        }
+        pulse.extend([
             Span::styled("   ·   ", Style::default().fg(t.border_muted)),
             Span::styled(
                 format_comma_usize(s.whatsapp_count),
@@ -809,7 +833,7 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" WhatsApp", Style::default().fg(t.fg_dim)),
-        ];
+        ]);
         if s.pending_drafts_count > 0 {
             pulse.push(Span::styled("   ·   ", Style::default().fg(t.border_muted)));
             pulse.push(Span::styled(
@@ -826,28 +850,70 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         }
         out.push(Line::from(pulse));
 
-        let mut sub_parts: Vec<String> = Vec::new();
-        if !app.status.roots.is_empty() {
-            sub_parts.push(app.status.roots.join(" · "));
+        let parsed_roots: Vec<(String, Option<&'static str>)> = app
+            .status
+            .roots
+            .iter()
+            .map(|r| format_compact_root_label(r))
+            .collect();
+        let mut root_spans: Vec<Span<'static>> = Vec::new();
+        for (idx, (path, badge)) in parsed_roots.iter().enumerate() {
+            if idx > 0 {
+                root_spans.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+            }
+            root_spans.push(Span::styled(path.clone(), Style::default().fg(t.fg_dim)));
+            if let Some(b) = badge {
+                let col = if *b == "private" { t.yellow } else { t.cyan };
+                root_spans.push(Span::styled(
+                    format!(" [{b}]"),
+                    Style::default().fg(col),
+                ));
+            }
         }
-        let mut live_conns = Vec::new();
+        let roots_w: usize = root_spans.iter().map(Span::width).sum();
+
+        let mut conn_spans: Vec<Span<'static>> = Vec::new();
         if app.status.email_enabled {
-            live_conns.push("IMAP");
+            conn_spans.push(Span::styled("● ", Style::default().fg(t.green)));
+            conn_spans.push(Span::styled("IMAP", Style::default().fg(t.fg_dim)));
         }
         if app.status.whatsapp_enabled {
-            live_conns.push("WA live");
+            if !conn_spans.is_empty() {
+                conn_spans.push(Span::raw("  "));
+            }
+            conn_spans.push(Span::styled("● ", Style::default().fg(t.green)));
+            conn_spans.push(Span::styled("WA live", Style::default().fg(t.fg_dim)));
         }
-        if !live_conns.is_empty() {
-            sub_parts.push(live_conns.join(" + "));
-        }
-        if !sub_parts.is_empty() {
-            out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(
-                    truncate_line(&sub_parts.join("   ·   "), usable_w.saturating_sub(2)),
-                    Style::default().fg(t.fg_dim),
-                ),
-            ]));
+        let conns_w: usize = conn_spans.iter().map(Span::width).sum();
+
+        if roots_w > 0 || conns_w > 0 {
+            let max_row_w = usable_w.saturating_sub(2);
+            if roots_w > 0 && conns_w > 0 && roots_w + 5 + conns_w <= max_row_w {
+                let mut combined = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
+                combined.extend(root_spans);
+                combined.push(Span::raw("     "));
+                combined.extend(conn_spans);
+                out.push(Line::from(combined));
+            } else {
+                if roots_w > 0 {
+                    let mut rline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
+                    if roots_w <= max_row_w {
+                        rline.extend(root_spans);
+                    } else {
+                        let flat: String = root_spans.iter().map(|s| s.content.as_ref()).collect();
+                        rline.push(Span::styled(
+                            truncate_line(&flat, max_row_w),
+                            Style::default().fg(t.fg_dim),
+                        ));
+                    }
+                    out.push(Line::from(rline));
+                }
+                if conns_w > 0 {
+                    let mut cline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
+                    cline.extend(conn_spans);
+                    out.push(Line::from(cline));
+                }
+            }
         }
     } else if !app.status.loaded {
         // Reserve identical vertical space so slow-daemon status arrival never shifts RECENT/JUMP.
@@ -6466,15 +6532,27 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
                 ),
             ],
         ));
+        let msg_summary = if s.email_promo_count > 0 || s.email_personal_count > 0 {
+            format!(
+                "{} total ({} mail: {} core · {} promo · {} WA)",
+                format_comma_usize(s.message_count),
+                format_comma_usize(s.email_count),
+                format_comma_usize(s.email_personal_count),
+                format_comma_usize(s.email_promo_count),
+                format_comma_usize(s.whatsapp_count)
+            )
+        } else {
+            format!(
+                "{} total ({} email · {} WhatsApp)",
+                format_comma_usize(s.message_count),
+                format_comma_usize(s.email_count),
+                format_comma_usize(s.whatsapp_count)
+            )
+        };
         lines.push(kv_row(
             "Messages",
             vec![Span::styled(
-                format!(
-                    "{} total ({} email · {} WhatsApp)",
-                    format_comma_usize(s.message_count),
-                    format_comma_usize(s.email_count),
-                    format_comma_usize(s.whatsapp_count)
-                ),
+                truncate_line(&msg_summary, val_w),
                 Style::default().fg(t.fg),
             )],
         ));
@@ -6567,10 +6645,22 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
         )],
     ));
     if !app.status.roots.is_empty() {
+        let compact_roots: Vec<String> = app
+            .status
+            .roots
+            .iter()
+            .map(|r| {
+                let (p, b) = format_compact_root_label(r);
+                match b {
+                    Some(tag) => format!("{p} [{tag}]"),
+                    None => p,
+                }
+            })
+            .collect();
         lines.push(kv_row(
             "Roots",
             vec![Span::styled(
-                truncate_line(&app.status.roots.join(" · "), val_w),
+                truncate_line(&compact_roots.join(" · "), val_w),
                 Style::default().fg(t.fg_dim),
             )],
         ));
@@ -7143,12 +7233,21 @@ dest = "~/Documents/KIRAN/"
             chunk_count: 500,
             message_count: 50,
             email_count: 30,
+            email_personal_count: 12,
+            email_promo_count: 15,
             whatsapp_count: 20,
             pending_drafts_count: 0,
             embedded_chunks_count: 500,
             artifact_count: 10,
             db_size_bytes: 1024,
         });
+        let home_str = omafind_core::paths::home_dir().to_string_lossy().into_owned();
+        land_app.status.roots = vec![
+            format!("{home_str}/Desktop (workspace)"),
+            format!("{home_str}/Documents (workspace)"),
+        ];
+        land_app.status.email_enabled = true;
+        land_app.status.whatsapp_enabled = true;
         small_term.draw(|f| draw_ui(f, &mut land_app)).unwrap();
         let small_buf = small_term.backend().buffer();
         let small_dump: String = (0..24)
@@ -7157,23 +7256,16 @@ dest = "~/Documents/KIRAN/"
             .join("\n");
         assert!(small_dump.contains("INDEX"));
         assert!(small_dump.contains("100 docs"));
+        assert!(small_dump.contains("~/Desktop · ~/Documents"));
+        assert!(small_dump.contains("IMAP"));
+        assert!(small_dump.contains("WA live"));
 
         // 8. Brand-new install landing shows compact GETTING STARTED checklist when unconfigured.
         let mut fresh_app = AppState::new(TuiLaunchOptions::default());
         fresh_app.mode = UiMode::Chat;
         fresh_app.status.loaded = true;
         fresh_app.status.running = true;
-        fresh_app.status.stats = Some(omafind_core::db::IndexStats {
-            document_count: 0,
-            chunk_count: 0,
-            message_count: 0,
-            email_count: 0,
-            whatsapp_count: 0,
-            pending_drafts_count: 0,
-            embedded_chunks_count: 0,
-            artifact_count: 0,
-            db_size_bytes: 0,
-        });
+        fresh_app.status.stats = Some(omafind_core::db::IndexStats::default());
         term.draw(|f| draw_ui(f, &mut fresh_app)).unwrap();
         let fresh_buf = term.backend().buffer();
         let fresh_dump: String = (0..32)

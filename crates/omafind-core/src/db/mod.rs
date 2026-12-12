@@ -7,6 +7,7 @@ mod documents;
 mod drafts;
 mod entity_index;
 mod hybrid;
+mod mail_triage;
 mod messages;
 mod protocols;
 mod query;
@@ -22,6 +23,10 @@ pub use contacts::{is_automated_email_address, ContactSummary};
 pub use documents::DocumentUpsert;
 pub use drafts::DRAFT_TTL_SECS;
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
+pub use mail_triage::{
+    classify_email_message, MailAwaitReplyItem, MailCategory, MailPruneResult, MailSenderStat,
+    MailTriageStats,
+};
 pub use messages::MessageFilter;
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
 pub use sqlcipher::{
@@ -60,12 +65,16 @@ pub struct ArtifactHit {
     pub score: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexStats {
     pub document_count: usize,
     pub chunk_count: usize,
     pub message_count: usize,
     pub email_count: usize,
+    #[serde(default)]
+    pub email_personal_count: usize,
+    #[serde(default)]
+    pub email_promo_count: usize,
     pub whatsapp_count: usize,
     pub pending_drafts_count: usize,
     pub embedded_chunks_count: usize,
@@ -218,24 +227,39 @@ impl IndexDb {
             .map(|m| m.len())
             .unwrap_or(0);
 
-        // Single covering-index scan over `messages(connector)` instead of 3 full table scans.
+        // Single covering-index scan over `messages(connector, mail_category)` instead of multiple table scans.
         let mut email_count = 0usize;
+        let mut email_personal_count = 0usize;
+        let mut email_promo_count = 0usize;
         let mut whatsapp_count = 0usize;
         let mut message_count = 0usize;
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT connector, COUNT(*) FROM messages GROUP BY connector")
+                .prepare("SELECT connector, mail_category, COUNT(*) FROM messages GROUP BY connector, mail_category")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as usize,
+                    ))
+                })
                 .map_err(|e| e.to_string())?;
             for row in rows {
-                let (conn, cnt) = row.map_err(|e| e.to_string())?;
+                let (conn, cat, cnt) = row.map_err(|e| e.to_string())?;
                 message_count += cnt;
                 match conn.as_str() {
-                    "email" => email_count = cnt,
-                    "whatsapp" => whatsapp_count = cnt,
+                    "email" => {
+                        email_count += cnt;
+                        match cat.as_str() {
+                            "personal" | "" | "receipt" => email_personal_count += cnt,
+                            "promo" | "automated" => email_promo_count += cnt,
+                            _ => {}
+                        }
+                    }
+                    "whatsapp" => whatsapp_count += cnt,
                     _ => {}
                 }
             }
@@ -249,6 +273,8 @@ impl IndexDb {
             )?,
             message_count,
             email_count,
+            email_personal_count,
+            email_promo_count,
             whatsapp_count,
             pending_drafts_count: self
                 .conn
