@@ -53,7 +53,7 @@ fn pack_wl_string(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(&len_with_nul.to_le_bytes());
     out.extend_from_slice(bytes);
     out.push(0);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }
@@ -150,6 +150,14 @@ impl<'a> EventReader<'a> {
                 if self.buf.len() >= sz {
                     let payload = self.buf[8..sz].to_vec();
                     self.buf.drain(..sz);
+                    if oid == WL_DISPLAY_ID && op == 0 {
+                        let code = if payload.len() >= 8 {
+                            u32::from_le_bytes(payload[4..8].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        return Err(format!("Wayland protocol error (code {code})"));
+                    }
                     return Ok((oid, op, payload));
                 }
             }
@@ -293,8 +301,7 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
                                 | WL_SHM_FORMAT_XRGB8888
                                 | WL_SHM_FORMAT_ABGR8888
                                 | WL_SHM_FORMAT_XBGR8888
-                        ) || chosen_fmt.is_none()
-                        {
+                        ) {
                             chosen_fmt = Some((fmt, w, h, stride));
                         }
                     }
@@ -444,7 +451,7 @@ pub fn frame_to_ocr_pgm(frame: &RawWindowFrame) -> Vec<u8> {
             max_v = max_v.max(l);
         }
     }
-    let mean = if count > 0 { sum / count } else { 255 };
+    let mean = sum.checked_div(count).unwrap_or(255);
     let invert = mean < 128;
 
     // Smart target sizing: upscale small 1x windows (<1100px wide) by 1.5x for cleaner OCR;
@@ -460,7 +467,7 @@ pub fn frame_to_ocr_pgm(frame: &RawWindowFrame) -> Vec<u8> {
     };
 
     let range = (max_v.saturating_sub(min_v)).max(1) as u32;
-    let stretch = range < 235 && range >= 24;
+    let stretch = (24..235).contains(&range);
 
     let header = format!("P5\n{out_w} {out_h}\n255\n");
     let mut pgm = Vec::with_capacity(header.len() + out_w * out_h);
@@ -493,11 +500,8 @@ mod tests {
         // 4x2 Tokyo Night dark background (#1a1b26 -> BGRA [0x26, 0x1b, 0x1a, 0xff])
         // with one bright white text pixel at (1, 0).
         let mut bytes = vec![0u8; 4 * 2 * 4];
-        for px in bytes.chunks_exact_mut(4) {
-            px[0] = 0x26;
-            px[1] = 0x1b;
-            px[2] = 0x1a;
-            px[3] = 0xff;
+        for px in bytes.as_chunks_mut::<4>().0 {
+            *px = [0x26, 0x1b, 0x1a, 0xff];
         }
         bytes[4..8].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
 

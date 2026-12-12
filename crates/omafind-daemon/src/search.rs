@@ -3,7 +3,8 @@
 use crate::embedder::{embed_query_if_ready, embed_query_if_ready_with_timeout, ollama_health};
 use crate::state::DaemonState;
 use omafind_core::db::{
-    extract_priority_terms, extract_search_terms, EntityKind, MessageFilter, MessageHit,
+    extract_priority_terms, extract_search_terms, is_common_english_stopword, EntityKind,
+    MessageFilter, MessageHit,
 };
 use omafind_core::ipc::{DistilledAnswerPayload, UnifiedQueryPayload};
 use omafind_core::policy::Sensitivity;
@@ -32,70 +33,21 @@ fn has_word(lower: &str, targets: &[&str]) -> bool {
 }
 
 fn is_generic_entity_skip(tok: &str) -> bool {
-    matches!(
-        tok,
-        "the"
-            | "my"
-            | "a"
-            | "an"
-            | "this"
-            | "that"
-            | "these"
-            | "those"
-            | "our"
-            | "your"
-            | "web"
-            | "online"
-            | "internet"
-            | "local"
-            | "inbox"
-            | "email"
-            | "emails"
-            | "mail"
-            | "whatsapp"
-            | "wa"
-            | "chat"
-            | "chats"
-            | "message"
-            | "messages"
-            | "file"
-            | "files"
-            | "document"
-            | "documents"
-            | "latest"
-            | "last"
-            | "recent"
-            | "newest"
-            | "new"
-            | "unread"
-            | "important"
-            | "sent"
-            | "received"
-            | "first"
-            | "previous"
-            | "old"
-            | "older"
-            | "all"
-            | "any"
-            | "some"
-            | "check"
-            | "find"
-            | "show"
-            | "read"
-            | "open"
-            | "me"
-            | "with"
-            | "for"
-            | "and"
-            | "or"
-            | "about"
-            | "regarding"
-            | "mentioning"
-            | "today"
-            | "yesterday"
-            | "week"
-            | "month"
-    )
+    is_common_english_stopword(tok)
+        || matches!(
+            tok,
+            "unread"
+                | "important"
+                | "received"
+                | "first"
+                | "previous"
+                | "old"
+                | "older"
+                | "today"
+                | "yesterday"
+                | "week"
+                | "month"
+        )
 }
 
 /// Extracts the named sender/organization/topic targeted by a message query across natural
@@ -298,33 +250,84 @@ pub async fn handle_unified_query(
     let health = ollama_health(&state).await;
     let intent = parse_unified_query_intent(&query);
 
-    // Pillar 1: Index-Grounded Entity Linking (<0.2ms, zero regex grammar fragility).
-    // Matches the query's n-grams directly against real indexed WhatsApp chats, unified Contacts,
-    // `[contacts.aliases]`, and workspace project folders (`demo-app`, `epistemic-os`, etc.).
-    let entity_index = state.entity_index();
+    // Pillar 1: Index-Grounded Entity Linking (<0.2ms when cached; rebuilt on `spawn_blocking` if stale).
+    let st_ent = Arc::clone(&state);
+    let entity_index = tokio::task::spawn_blocking(move || st_ent.entity_index())
+        .await
+        .map_err(|e| e.to_string())?;
     let linked = entity_index.link_query(&query);
     let linked_proj = linked
         .iter()
         .find(|e| e.kind == EntityKind::ProjectRoot)
         .cloned();
-    let linked_msg_entities: Vec<_> = linked
+    let mut linked_msg_entities: Vec<_> = linked
         .iter()
         .filter(|e| matches!(e.kind, EntityKind::WhatsAppChat | EntityKind::Contact))
         .collect();
+    // When the user explicitly names a sender (`from KIRAN`, `in The Tea Group`), anchor Tier 1
+    // entity linking on entities overlapping that explicit target so unrelated words elsewhere in
+    // the sentence can never hijack recency-sorted recall with a newer unrelated sender.
+    if intent.explicit_from_sender {
+        if let Some(ref hint) = intent.entity_hint {
+            let hint_l = hint.to_ascii_lowercase();
+            let matching_hint: Vec<_> = linked_msg_entities
+                .iter()
+                .copied()
+                .filter(|e| {
+                    let mp = e.matched_phrase.to_ascii_lowercase();
+                    let cn = e.canonical_name.to_ascii_lowercase();
+                    mp.contains(&hint_l)
+                        || hint_l.contains(&mp)
+                        || cn.contains(&hint_l)
+                        || e.raw_senders
+                            .iter()
+                            .any(|r| r.to_ascii_lowercase().contains(&hint_l))
+                })
+                .collect();
+            if !matching_hint.is_empty() {
+                linked_msg_entities = matching_hint;
+            } else {
+                // Defer to `intent.entity_hint` contact/sender resolution rather than returning a
+                // completely unrelated entity matched on a non-sender clause.
+                linked_msg_entities.clear();
+            }
+        }
+    }
     let linked_msg_senders: Vec<String> = if let Some(top) = linked_msg_entities.first() {
         let floor = (top.confidence - 1.2).max(7.0);
         linked_msg_entities
             .iter()
-            .filter(|e| e.token_len == top.token_len && e.confidence >= floor)
+            .filter(|e| {
+                e.token_len == top.token_len
+                    && e.confidence >= floor
+                    // Under recency sorting (`latest`/`last`/`recent`), never merge senders from
+                    // a second unrelated matched phrase or a newer unrelated contact can hijack top-1.
+                    && (!intent.prefer_recent || e.matched_phrase == top.matched_phrase)
+            })
             .flat_map(|e| e.raw_senders.iter().cloned())
             .collect()
     } else {
         Vec::new()
     };
 
+    // Short-circuit stopword-only partial queries (e.g. while typing `"can you find the"`)
+    // in <0.1ms so live keystrokes never trigger Ollama embedding calls or DB lock queues.
+    let meaningful_terms = extract_search_terms(&query);
+    if !query.trim().is_empty() && meaningful_terms.is_empty() && linked.is_empty() {
+        return Ok(UnifiedQueryPayload {
+            docs: Vec::new(),
+            messages: Vec::new(),
+            drafts: Vec::new(),
+            artifacts: Vec::new(),
+            max_sensitivity: Sensitivity::Public.as_str().to_string(),
+            ollama: health,
+        });
+    }
+
     // Skip dense-vector query embedding whenever Tier 1 entity linking or explicit sender match
     // already resolved the target — keeps interactive lookups <12ms with zero Ollama overhead.
     let q_vec = if intent.embed_text.is_empty()
+        || meaningful_terms.is_empty()
         || intent.explicit_from_sender
         || !linked_msg_senders.is_empty()
     {
@@ -333,6 +336,7 @@ pub async fn handle_unified_query(
         embed_query_if_ready(&state, &intent.embed_text, &health).await
     };
 
+    let query_was_empty = query.trim().is_empty();
     let st = Arc::clone(&state);
     let (docs, messages, drafts, artifacts) = tokio::task::spawn_blocking(move || {
         let db = st.db_reader.lock().map_err(|e| e.to_string())?;
@@ -543,7 +547,7 @@ pub async fn handle_unified_query(
     .await
     .map_err(|e| e.to_string())??;
 
-    let max_sens = docs
+    let mut max_sens = docs
         .iter()
         .map(|d| d.sensitivity.as_str())
         .chain(messages.iter().map(|m| m.sensitivity.as_str()))
@@ -551,6 +555,9 @@ pub async fn handle_unified_query(
         .map(Sensitivity::from_str_loose)
         .max()
         .unwrap_or(Sensitivity::Public);
+    if !drafts.is_empty() && (!messages.is_empty() || query_was_empty) {
+        max_sens = max_sens.max(Sensitivity::PrivateLocal);
+    }
 
     Ok(UnifiedQueryPayload {
         docs,
@@ -671,7 +678,9 @@ const GENERIC_MAIL_DOMAINS: &[&str] = &[
 const SUBJECT_NOISE_WORDS: &[&str] = &[
     "re", "fwd", "fw", "ticket", "no", "order", "details", "detail", "update", "updates",
     "reminder", "notification", "alert", "confirmation", "form", "forms", "automatic", "reply",
-    "inj", "invoice", "receipt", "statement", "subject", "sender", "domain", "doc", "dear",
+    "inj", "pap", "infusion", "prescription", "enrollment", "schedule", "scheduled", "request",
+    "pending", "shared", "document", "documents", "next", "new", "free", "stamp",
+    "invoice", "receipt", "statement", "subject", "sender", "domain", "doc", "dear",
     "sir", "madam", "greetings", "hello", "hi", "thanks", "regards", "please", "kindly",
     "patient", "caregiver", "name", "number", "cycle", "delivery", "date", "registered",
     "relation", "son", "daughter", "father", "mother", "address", "phone", "mobile", "id",
@@ -682,7 +691,11 @@ const SUBJECT_NOISE_WORDS: &[&str] = &[
 /// 2. Non-generic sender organization domain (`acmecare.example` -> `acmecare`), and
 /// 3. Pure-alphabetic public brand/program/product terms from `Subject:` headers (stripping all
 ///    alphanumeric IDs like `PAT0001234`, phone numbers, ticket numbers, and personal names).
-fn build_public_web_query(query: &str, snippets: &[String]) -> String {
+fn build_public_web_query(
+    query: &str,
+    snippets: &[String],
+    personal_pii_blocklist: Option<&std::collections::HashSet<String>>,
+) -> String {
     let mut out_terms: Vec<String> = Vec::new();
     let mut seen_lower: Vec<String> = Vec::new();
 
@@ -703,7 +716,10 @@ fn build_public_web_query(query: &str, snippets: &[String]) -> String {
             }
         }
         let lower = trimmed.to_ascii_lowercase();
-        if !seen.contains(&lower) && out.len() < 11 {
+        if personal_pii_blocklist.is_some_and(|set| set.contains(&lower)) {
+            return;
+        }
+        if !seen.contains(&lower) && out.len() < 8 {
             seen.push(lower);
             out.push(trimmed.to_string());
         }
@@ -715,8 +731,8 @@ fn build_public_web_query(query: &str, snippets: &[String]) -> String {
         push_term(p, &mut out_terms, &mut seen_lower);
     }
 
-    // 2. Pull public organization domain & public alphabetic subject tokens from `[M1]` clues.
-    for clue in snippets.iter().take(2) {
+    // 2. Pull public organization domain & public alphabetic subject tokens from retrieved `[M1..M4]` clues.
+    for clue in snippets.iter().take(4) {
         if let Some(after_dom) = clue.strip_prefix("Sender domain:") {
             let dom_part = after_dom
                 .split('|')
@@ -778,11 +794,24 @@ fn build_public_web_query(query: &str, snippets: &[String]) -> String {
 }
 
 pub async fn handle_deidentify_for_web(
-    _state: &DaemonState,
+    state: &DaemonState,
     query: &str,
     snippets: &[String],
 ) -> Result<String, String> {
-    Ok(build_public_web_query(query, snippets))
+    let primary_org_dom = snippets.iter().find_map(|clue| {
+        clue.strip_prefix("Sender domain:").and_then(|after| {
+            let dom = after
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            (!dom.is_empty() && !GENERIC_MAIL_DOMAINS.contains(&dom.as_str())).then_some(dom)
+        })
+    });
+    let entity_index = state.entity_index();
+    let pii_tokens = entity_index.personal_pii_tokens(primary_org_dom.as_deref());
+    Ok(build_public_web_query(query, snippets, Some(&pii_tokens)))
 }
 
 #[cfg(test)]
@@ -846,6 +875,7 @@ mod tests {
             &[
                 "Sender domain: acmecare.example | Subject: RE : [Ticket No:380] Re: PAT0001234 OncoMed PAP Order Details | Patient Name: Alex Jordan Rivera, Phone: 5550192834".to_string(),
             ],
+            None,
         );
         let wl = web_q.to_ascii_lowercase();
         assert!(wl.contains("aurora"), "web query missing aurora: {web_q}");
@@ -854,5 +884,26 @@ mod tests {
         assert!(!wl.contains("pat0001234"), "web query leaked patient ID: {web_q}");
         assert!(!wl.contains("alex"), "web query leaked patient name: {web_q}");
         assert!(!wl.contains("5550192834"), "web query leaked phone number: {web_q}");
+
+        let whats_kiran = parse_unified_query_intent(
+            "Whats the latest email from KIRAN and Whats their contact information?",
+        );
+        assert_eq!(whats_kiran.connector, Some("email"));
+        assert_eq!(whats_kiran.entity_hint.as_deref(), Some("kiran"));
+        assert!(whats_kiran.explicit_from_sender);
+        assert!(!whats_kiran.priority_terms.iter().any(|t| t == "whats"));
+
+        let web_q2 = build_public_web_query(
+            "kiran papv3 patient assistance program contact",
+            &[
+                "Sender domain: medybizpharma.com | Subject: Re: Infusion confirmation form".into(),
+                "Sender domain: medybizpharma.com | Subject: Re: SPS1861314 Keytruda InJ PAP Order Details".into(),
+            ],
+            None,
+        );
+        assert!(web_q2.contains("medybizpharma"));
+        assert!(web_q2.contains("Keytruda"));
+        assert!(!web_q2.to_ascii_lowercase().contains("papv3"));
+        assert!(!web_q2.to_ascii_lowercase().contains("infusion"));
     }
 }

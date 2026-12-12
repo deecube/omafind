@@ -38,31 +38,51 @@ pub enum DraftsSubcommand {
 }
 
 fn render_draft_header(d: &DraftRecord) {
+    let is_wa = d.connector == "whatsapp";
     println!("{} {}", bold("Draft:"), cyan(&d.draft_id));
+    println!(
+        "{} {}",
+        bold("Channel:"),
+        if is_wa { green("whatsapp") } else { cyan("email") }
+    );
     println!("{} {}", bold("Status:"), yellow(&d.status));
-    println!("{} {}", bold("To:"), d.to.join(", "));
-    if !d.cc.is_empty() {
-        println!("{} {}", bold("Cc:"), d.cc.join(", "));
+    if is_wa {
+        println!("{} {}", bold("Chat:"), bold(&d.display_title()));
+        println!("{} {}", bold("JID:"), d.to.join(", "));
+    } else {
+        println!("{} {}", bold("To:"), d.to.join(", "));
+        if !d.cc.is_empty() {
+            println!("{} {}", bold("Cc:"), d.cc.join(", "));
+        }
+        if !d.attachments.is_empty() {
+            println!("{} {}", bold("Attachments:"), d.attachments.join(", "));
+        }
+        println!("{} {}", bold("Subject:"), bold(&d.display_title()));
     }
-    if !d.attachments.is_empty() {
-        println!("{} {}", bold("Attachments:"), d.attachments.join(", "));
-    }
-    println!("{} {}", bold("Subject:"), bold(&d.subject));
     println!("{}", dim("────────────────────────────────────────────────────────────"));
     println!("{}", d.body);
     println!("{}", dim("────────────────────────────────────────────────────────────"));
 }
 
-/// Formats a draft as an RFC-822-like editable text file for `$EDITOR`.
+/// Formats a draft as a channel-appropriate editable text file for `$EDITOR`.
 fn format_editable_draft(d: &DraftRecord) -> String {
-    format!(
-        "To: {}\nCc: {}\nSubject: {}\nAttachments: {}\n---\n{}\n",
-        d.to.join(", "),
-        d.cc.join(", "),
-        d.subject,
-        d.attachments.join(", "),
-        d.body
-    )
+    if d.connector == "whatsapp" {
+        format!(
+            "Channel: whatsapp\nJID: {}\nChat: {}\n---\n{}\n",
+            d.to.join(", "),
+            d.subject,
+            d.body
+        )
+    } else {
+        format!(
+            "To: {}\nCc: {}\nSubject: {}\nAttachments: {}\n---\n{}\n",
+            d.to.join(", "),
+            d.cc.join(", "),
+            d.subject,
+            d.attachments.join(", "),
+            d.body
+        )
+    }
 }
 
 struct EditedDraftFields {
@@ -71,6 +91,42 @@ struct EditedDraftFields {
     subject: String,
     attachments: Vec<String>,
     body: String,
+}
+
+/// Splits comma-separated recipients or attachment paths while preserving commas inside `"..."`
+/// (e.g. RFC-5322 `"Rivera, Alex" <alex@example.com>`).
+fn split_quote_aware_csv(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            '\\' if in_quotes => {
+                cur.push(ch);
+                if let Some(nxt) = chars.next() {
+                    cur.push(nxt);
+                }
+            }
+            ',' if !in_quotes => {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn parse_editable_draft(raw: &str) -> Result<EditedDraftFields, String> {
@@ -89,23 +145,16 @@ fn parse_editable_draft(raw: &str) -> Result<EditedDraftFields, String> {
             continue;
         };
         let val = v.trim();
-        let split_csv = |s: &str| -> Vec<String> {
-            s.split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
         match k.trim().to_ascii_lowercase().as_str() {
-            "to" => to = split_csv(val),
-            "cc" => cc = split_csv(val),
-            "subject" => subject = val.to_string(),
-            "attachments" => attachments = split_csv(val),
+            "to" | "jid" => to = split_quote_aware_csv(val),
+            "cc" => cc = split_quote_aware_csv(val),
+            "subject" | "chat" => subject = val.to_string(),
+            "attachments" => attachments = split_quote_aware_csv(val),
             _ => {}
         }
     }
     if to.is_empty() {
-        return Err("Draft requires at least one recipient in `To:`.".into());
+        return Err("Draft requires at least one recipient in `To:` or `JID:`.".into());
     }
     Ok(EditedDraftFields {
         to,
@@ -220,8 +269,20 @@ fn resolve_editor_binary(prog: &str) -> PathBuf {
 }
 
 fn spawn_user_editor(editor_cmd: &str, file: &Path) -> Result<ExitStatus, String> {
-    if let Some((prog, args)) = split_editor_command(editor_cmd) {
+    if let Some((prog, mut args)) = split_editor_command(editor_cmd) {
         let resolved = resolve_editor_binary(&prog);
+        let base = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&prog)
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "code" | "code-oss" | "codium" | "cursor" | "zed" | "zeditor" | "subl"
+        ) && !args.iter().any(|a| a == "--wait" || a == "-w")
+        {
+            args.push("--wait".to_string());
+        }
         Command::new(&resolved)
             .args(&args)
             .arg(file)
@@ -239,11 +300,37 @@ fn spawn_user_editor(editor_cmd: &str, file: &Path) -> Result<ExitStatus, String
     }
 }
 
+pub fn preferred_user_editor() -> String {
+    std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_string())
+}
+
+/// Opens an existing file (such as a `~/.config/omafind/protocols/<name>.toml` recipe) directly
+/// in `$VISUAL`/`$EDITOR` and reports whether the contents changed.
+pub fn open_path_in_editor(path: &Path) -> Result<bool, String> {
+    let before = fs::read_to_string(path).unwrap_or_default();
+    let editor = preferred_user_editor();
+    let status = spawn_user_editor(&editor, path)?;
+    if !status.success() {
+        return Err(format!("Editor '{editor}' exited with non-zero status"));
+    }
+    let after = fs::read_to_string(path).unwrap_or_default();
+    Ok(after != before)
+}
+
 pub async fn edit_draft_in_editor(draft: &DraftRecord) -> Result<DraftRecord, String> {
     let dir = runtime_dir();
     let _ = ensure_secure_dir(&dir);
+    let ext = if draft.connector == "whatsapp" {
+        "txt"
+    } else {
+        "eml"
+    };
     let tmp = dir.join(format!(
-        "omafind-draft-{}-{}.eml",
+        "omafind-draft-{}-{}.{ext}",
         draft.draft_id,
         std::process::id()
     ));
@@ -251,11 +338,7 @@ pub async fn edit_draft_in_editor(draft: &DraftRecord) -> Result<DraftRecord, St
     fs::write(&tmp, &initial).map_err(|e| format!("Failed creating temp draft file: {e}"))?;
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
 
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
+    let editor = preferred_user_editor();
     let status = spawn_user_editor(&editor, &tmp)?;
 
     let edited = fs::read_to_string(&tmp).unwrap_or_default();
@@ -319,10 +402,12 @@ async fn review_draft(draft_id: String) -> Result<(), String> {
 
     loop {
         render_draft_header(&entry.draft);
-        print!(
-            "{} ",
-            bold("[s] Send now  [e] Edit in $EDITOR  [d] Discard  [q] Cancel:")
-        );
+        let send_label = if entry.draft.connector == "whatsapp" {
+            "[s] Send WhatsApp now  [e] Edit in $EDITOR  [d] Discard  [q] Cancel:"
+        } else {
+            "[s] Send email now  [e] Edit in $EDITOR  [d] Discard  [q] Cancel:"
+        };
+        print!("{} ", bold(send_label));
         io::stdout().flush().map_err(|e| e.to_string())?;
         let mut ans = String::new();
         io::stdin().read_line(&mut ans).map_err(|e| e.to_string())?;
@@ -398,12 +483,18 @@ pub async fn cmd_drafts(sub: DraftsSubcommand) -> Result<(), String> {
                 println!("{}", dim("No drafts."));
             } else {
                 for d in drafts {
+                    let chan = if d.connector == "whatsapp" {
+                        green("[whatsapp]")
+                    } else {
+                        cyan("[email]")
+                    };
                     println!(
-                        "{} {} -> {} | {}",
+                        "{} {} {} -> {} | {}",
                         cyan(&d.draft_id),
+                        chan,
                         yellow(&format!("[{}]", d.status)),
                         d.to.join(", "),
-                        bold(&d.subject)
+                        bold(&d.display_title())
                     );
                 }
             }
@@ -428,7 +519,7 @@ pub async fn cmd_drafts(sub: DraftsSubcommand) -> Result<(), String> {
                 "{} Updated draft {} ({})",
                 green("[ok]"),
                 cyan(&updated.draft_id),
-                updated.subject
+                updated.display_title()
             );
             Ok(())
         }
@@ -466,6 +557,50 @@ mod tests {
         assert_eq!(parsed.subject, draft.subject);
         assert_eq!(parsed.attachments, draft.attachments);
         assert_eq!(parsed.body, draft.body);
+    }
+
+    #[test]
+    fn editable_draft_preserves_quoted_display_names_and_whatsapp_headers() {
+        let email_draft = DraftRecord {
+            draft_id: "dr_quoted".into(),
+            connector: "email".into(),
+            to: vec![
+                "\"Rivera, Alex\" <alex@example.com>".into(),
+                "b@example.com".into(),
+            ],
+            cc: Vec::new(),
+            subject: "Re: Status".into(),
+            body: "Sounds good.".into(),
+            attachments: Vec::new(),
+            reply_to_message_id: None,
+            status: "pending".into(),
+            created_at: 0,
+            expires_at: 0,
+            sent_message_id: None,
+        };
+        let parsed_email = parse_editable_draft(&format_editable_draft(&email_draft)).unwrap();
+        assert_eq!(parsed_email.to, email_draft.to);
+
+        let wa_draft = DraftRecord {
+            draft_id: "dr_wa".into(),
+            connector: "whatsapp".into(),
+            to: vec!["15550109999@s.whatsapp.net".into()],
+            cc: Vec::new(),
+            subject: "Alex Rivera".into(),
+            body: "On my way!".into(),
+            attachments: Vec::new(),
+            reply_to_message_id: None,
+            status: "pending".into(),
+            created_at: 0,
+            expires_at: 0,
+            sent_message_id: None,
+        };
+        let rendered_wa = format_editable_draft(&wa_draft);
+        assert!(rendered_wa.contains("Channel: whatsapp\nJID: 15550109999@s.whatsapp.net\nChat: Alex Rivera\n---\n"));
+        let parsed_wa = parse_editable_draft(&rendered_wa).unwrap();
+        assert_eq!(parsed_wa.to, wa_draft.to);
+        assert_eq!(parsed_wa.subject, "Alex Rivera");
+        assert_eq!(parsed_wa.body, "On my way!");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::redact::redact_secrets;
 use crate::util::unix_secs;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub fn append_audit(tool: &str, detail: &str) {
     let path = audit_log_path();
@@ -16,7 +17,12 @@ pub fn append_audit(tool: &str, detail: &str) {
         "tool": tool,
         "detail": redact_secrets(detail),
     });
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    {
         let _ = writeln!(f, "{record}");
         let _ = ensure_secure_file(&path);
     }

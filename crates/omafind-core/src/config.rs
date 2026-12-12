@@ -37,6 +37,10 @@ pub struct OllamaConfig {
     pub chat_model: String,
     pub embed_model: String,
     pub fail_closed_on_private: bool,
+    /// Enable reasoning chains on thinking-capable Ollama models (e.g. `qwen3:*`, `qwen3.5:*`).
+    /// Defaults to `false` for fast, low-latency CPU synthesis; structured JSON and tool steps
+    /// always suppress thinking automatically.
+    pub thinking: bool,
 }
 
 impl Default for OllamaConfig {
@@ -47,6 +51,7 @@ impl Default for OllamaConfig {
             chat_model: "qwen2.5:3b".to_string(),
             embed_model: "nomic-embed-text".to_string(),
             fail_closed_on_private: true,
+            thinking: false,
         }
     }
 }
@@ -258,6 +263,13 @@ pub struct WhatsAppConnectorConfig {
     pub exclude_chats: Vec<String>,
 }
 
+impl WhatsAppConnectorConfig {
+    /// True when WhatsApp is enabled and explicitly opted into confirmed outbound sending (`read_only = false`).
+    pub fn can_send(&self) -> bool {
+        self.enabled && !self.read_only
+    }
+}
+
 impl Default for WhatsAppConnectorConfig {
     fn default() -> Self {
         Self {
@@ -285,15 +297,179 @@ pub struct ContactsConfig {
     pub aliases: HashMap<String, Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerMode {
+    /// Instant `<25ms` Tier-0 lookups; auto-plans complex, multi-step, analytical, or missed queries + `/plan`.
+    #[default]
+    Adaptive,
+    /// Plans every non-trivial LLM turn via the blind cloud planner.
+    Always,
+    /// Only invokes the cloud planner when explicitly requested (`/plan` or `--plan`).
+    Explicit,
+    /// Never calls `agy`; uses local Ollama schema micro-planner only.
+    LocalOnly,
+    /// Disables planning completely.
+    Off,
+}
+
+fn default_fast_planner_model() -> String {
+    "gemini-4-neon-low".to_string()
+}
+
+fn default_fallback_planner_model() -> String {
+    "claude-opus-5-5-low".to_string()
+}
+
+fn default_quota_cooldown_secs() -> u64 {
+    900
+}
+
+/// Zero-PII blind cloud planner configuration (backed by a warm isolated `agy` worker in `omafind-d`,
+/// with automatic local Ollama fallback whenever `--local` is active or `agy` is unavailable).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlannerConfig {
+    pub mode: PlannerMode,
+    /// Fast low-latency `agy` model pre-warmed on daemon startup for adaptive & `/plan` turns (~3.9s warm).
+    #[serde(default = "default_fast_planner_model")]
+    pub fast_model: String,
+    /// High-rigor `agy` model used when deep planning is requested (`/plan --high` or `--plan --deep`).
+    pub model: String,
+    /// Secondary `agy` model used when the primary planner model fails at the provider level
+    /// (usage quota exhausted, rate-limited, model unavailable). Receives the exact same
+    /// pseudonymized zero-PII prompt. Set to `""` to disable and fall straight back to local Ollama.
+    #[serde(default = "default_fallback_planner_model")]
+    pub fallback_model: String,
+    /// After a quota/rate-limit error, skip the exhausted primary model for this many seconds and
+    /// route planning directly to `fallback_model` (avoids paying a failed round-trip every turn).
+    #[serde(default = "default_quota_cooldown_secs")]
+    pub quota_cooldown_secs: u64,
+    /// Per-plan timeout in seconds before falling back gracefully to local Ollama.
+    pub timeout_secs: u64,
+    /// Recycle the persistent warm `agy` planner session after this many turns.
+    pub max_turns_per_session: usize,
+    /// Shut down the idle warm `agy` planner process after this many seconds of inactivity.
+    pub idle_ttl_secs: u64,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            mode: PlannerMode::Adaptive,
+            fast_model: default_fast_planner_model(),
+            model: "gemini-4-neon-high".to_string(),
+            fallback_model: default_fallback_planner_model(),
+            quota_cooldown_secs: default_quota_cooldown_secs(),
+            timeout_secs: 45,
+            max_turns_per_session: 16,
+            idle_ttl_secs: 600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteActionConfig {
+    /// Short command slug invoked via `/run <name>` in WhatsApp `Me (Self)`.
+    pub name: String,
+    /// Human-readable description shown in `/help`.
+    pub description: String,
+    /// Executable path or binary name (executed directly via `execve`, never through `sh -c`).
+    pub program: String,
+    /// Fixed argument vector passed to `program`.
+    pub args: Vec<String>,
+    /// Allow extra whitespace-separated arguments after `/run <name> ...` (default `false`).
+    pub allow_extra_args: bool,
+    /// Optional working directory (`~` expanded); defaults to `[remote].default_cwd`.
+    pub cwd: Option<String>,
+    /// Optional per-action timeout override in seconds.
+    pub timeout_secs: Option<u64>,
+    /// Require 2-step `/ok <code>` confirmation before executing (default `true`; set `false` for read-only actions).
+    #[serde(default = "default_true")]
+    pub confirm: bool,
+}
+
+impl Default for RemoteActionConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            program: String::new(),
+            args: Vec::new(),
+            allow_extra_args: false,
+            cwd: None,
+            timeout_secs: None,
+            confirm: true,
+        }
+    }
+}
+
+/// WhatsApp Workstation Command Centre configuration (`Me (Self)` cryptographic self-chat only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteControlConfig {
+    /// Master switch for the WhatsApp `Me (Self)` Command Centre.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Enable `/agy <task>` delegation to headless Antigravity CLI (2-step `/ok` gated).
+    #[serde(default = "default_true")]
+    pub enable_agy: bool,
+    /// Run headless `/agy` tasks inside Antigravity's OS sandbox (`--sandbox --mode accept-edits`).
+    #[serde(default = "default_true")]
+    pub agy_sandbox: bool,
+    /// Pass `--dangerously-skip-permissions` to `/agy` for fully autonomous unsandboxed runs (default `false`).
+    pub agy_skip_permissions: bool,
+    /// Default model for `/agy` tasks (empty uses `agy`'s configured default model).
+    pub agy_model: String,
+    /// Enable `/sh <cmd>` bounded shell execution (always 2-step `/ok` gated + desktop alert + audit log).
+    #[serde(default = "default_true")]
+    pub enable_shell: bool,
+    /// Time-to-live in seconds for 2-step `/ok <code>` confirmation challenges (default 300s).
+    pub confirm_ttl_secs: u64,
+    /// Maximum age in seconds for an incoming live WhatsApp command stanza (prevents stale offline replay).
+    pub max_command_age_secs: u64,
+    /// Default execution timeout in seconds for `/run`, `/agy`, and `/sh` jobs.
+    pub default_timeout_secs: u64,
+    /// Default working directory for `/run`, `/agy`, and `/sh` (`~` expanded).
+    pub default_cwd: String,
+    /// Emit desktop notifications (`notify-send`) on mutating command challenges and executions.
+    #[serde(default = "default_true")]
+    pub notify_desktop: bool,
+    /// User-defined named workstation automations invoked via `/run <name>`.
+    pub actions: Vec<RemoteActionConfig>,
+}
+
+impl Default for RemoteControlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            enable_agy: true,
+            agy_sandbox: true,
+            agy_skip_permissions: false,
+            agy_model: String::new(),
+            enable_shell: true,
+            confirm_ttl_secs: 300,
+            max_command_age_secs: 120,
+            default_timeout_secs: 300,
+            default_cwd: "~".into(),
+            notify_desktop: true,
+            actions: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OmafindConfig {
     pub privacy: PrivacyConfig,
     pub ollama: OllamaConfig,
     pub ai: AiConfig,
+    pub planner: PlannerConfig,
     pub indexer: IndexerConfig,
     pub connectors: ConnectorsConfig,
     pub contacts: ContactsConfig,
+    pub remote: RemoteControlConfig,
 }
 
 pub fn save_config(cfg: &OmafindConfig) -> Result<(), String> {

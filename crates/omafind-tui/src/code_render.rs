@@ -9,7 +9,7 @@
 //!   inside the left rail and copy-paste cleanly without line-number clutter.
 
 use crate::theme::ThemePalette;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 const SHELL_LANGS: &[&str] = &[
@@ -43,6 +43,31 @@ const GENERIC_KEYWORDS: &[&str] = &[
     "GROUP", "BY", "LIMIT", "INSERT", "UPDATE", "DELETE", "CREATE", "TABLE",
 ];
 
+const CODE_FILE_EXTS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "json", "toml", "yaml", "yml", "sql", "c", "h", "cpp",
+    "hpp", "cc", "go", "java", "kt", "lua", "qml", "css", "html", "xml", "conf", "ini",
+];
+
+/// Highlights a single source line based on file extension (used by the split-pane document inspector).
+/// Returns `None` for plain text / markdown / prose files so callers can render them normally.
+pub fn highlight_line_for_path(
+    path: &str,
+    line: &str,
+    t: &ThemePalette,
+) -> Option<Vec<(String, Style)>> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if SHELL_LANGS.contains(&ext.as_str()) {
+        Some(highlight_shell_line(&expand_tabs(line, 4), t, false))
+    } else if CODE_FILE_EXTS.contains(&ext.as_str()) {
+        Some(highlight_generic_line(&expand_tabs(line, 4), t))
+    } else {
+        None
+    }
+}
+
 /// Renders a fenced code block into `out` as a crisp, uniform-width recessed card.
 pub fn render_code_block(
     out: &mut Vec<Line<'_>>,
@@ -51,7 +76,7 @@ pub fn render_code_block(
     t: &ThemePalette,
     avail_width: usize,
 ) {
-    let block_w = avail_width.min(104).max(20);
+    let block_w = avail_width.min(104).max(avail_width.min(20));
     // Layout per code row: "▎" (1) + "  " (2) + code (code_w) + " " (1) = block_w
     let left_chrome_w = 3usize;
     let right_pad_w = 1usize;
@@ -79,7 +104,7 @@ pub fn render_code_block(
 
     // Top architectural header row inside the recessed surface:
     //   ▎  bash ─────────────────────────────────────────────────
-    let header_rule_color = lerp_color(bg, t.border_muted, 0.55);
+    let header_rule_color = ThemePalette::lerp(bg, t.border_muted, 0.55);
     let lang_w = Span::raw(display_lang).width();
     let rule_len = block_w.saturating_sub(left_chrome_w + lang_w + 2);
     let mut header_spans = vec![
@@ -675,7 +700,7 @@ fn highlight_generic_line(line: &str, t: &ThemePalette) -> Vec<(String, Style)> 
 
 /// Soft-wraps styled tokens to `max_w` terminal display cells per row, preserving syntax colors
 /// and adding a subtle `cont_indent`-space continuation indent on wrapped rows.
-fn wrap_styled_spans(
+pub(crate) fn wrap_styled_spans(
     tokens: Vec<(String, Style)>,
     max_w: usize,
     cont_indent: usize,
@@ -758,21 +783,6 @@ fn slice_end(chars: &[(usize, char)], idx: usize, total_len: usize) -> usize {
         chars[idx].0
     } else {
         total_len
-    }
-}
-
-fn lerp_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    match (a, b) {
-        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
-            let mix = |x: u8, y: u8| -> u8 {
-                (x as f32 + (y as f32 - x as f32) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
-        }
-        _ => b,
     }
 }
 

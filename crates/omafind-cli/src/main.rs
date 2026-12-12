@@ -10,6 +10,7 @@ mod handoff;
 mod mcp;
 mod output;
 mod search;
+mod setup;
 mod wayland_capture;
 
 use ask::{cmd_ask, AskOptions};
@@ -28,7 +29,9 @@ use omafind_core::paths::{
     config_path, db_path, expand_home, home_dir, screen_context_path, socket_path,
 };
 use omafind_core::policy::{PolicyMatcher, Sensitivity};
-use omafind_tui::{run_tui, LaunchOptions, ScopeTab, TuiExitAction};
+use omafind_tui::{
+    run_tui, EditorOutcome, EditorTarget, LaunchOptions, ScopeTab, TuiExitAction,
+};
 use search::{cmd_read, cmd_search, cmd_thread, SearchOptions};
 use serde_json::json;
 use std::io::IsTerminal;
@@ -58,6 +61,12 @@ enum Commands {
     },
     /// Verify omafind-d, Ollama, AI keys, MCP wiring, context tools, and Hyprland bindings
     Doctor,
+    /// Guided first-time setup wizard (Ollama, folders, Email, WhatsApp, MCP)
+    Setup {
+        /// Run non-interactive checks and starter scaffolding without prompting
+        #[arg(long)]
+        non_interactive: bool,
+    },
     /// Run a live search latency, contact-graph, and precision benchmark against omafind-d
     Eval {
         /// Optional custom queries to benchmark (defaults to built-in contact/group/doc smoke checks)
@@ -110,6 +119,9 @@ enum Commands {
         web: bool,
         #[arg(long)]
         deep: bool,
+        /// Force zero-PII blind cloud DAG planning (`agy` / Gemini 4 Neon) + local Qwen execution
+        #[arg(long)]
+        plan: bool,
         #[arg(long)]
         allow_cloud_once: bool,
         #[arg(long)]
@@ -186,6 +198,22 @@ enum Commands {
         #[command(subcommand)]
         sub: RootsSubcommand,
     },
+    /// List, inspect, scaffold, or run declarative TOML protocol recipes
+    Protocol {
+        #[command(subcommand)]
+        sub: ProtocolSubcommand,
+    },
+    /// Inspect or follow WhatsApp Command Centre triggers, confirmations, traces, and responses
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, short = 'f')]
+        follow: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Hand off screen/search context into an Antigravity (`agy`) session
     Handoff {
         #[arg(long)]
@@ -215,6 +243,33 @@ enum RootsSubcommand {
     Remove { path: String },
 }
 
+#[derive(Subcommand)]
+enum ProtocolSubcommand {
+    /// List installed protocol recipes and recent persisted runs
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the steps and TOML definition of a protocol recipe
+    Show { name: String },
+    /// Execute (or --dry-run preview) a protocol recipe via omafind-d
+    Run {
+        name: String,
+        note: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Scaffold a new starter TOML recipe in ~/.config/omafind/protocols/<name>.toml
+    New {
+        name: String,
+        /// Immediately open the newly created recipe in $VISUAL/$EDITOR
+        #[arg(short, long)]
+        edit: bool,
+    },
+    /// Edit (or scaffold and edit) a protocol recipe in $VISUAL/$EDITOR
+    Edit { name: String },
+}
+
 fn find_daemon_bin() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         let sibling = exe.with_file_name("omafind-d");
@@ -241,6 +296,21 @@ pub fn delegate_to_daemon_bin(args: &[String]) -> Result<(), String> {
     Err(format!("Failed executing {}: {err}", bin.display()))
 }
 
+pub(crate) fn run_daemon_subcommand(args: &[&str]) -> Result<(), String> {
+    let bin = find_daemon_bin().ok_or_else(|| {
+        "omafind-d binary not found (build with `cargo build --release --bin omafind-d` or run `omafind update`).".to_string()
+    })?;
+    let status = Command::new(&bin)
+        .args(args)
+        .status()
+        .map_err(|e| format!("Failed running {}: {e}", bin.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("`{} {}` exited with non-zero status.", bin.display(), args.join(" ")))
+    }
+}
+
 async fn cmd_status(as_json: bool) -> Result<(), String> {
     let cfg = load_or_init_config()?;
     let (running, pid, stats, roots, email_enabled, email_address, whatsapp_enabled, ollama) =
@@ -253,6 +323,7 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                 email_address,
                 whatsapp_enabled,
                 ollama,
+                ..
             }) => (
                 true,
                 Some(pid),
@@ -352,7 +423,11 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                 "disabled"
             },
             if whatsapp_enabled {
-                "enabled (read-only)"
+                if cfg.connectors.whatsapp.read_only {
+                    "enabled (read-only)"
+                } else {
+                    "enabled (read+send)"
+                }
             } else {
                 "disabled"
             }
@@ -443,22 +518,52 @@ async fn cmd_sync(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_root_path(raw: &str) -> String {
+    let home = home_dir();
+    let p = expand_home(raw);
+    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+    if let Ok(rel) = canon.strip_prefix(&home) {
+        if rel.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rel.display())
+        }
+    } else {
+        canon.to_string_lossy().into_owned()
+    }
+}
+
+pub(crate) fn add_indexed_root(path: &str, sensitivity: Sensitivity) -> Result<String, String> {
+    let mut cfg = load_or_init_config()?;
+    let expanded = expand_home(path);
+    if !expanded.is_dir() {
+        return Err(format!("Directory does not exist: {}", expanded.display()));
+    }
+    let norm = normalize_root_path(path);
+    let msg = if let Some(existing) = cfg
+        .indexer
+        .roots
+        .iter_mut()
+        .find(|r| expand_home(&r.path) == expanded || r.path == norm)
+    {
+        existing.sensitivity = sensitivity;
+        format!("Updated root {norm} ({})", sensitivity.as_str())
+    } else {
+        cfg.indexer.roots.push(RootConfig {
+            path: norm.clone(),
+            sensitivity,
+        });
+        format!("Added indexed root {norm} ({})", sensitivity.as_str())
+    };
+    save_config(&cfg)?;
+    let _ = Command::new("systemctl")
+        .args(["--user", "try-restart", "omafind-d.service"])
+        .status();
+    Ok(msg)
+}
+
 async fn cmd_roots(sub: RootsSubcommand) -> Result<(), String> {
     let mut cfg = load_or_init_config()?;
-    let home = home_dir();
-    let normalize = |raw: &str| -> String {
-        let p = expand_home(raw);
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
-        if let Ok(rel) = canon.strip_prefix(&home) {
-            if rel.as_os_str().is_empty() {
-                "~".to_string()
-            } else {
-                format!("~/{}", rel.display())
-            }
-        } else {
-            canon.to_string_lossy().into_owned()
-        }
-    };
 
     match sub {
         RootsSubcommand::List => {
@@ -474,36 +579,14 @@ async fn cmd_roots(sub: RootsSubcommand) -> Result<(), String> {
             Ok(())
         }
         RootsSubcommand::Add { path, sensitivity } => {
-            let expanded = expand_home(&path);
-            if !expanded.is_dir() {
-                return Err(format!("Directory does not exist: {}", expanded.display()));
-            }
-            let norm = normalize(&path);
             let sens = Sensitivity::from_str_loose(&sensitivity);
-            if let Some(existing) = cfg
-                .indexer
-                .roots
-                .iter_mut()
-                .find(|r| expand_home(&r.path) == expanded || r.path == norm)
-            {
-                existing.sensitivity = sens;
-                println!("[omafind] Updated root {norm} ({})", sens.as_str());
-            } else {
-                cfg.indexer.roots.push(RootConfig {
-                    path: norm.clone(),
-                    sensitivity: sens,
-                });
-                println!("[omafind] Added indexed root {norm} ({})", sens.as_str());
-            }
-            save_config(&cfg)?;
-            let _ = Command::new("systemctl")
-                .args(["--user", "try-restart", "omafind-d.service"])
-                .status();
+            let msg = add_indexed_root(&path, sens)?;
+            println!("[omafind] {msg}");
             Ok(())
         }
         RootsSubcommand::Remove { path } => {
             let expanded = expand_home(&path);
-            let norm = normalize(&path);
+            let norm = normalize_root_path(&path);
             let before = cfg.indexer.roots.len();
             cfg.indexer
                 .roots
@@ -528,8 +611,26 @@ async fn launch_tui_session(opts: LaunchOptions) -> Result<(), String> {
                 .into(),
         );
     }
-    match run_tui(opts, |draft| async move {
-        drafts::edit_draft_in_editor(&draft).await
+    match run_tui(opts, |target| async move {
+        match target {
+            EditorTarget::Draft(draft) => {
+                let updated = drafts::edit_draft_in_editor(&draft).await?;
+                Ok(EditorOutcome::Draft(Box::new(updated)))
+            }
+            EditorTarget::File { name, path } => {
+                let changed = drafts::open_path_in_editor(&path)?;
+                let validation_error = match std::fs::read_to_string(&path) {
+                    Ok(raw) => omafind_core::protocols::validate_protocol_toml(&raw).err(),
+                    Err(e) => Some(format!("Read error: {e}")),
+                };
+                Ok(EditorOutcome::File {
+                    name,
+                    path,
+                    changed,
+                    validation_error,
+                })
+            }
+        }
     })
     .await?
     {
@@ -713,6 +814,7 @@ async fn main() {
             local,
             web,
             deep,
+            plan,
             allow_cloud_once,
             screen,
         }) => {
@@ -727,6 +829,8 @@ async fn main() {
                     force_llm: deep,
                     allow_cloud_once,
                     include_screen: screen,
+                    force_plan: plan,
+                    deep_plan: plan && deep,
                 })
                 .await
             }
@@ -810,10 +914,18 @@ async fn main() {
             }
         }
         Some(Commands::Auth { sub }) => run_auth_command(sub).await,
+        Some(Commands::Setup { non_interactive }) => setup::cmd_setup(non_interactive).await,
         Some(Commands::Drafts { sub }) => cmd_drafts(sub).await,
         Some(Commands::Mcp) => run_mcp_server().await,
         Some(Commands::McpSetup { dry_run }) => cmd_mcp_setup(dry_run),
         Some(Commands::Roots { sub }) => cmd_roots(sub).await,
+        Some(Commands::Protocol { sub }) => cmd_protocol(sub).await,
+        Some(Commands::Audit {
+            limit,
+            status,
+            follow,
+            json,
+        }) => cmd_audit(limit, status, follow, json).await,
         Some(Commands::Handoff {
             cwd,
             query,
@@ -833,6 +945,306 @@ async fn main() {
     if let Err(err) = res {
         eprintln!("[omafind] error: {err}");
         std::process::exit(1);
+    }
+}
+
+async fn cmd_protocol(sub: ProtocolSubcommand) -> Result<(), String> {
+    match sub {
+        ProtocolSubcommand::List { json } => {
+            let _ = omafind_core::protocols::ensure_starter_protocol_if_missing();
+            let (protocols, runs) = match send_ipc_request(&DaemonRequest::ListProtocols {
+                runs_limit: Some(10),
+            })
+            .await
+            {
+                Ok(DaemonResponse::ProtocolsList { protocols, runs }) => (protocols, runs),
+                _ => (omafind_core::protocols::load_all_protocols(), Vec::new()),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "protocols": protocols,
+                        "recent_runs": runs,
+                    }))
+                    .unwrap_or_else(|_| "{}".into())
+                );
+                return Ok(());
+            }
+            if protocols.is_empty() {
+                println!(
+                    "No protocols found in {}. Create one with: omafind protocol new <name>",
+                    omafind_core::paths::protocols_dir().display()
+                );
+                return Ok(());
+            }
+            println!("Protocols ({})", protocols.len());
+            println!("---------");
+            for p in &protocols {
+                let trigs = if p.triggers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", p.triggers.join(", "))
+                };
+                println!(
+                    "  {} ({} steps){} — {}",
+                    p.name,
+                    p.steps.len(),
+                    trigs,
+                    p.description
+                );
+            }
+            if !runs.is_empty() {
+                println!("\nRecent Runs");
+                println!("-----------");
+                for r in runs.iter().take(6) {
+                    let ts = omafind_core::util::format_unix_local(r.updated_at);
+                    let code = r
+                        .challenge_code
+                        .as_deref()
+                        .map(|c| format!(" · /ok {c}"))
+                        .unwrap_or_default();
+                    println!("  [{ts}] {} · {} ({}){code}", r.protocol_name, r.status, r.run_id);
+                }
+            }
+            Ok(())
+        }
+        ProtocolSubcommand::Show { name } => {
+            let Some(spec) = omafind_core::protocols::find_protocol(&name) else {
+                return Err(format!("Protocol `{name}` not found."));
+            };
+            println!("Protocol: {} ({})", spec.name, spec.file_path);
+            if !spec.description.is_empty() {
+                println!("Description: {}", spec.description);
+            }
+            if !spec.triggers.is_empty() {
+                println!("Triggers: {}", spec.triggers.join(", "));
+            }
+            println!("Steps:");
+            for (i, s) in spec.steps.iter().enumerate() {
+                let lbl = s.label.as_deref().unwrap_or(&s.id);
+                println!("  {}. [{}] {} ({})", i + 1, s.id, lbl, s.op.as_str());
+            }
+            Ok(())
+        }
+        ProtocolSubcommand::Run {
+            name,
+            note,
+            dry_run,
+        } => {
+            let note_str = note.join(" ").trim().to_string();
+            match send_ipc_request(&DaemonRequest::RunProtocol {
+                name: name.clone(),
+                note: (!note_str.is_empty()).then_some(note_str),
+                dry_run,
+            })
+            .await?
+            {
+                DaemonResponse::ProtocolRunOutcome { run } => {
+                    println!(
+                        "Protocol `{}` [{}] — {}",
+                        run.protocol_name, run.run_id, run.status
+                    );
+                    for step in &run.trace_steps {
+                        println!("  {step}");
+                    }
+                    if !run.summary.trim().is_empty() {
+                        println!("\n{}", run.summary.trim());
+                    }
+                    if run.status == "failed" {
+                        return Err(format!("Protocol `{}` failed.", run.protocol_name));
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected daemon response.".into()),
+            }
+        }
+        ProtocolSubcommand::New { name, edit } => {
+            let path = omafind_core::protocols::write_protocol_scaffold(&name)?;
+            println!("Created protocol recipe: {}", path.display());
+            if edit {
+                drafts::open_path_in_editor(&path)?;
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+                omafind_core::protocols::validate_protocol_toml(&raw)?;
+                println!("Validated protocol recipe: {}", path.display());
+            }
+            Ok(())
+        }
+        ProtocolSubcommand::Edit { name } => {
+            let path = if let Some(spec) = omafind_core::protocols::find_protocol(&name) {
+                PathBuf::from(spec.file_path)
+            } else {
+                let p = omafind_core::protocols::write_protocol_scaffold(&name)?;
+                println!("Scaffolded new protocol recipe: {}", p.display());
+                p
+            };
+            let changed = drafts::open_path_in_editor(&path)?;
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+            let spec = omafind_core::protocols::validate_protocol_toml(&raw)?;
+            println!(
+                "{} protocol `{}` ({} step{}, {})",
+                if changed { "Updated" } else { "Validated" },
+                spec.name,
+                spec.steps.len(),
+                if spec.steps.len() == 1 { "" } else { "s" },
+                path.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_audit(
+    limit: usize,
+    status: Option<String>,
+    follow: bool,
+    json: bool,
+) -> Result<(), String> {
+    use omafind_core::util::format_unix_local;
+
+    let fetch = |lim: usize, st: Option<String>| async move {
+        match send_ipc_request(&DaemonRequest::ListRemoteAudit {
+            limit: Some(lim),
+            status: st.clone(),
+        })
+        .await
+        {
+            Ok(DaemonResponse::RemoteAuditList { entries }) => Ok(entries),
+            Ok(DaemonResponse::Error { message }) => Err(message),
+            _ => {
+                let db = IndexDb::open(&db_path())?;
+                db.list_remote_audit(lim, st.as_deref())
+            }
+        }
+    };
+
+    let print_entry = |e: &omafind_core::db::RemoteAuditRecord| {
+        if json {
+            if let Ok(line) = serde_json::to_string(e) {
+                println!("{line}");
+            }
+            return;
+        }
+        let ts = format_unix_local(e.updated_at);
+        let dur = e
+            .elapsed_ms
+            .map(|ms| {
+                if ms >= 1000 {
+                    format!(" ({:.1}s)", ms as f64 / 1000.0)
+                } else {
+                    format!(" ({ms}ms)")
+                }
+            })
+            .unwrap_or_default();
+        let code_tag = e
+            .challenge_code
+            .as_deref()
+            .map(|c| format!(" [code:{c}]"))
+            .unwrap_or_default();
+        let job_tag = e
+            .job_id
+            .as_deref()
+            .map(|j| format!(" [job:{j}]"))
+            .unwrap_or_default();
+        let sess_tag = e
+            .conversation_id
+            .as_deref()
+            .map(|c| {
+                if c.starts_with("wa-") || c.starts_with("chat-") || e.verb.starts_with("/ask") {
+                    let s = c
+                        .strip_prefix("wa-")
+                        .or_else(|| c.strip_prefix("chat-"))
+                        .unwrap_or(c);
+                    format!(" [chat:{}]", &s[..s.len().min(8)])
+                } else {
+                    let short = c.split('-').next().unwrap_or(c);
+                    format!(" [agy:{short}]")
+                }
+            })
+            .unwrap_or_default();
+        println!(
+            "[{ts}] {:<16} {:<8}{code_tag}{job_tag}{sess_tag}{dur}  {}",
+            e.status, e.verb, e.command_text
+        );
+        if let Some(ref cid) = e.conversation_id {
+            if cid.starts_with("wa-") || cid.starts_with("chat-") || e.verb.starts_with("/ask") {
+                println!("    · chat thread: {cid} (open via /history in TUI)");
+            } else {
+                println!("    · resume: agy -r {cid}");
+            }
+        }
+        for step in &e.trace_steps {
+            println!("    · {step}");
+        }
+        if !e.response_text.trim().is_empty() {
+            let preview: String = e
+                .response_text
+                .lines()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join("\n      ");
+            println!("    → {preview}");
+        }
+    };
+
+    let mut initial = fetch(limit, status.clone()).await?;
+    initial.reverse(); // chronological oldest -> newest for terminal reading
+    let mut seen: std::collections::HashMap<String, (i64, String, usize)> =
+        std::collections::HashMap::new();
+    if initial.is_empty() && !json && !follow {
+        println!("No WhatsApp Command Centre audit events recorded yet.");
+        return Ok(());
+    }
+    for e in &initial {
+        print_entry(e);
+        seen.insert(
+            e.id.clone(),
+            (e.updated_at, e.status.clone(), e.trace_steps.len()),
+        );
+    }
+    if !follow {
+        return Ok(());
+    }
+
+    let mut seq = match send_ipc_request(&DaemonRequest::WaitForUpdate {
+        since_seq: 0,
+        timeout_ms: Some(1000),
+    })
+    .await
+    {
+        Ok(DaemonResponse::UpdateNotification { seq, .. }) => seq,
+        _ => 0,
+    };
+
+    loop {
+        if let Ok(DaemonResponse::UpdateNotification {
+            seq: next_seq,
+            changed,
+            ..
+        }) = send_ipc_request(&DaemonRequest::WaitForUpdate {
+            since_seq: seq,
+            timeout_ms: Some(15_000),
+        })
+        .await
+        {
+            seq = next_seq;
+            if !changed {
+                continue;
+            }
+        }
+        if let Ok(mut entries) = fetch(limit.max(20), status.clone()).await {
+            entries.reverse();
+            for e in entries {
+                let sig = (e.updated_at, e.status.clone(), e.trace_steps.len());
+                if seen.get(&e.id) != Some(&sig) {
+                    print_entry(&e);
+                    seen.insert(e.id, sig);
+                }
+            }
+        }
     }
 }
 
@@ -888,6 +1300,7 @@ mod tests {
         assert!(names.contains(&"omafind_query_private"));
         assert!(names.contains(&"omafind_get_thread"));
         assert!(names.contains(&"omafind_create_email_draft"));
+        assert!(names.contains(&"omafind_create_whatsapp_draft"));
         assert!(names.contains(&"omafind_send_email_draft"));
         assert!(!names.contains(&"files_search"));
         assert!(!names.contains(&"clipboard_search_history"));

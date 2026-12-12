@@ -77,6 +77,20 @@ pub async fn cmd_doctor() -> Result<(), String> {
                 if email_enabled { "enabled" } else { "disabled" },
                 if whatsapp_enabled { "enabled" } else { "disabled" }
             ));
+            if whatsapp_enabled {
+                if cfg.remote.enabled && cfg.connectors.whatsapp.can_send() {
+                    ok(&format!(
+                        "WhatsApp Command Centre (`Me (Self)`): active (2-step /ok gate, actions: {}, agy: {}, shell: {})",
+                        cfg.remote.actions.len(),
+                        if cfg.remote.enable_agy { "on" } else { "off" },
+                        if cfg.remote.enable_shell { "gated" } else { "off" }
+                    ));
+                } else if cfg.remote.enabled {
+                    warn("WhatsApp Command Centre requires `read_only = false` under `[connectors.whatsapp]` in config.toml");
+                } else {
+                    ok("WhatsApp Command Centre: disabled (`[remote].enabled = false`)");
+                }
+            }
         }
         Ok(DaemonResponse::Error { message }) => fail(&format!("omafind-d IPC error: {message}")),
         Err(e) => warn(&format!(
@@ -99,6 +113,29 @@ pub async fn cmd_doctor() -> Result<(), String> {
         ok("Tavily web-search key configured");
     } else {
         warn("Tavily API key not set (web search disabled; run: omafind auth add-ai)");
+    }
+
+    let agy_ready = cmd_in_path("agy")
+        || home_dir()
+            .join(".gemini/antigravity-cli/bin/agy")
+            .is_file()
+        || home_dir().join(".local/bin/agy").is_file();
+    let mode_label = format!("{:?}", cfg.planner.mode).to_ascii_lowercase();
+    if agy_ready && !matches!(cfg.planner.mode, omafind_core::config::PlannerMode::Off | omafind_core::config::PlannerMode::LocalOnly) {
+        let fallback_lbl = if cfg.planner.fallback_model.trim().is_empty() {
+            "off".to_string()
+        } else {
+            cfg.planner.fallback_model.trim().to_string()
+        };
+        ok(&format!(
+            "Blind DAG planner: {mode_label} (fast: {}, deep: {}, quota fallback: {fallback_lbl} -> local {}) [zero-PII]",
+            cfg.planner.fast_model, cfg.planner.model, cfg.ollama.chat_model
+        ));
+    } else {
+        ok(&format!(
+            "DAG planner: {mode_label} (local Ollama: {})",
+            cfg.ollama.chat_model
+        ));
     }
 
     let mcp_cfg = home_dir().join(".gemini").join("config").join("mcp_config.json");

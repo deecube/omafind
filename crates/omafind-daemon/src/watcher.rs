@@ -1,27 +1,66 @@
 //! Kernel `inotify` filesystem watcher with debounced batch re-indexing and clean shutdown.
 
-use crate::indexer::{index_file, IndexFileOutcome};
+use crate::indexer::{index_file, walk_dir_collect, IndexFileOutcome};
 use crate::state::DaemonState;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use omafind_core::extract::is_supported_file;
+use omafind_core::policy::PolicyMatcher;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+fn register_non_excluded_dirs(
+    watcher: &mut RecommendedWatcher,
+    dir: &Path,
+    policy: &PolicyMatcher,
+    depth: usize,
+) {
+    if depth > 24 || policy.is_excluded(dir) {
+        return;
+    }
+    let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let sub = entry.path();
+        if !policy.is_excluded(&sub) {
+            register_non_excluded_dirs(watcher, &sub, policy, depth + 1);
+        }
+    }
+}
+
 pub(crate) fn start_fs_watcher(
     state: Arc<DaemonState>,
     mut shutdown_rx: oneshot::Receiver<()>,
-) -> (Option<RecommendedWatcher>, JoinHandle<()>) {
+) -> (Arc<Mutex<Option<RecommendedWatcher>>>, JoinHandle<()>) {
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<PathBuf>();
+    let policy_cb = state.policy.clone();
     let mut watcher: Option<RecommendedWatcher> =
         notify::recommended_watcher(move |res: Result<Event, _>| {
             if let Ok(ev) = res {
+                let is_remove = matches!(ev.kind, EventKind::Remove(_));
                 match ev.kind {
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
                         for p in ev.paths {
-                            let _ = fs_tx.send(p);
+                            if policy_cb.is_excluded(&p) {
+                                continue;
+                            }
+                            // Forward removes, directories (moves/renames), and supported files;
+                            // drop build/temp noise (`.swp`, `4913`, `.rmeta`, `.o`) at the source.
+                            if is_remove || is_supported_file(&p) || p.is_dir() || !p.exists() {
+                                let _ = fs_tx.send(p);
+                            }
                         }
                     }
                     _ => {}
@@ -33,10 +72,12 @@ pub(crate) fn start_fs_watcher(
     if let Some(ref mut w) = watcher {
         for (root, _) in state.policy.resolved_roots() {
             if root.exists() {
-                let _ = w.watch(root, RecursiveMode::Recursive);
+                register_non_excluded_dirs(w, root, &state.policy, 0);
             }
         }
     }
+    let watcher_arc = Arc::new(Mutex::new(watcher));
+    let watcher_worker = Arc::clone(&watcher_arc);
 
     let handle = tokio::spawn(async move {
         let mut pending: HashSet<PathBuf> = HashSet::new();
@@ -60,10 +101,27 @@ pub(crate) fn start_fs_watcher(
 
             let batch: Vec<PathBuf> = pending.drain().collect();
             let st = Arc::clone(&state);
+            let w_arc = Arc::clone(&watcher_worker);
             let changed_fs = tokio::task::spawn_blocking(move || {
                 let mut any_changed = false;
                 for path in batch {
-                    if matches!(
+                    if path.is_dir() && !st.policy.is_excluded(&path) {
+                        if let Ok(mut guard) = w_arc.lock() {
+                            if let Some(ref mut w) = *guard {
+                                register_non_excluded_dirs(w, &path, &st.policy, 0);
+                            }
+                        }
+                        let mut nested = Vec::new();
+                        walk_dir_collect(&path, &st.policy, &mut nested, 0);
+                        for child in nested {
+                            if matches!(
+                                index_file(&st, &child),
+                                Ok(IndexFileOutcome::Indexed | IndexFileOutcome::Removed)
+                            ) {
+                                any_changed = true;
+                            }
+                        }
+                    } else if matches!(
                         index_file(&st, &path),
                         Ok(IndexFileOutcome::Indexed | IndexFileOutcome::Removed)
                     ) {
@@ -81,5 +139,5 @@ pub(crate) fn start_fs_watcher(
         }
     });
 
-    (watcher, handle)
+    (watcher_arc, handle)
 }

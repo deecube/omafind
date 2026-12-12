@@ -10,8 +10,8 @@ use crate::chunker::ChunkInput;
 use crate::policy::Sensitivity;
 use crate::redact::redact_secrets;
 use crate::util::unix_secs;
-use crate::vector::{cosine_similarity, decode_f32_blob};
-use rusqlite::{params, params_from_iter, types::Value, OptionalExtension};
+use crate::vector::cosine_similarity_le_blob;
+use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 
 pub struct DocumentUpsert<'a> {
@@ -37,8 +37,36 @@ impl IndexDb {
             .map_err(|e| e.to_string())
     }
 
+    pub fn get_all_doc_signatures(&self) -> Result<HashMap<String, (i64, String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, mtime_ns, content_hash, sensitivity FROM documents")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    (
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (p, sig) = r.map_err(|e| e.to_string())?;
+            out.insert(p, sig);
+        }
+        Ok(out)
+    }
+
     pub fn upsert_document(&mut self, doc: &DocumentUpsert<'_>) -> Result<(), String> {
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let now = unix_secs();
 
         let existing_id: Option<i64> = tx
@@ -111,6 +139,22 @@ impl IndexDb {
             .map_err(|e| e.to_string())
     }
 
+    /// Removes an exact document path AND any documents nested inside `path_or_dir/`
+    /// (used when a directory is deleted or moved away).
+    pub fn delete_documents_under_prefix(&self, path_or_dir: &str) -> Result<usize, String> {
+        let trimmed = path_or_dir.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let prefix_pattern = format!("{}/%", escape_like(trimmed));
+        self.conn
+            .execute(
+                "DELETE FROM documents WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+                params![trimmed, prefix_pattern],
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn prune_missing(&mut self, live_paths: &HashSet<String>) -> Result<usize, String> {
         let existing: Vec<String> = {
             let mut stmt = self
@@ -132,7 +176,10 @@ impl IndexDb {
             return Ok(0);
         }
 
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mut removed = 0usize;
         {
             let mut del = tx
@@ -175,6 +222,47 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn set_chunk_embeddings_batch(
+        &mut self,
+        items: &[(i64, Vec<u8>)],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE chunks SET embedding = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (chunk_id, blob) in items {
+                updated += stmt
+                    .execute(params![blob.as_slice(), chunk_id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
+    pub fn has_exact_document(&self, path: &str) -> Result<bool, String> {
+        let p = path.trim();
+        if p.is_empty() {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM documents WHERE path = ?1)",
+                params![p],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn search_documents(
         &self,
         query: &str,
@@ -185,12 +273,28 @@ impl IndexDb {
     ) -> Result<Vec<DocumentHit>, String> {
         let clamped_limit = limit.clamp(1, 50);
 
+        // When `path_prefix` targets an exact single indexed file, search across its interior
+        // chunks directly (without collapsing all chunks of that file into a single `by_path` row
+        // or falling back to `documents_fts` line 1).
+        if let Some(exact_path) = path_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+            if self.has_exact_document(exact_path)? {
+                return self.search_chunks_in_document(
+                    exact_path,
+                    query,
+                    allow_private,
+                    clamped_limit,
+                );
+            }
+        }
+
         if query.trim().is_empty() {
             return self.recent_documents(path_prefix, file_types, allow_private, clamped_limit);
         }
 
+        // Pure stopword/filler query (e.g. typing `"can you find the"`): do not fall back to
+        // unrelated recent documents or full scans.
         let Some(strict_match) = build_fts_match(query, false) else {
-            return self.recent_documents(path_prefix, file_types, allow_private, clamped_limit);
+            return Ok(Vec::new());
         };
 
         let terms = extract_search_terms(query);
@@ -198,6 +302,7 @@ impl IndexDb {
         let mut by_path: HashMap<String, DocumentHit> = HashMap::new();
         for mut hit in self.run_doc_fts_query(
             &strict_match,
+            &terms,
             path_prefix,
             file_types,
             allow_private,
@@ -212,6 +317,7 @@ impl IndexDb {
                 if prio_match != strict_match {
                     for mut hit in self.run_doc_fts_query(
                         &prio_match,
+                        &terms,
                         path_prefix,
                         file_types,
                         allow_private,
@@ -230,6 +336,7 @@ impl IndexDb {
                     let min_terms = if terms.len() >= 3 { 2 } else { 1 };
                     for hit in self.run_doc_fts_query(
                         &broad_match,
+                        &terms,
                         path_prefix,
                         file_types,
                         allow_private,
@@ -263,6 +370,7 @@ impl IndexDb {
                 if prio_title_matches >= 1 {
                     h.score += (prio_title_matches as f64) * 4.0;
                 }
+                h.score += document_quality_prior(&h.path, &h.source_type, &terms);
                 h
             })
             .collect();
@@ -281,6 +389,34 @@ impl IndexDb {
         limit: usize,
     ) -> Result<Vec<DocumentHit>, String> {
         let clamped_limit = limit.clamp(1, 50);
+        if let Some(exact_path) = path_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+            if self.has_exact_document(exact_path)? {
+                let mut chunk_hits = self.search_chunks_in_document(
+                    exact_path,
+                    query,
+                    allow_private,
+                    clamped_limit * 2,
+                )?;
+                if let Some(q_vec) =
+                    query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty())
+                {
+                    self.enrich_single_doc_chunks_with_vectors(
+                        exact_path,
+                        query,
+                        q_vec,
+                        allow_private,
+                        &mut chunk_hits,
+                    )?;
+                }
+                chunk_hits.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                chunk_hits.truncate(clamped_limit);
+                return Ok(chunk_hits);
+            }
+        }
         let fts_hits =
             self.search_documents(query, path_prefix, file_types, allow_private, clamped_limit * 2)?;
         let Some(q_vec) = query_vec.filter(|v| !v.is_empty() && !query.trim().is_empty()) else {
@@ -288,60 +424,90 @@ impl IndexDb {
         };
         let terms = extract_search_terms(query);
 
+        // Two-phase zero-allocation vector recall: scan only `(c.id, d.path, c.embedding)`
+        // without decrypting multi-megabyte `c.text` pages, then hydrate winning chunks only.
         let mut vec_sql = String::from(
-            "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line, c.text, c.embedding
+            "SELECT c.id, d.path, c.embedding
              FROM chunks c JOIN documents d ON d.id = c.doc_id
              WHERE c.embedding IS NOT NULL",
         );
         let mut bind: Vec<Value> = Vec::new();
         append_doc_filters(&mut vec_sql, &mut bind, path_prefix, file_types, allow_private);
-        vec_sql.push_str(" ORDER BY d.mtime_ns DESC LIMIT 2000");
+        vec_sql.push_str(" ORDER BY d.mtime_ns DESC LIMIT 4000");
 
         let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
         let mut by_path: HashMap<String, DocumentHit> = fts_hits
             .iter()
             .map(|h| (h.path.clone(), h.clone()))
             .collect();
-        let mut best_vec_sim: HashMap<String, f32> = HashMap::new();
-        let mut vec_scored: Vec<(String, f32)> = Vec::new();
+        let fts_paths: HashSet<String> = by_path.keys().cloned().collect();
+        let mut best_chunk_by_path: HashMap<String, (i64, f32)> = HashMap::new();
 
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(2)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
         for row_res in rows {
-            let (path, title, source_type, sensitivity, start_line, end_line, text, blob) =
-                row_res.map_err(|e| e.to_string())?;
-            let emb = decode_f32_blob(&blob);
-            let sim = cosine_similarity(q_vec, &emb);
-            if passes_vector_gate(sim, by_path.contains_key(&path)) {
+            let (chunk_id, path, blob) = row_res.map_err(|e| e.to_string())?;
+            let sim = cosine_similarity_le_blob(q_vec, &blob);
+            if passes_vector_gate(sim, fts_paths.contains(&path)) {
+                match best_chunk_by_path.get(&path) {
+                    Some(&(_, prev_sim)) if prev_sim >= sim => {}
+                    _ => {
+                        best_chunk_by_path.insert(path, (chunk_id, sim));
+                    }
+                }
+            }
+        }
+        drop(stmt);
+
+        let mut vec_candidates: Vec<(String, i64, f32)> = best_chunk_by_path
+            .into_iter()
+            .map(|(path, (cid, sim))| (path, cid, sim))
+            .collect();
+        vec_candidates
+            .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        vec_candidates.truncate(clamped_limit * 2);
+
+        let mut vec_scored: Vec<(String, f32)> = Vec::with_capacity(vec_candidates.len());
+        if !vec_candidates.is_empty() {
+            let mut hyd = self
+                .conn
+                .prepare(
+                    "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line, c.text
+                     FROM chunks c JOIN documents d ON d.id = c.doc_id
+                     WHERE c.id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for (path, chunk_id, sim) in vec_candidates {
                 vec_scored.push((path.clone(), sim));
-                let prev_best = best_vec_sim.get(&path).copied().unwrap_or(-1.0);
-                // Keep the highest-similarity chunk for documents not already matched by FTS.
-                if sim > prev_best {
-                    best_vec_sim.insert(path.clone(), sim);
-                    let hit = DocumentHit {
-                        path: path.clone(),
-                        title,
-                        source_type,
-                        sensitivity,
-                        start_line: start_line as usize,
-                        end_line: end_line as usize,
-                        snippet: center_snippet(&redact_secrets(&text), &terms, 700),
-                        score: sim as f64,
-                    };
-                    by_path.entry(path).or_insert(hit);
+                if fts_paths.contains(&path) {
+                    continue;
+                }
+                if let Some(hit) = hyd
+                    .query_row(params![chunk_id], |row| {
+                        let text: String = row.get(6)?;
+                        Ok(DocumentHit {
+                            path: row.get(0)?,
+                            title: row.get(1)?,
+                            source_type: row.get(2)?,
+                            sensitivity: row.get(3)?,
+                            start_line: row.get::<_, i64>(4)? as usize,
+                            end_line: row.get::<_, i64>(5)? as usize,
+                            snippet: center_snippet(&redact_secrets(&text), &terms, 700),
+                            score: sim as f64,
+                        })
+                    })
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                {
+                    by_path.insert(path, hit);
                 }
             }
         }
@@ -396,6 +562,7 @@ impl IndexDb {
     fn run_doc_fts_query(
         &self,
         fts_expr: &str,
+        terms: &[String],
         path_prefix: Option<&str>,
         file_types: Option<&[String]>,
         allow_private: bool,
@@ -405,7 +572,6 @@ impl IndexDb {
 
         let mut chunk_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line,
-                    snippet(chunks_fts, 0, '[', ']', ' ... ', 36) AS snip,
                     c.text,
                     bm25(chunks_fts) AS rank
              FROM chunks_fts
@@ -421,14 +587,8 @@ impl IndexDb {
         let mut stmt = self.conn.prepare(&chunk_sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
-                let snip: String = row.get(6)?;
-                let full_chunk: String = row.get(7)?;
-                let bm25_rank: f64 = row.get(8)?;
-                let best_text = if !snip.trim().is_empty() {
-                    snip
-                } else {
-                    full_chunk
-                };
+                let full_chunk: String = row.get(6)?;
+                let bm25_rank: f64 = row.get(7)?;
                 Ok(DocumentHit {
                     path: row.get(0)?,
                     title: row.get(1)?,
@@ -436,7 +596,7 @@ impl IndexDb {
                     sensitivity: row.get(3)?,
                     start_line: row.get::<_, i64>(4)? as usize,
                     end_line: row.get::<_, i64>(5)? as usize,
-                    snippet: trim_snippet(&redact_secrets(&best_text), 1100),
+                    snippet: center_snippet(&redact_secrets(&full_chunk), terms, 1200),
                     score: (-bm25_rank).max(0.01),
                 })
             })
@@ -473,7 +633,7 @@ impl IndexDb {
                     sensitivity: row.get(3)?,
                     start_line: row.get::<_, i64>(4)? as usize,
                     end_line: row.get::<_, i64>(5)? as usize,
-                    snippet: trim_snippet(&redact_secrets(&first_chunk), 600),
+                    snippet: center_snippet(&redact_secrets(&first_chunk), terms, 900),
                     score: (-bm25_rank).max(0.05) + 3.0,
                 })
             })
@@ -494,6 +654,257 @@ impl IndexDb {
         ranked.truncate(limit);
         Ok(ranked)
     }
+
+    /// Searches interior chunks *within* a single indexed document (`d.path = exact_path`),
+    /// returning distinct matching sections (`chunk_index`) ranked by lexical specificity and
+    /// section-heading alignment rather than collapsing the document to line 1.
+    pub fn search_chunks_in_document(
+        &self,
+        exact_path: &str,
+        query: &str,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<DocumentHit>, String> {
+        let clamped_limit = limit.clamp(1, 20);
+        if query.trim().is_empty() {
+            let mut sql = String::from(
+                "SELECT d.path, d.title, d.source_type, d.sensitivity, c.start_line, c.end_line, c.text
+                 FROM chunks c
+                 JOIN documents d ON d.id = c.doc_id
+                 WHERE d.path = ?1",
+            );
+            if !allow_private {
+                sql.push_str(" AND d.sensitivity != 'private_local'");
+            }
+            sql.push_str(" ORDER BY c.chunk_index ASC LIMIT ?2");
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![exact_path, clamped_limit as i64], |row| {
+                    let text: String = row.get(6)?;
+                    Ok(DocumentHit {
+                        path: row.get(0)?,
+                        title: row.get(1)?,
+                        source_type: row.get(2)?,
+                        sensitivity: row.get(3)?,
+                        start_line: row.get::<_, i64>(4)? as usize,
+                        end_line: row.get::<_, i64>(5)? as usize,
+                        snippet: trim_snippet(&redact_secrets(&text), 1200),
+                        score: 1.0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+        }
+
+        let terms = extract_search_terms(query);
+        let priority_terms = extract_priority_terms(query);
+        let mut by_chunk_idx: HashMap<i64, DocumentHit> = HashMap::new();
+
+        let mut passes: Vec<(String, f64)> = Vec::new();
+        if let Some(strict) = build_fts_match(query, false) {
+            passes.push((strict, 4.0));
+        }
+        if !priority_terms.is_empty() {
+            if let Some(prio) = build_fts_match_for_terms(&priority_terms, false) {
+                if !passes.iter().any(|(expr, _)| expr == &prio) {
+                    passes.push((prio, 2.0));
+                }
+            }
+        }
+        if let Some(broad) = build_fts_match(query, true) {
+            if !passes.iter().any(|(expr, _)| expr == &broad) {
+                passes.push((broad, 0.0));
+            }
+        }
+
+        let mut chunk_sql = String::from(
+            "SELECT c.chunk_index, d.path, d.title, d.source_type, d.sensitivity,
+                    c.start_line, c.end_line, c.text, bm25(chunks_fts) AS rank
+             FROM chunks_fts
+             JOIN chunks c ON chunks_fts.rowid = c.id
+             JOIN documents d ON c.doc_id = d.id
+             WHERE chunks_fts MATCH ?1 AND d.path = ?2",
+        );
+        if !allow_private {
+            chunk_sql.push_str(" AND d.sensitivity != 'private_local'");
+        }
+        chunk_sql.push_str(" ORDER BY rank ASC LIMIT ?3");
+
+        for (fts_expr, tier_bonus) in passes {
+            let mut stmt = self.conn.prepare(&chunk_sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(
+                    params![fts_expr, exact_path, (clamped_limit * 4) as i64],
+                    |row| {
+                        let c_idx: i64 = row.get(0)?;
+                        let full_chunk: String = row.get(7)?;
+                        let bm25_rank: f64 = row.get(8)?;
+                        let matched_cnt = count_matched_terms(&[&full_chunk], &terms);
+                        let (heading_bonus, heading_offset) =
+                            chunk_section_heading_match(&full_chunk, &terms);
+                        let score = (-bm25_rank).max(0.05)
+                            + tier_bonus
+                            + (matched_cnt as f64) * 3.0
+                            + heading_bonus;
+                        let raw_start = row.get::<_, i64>(5)? as usize;
+                        let anchored_start = match heading_offset {
+                            Some(off) => raw_start + off,
+                            None => raw_start,
+                        };
+                        let snippet_src = match heading_offset {
+                            Some(off) => full_chunk
+                                .lines()
+                                .skip(off)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            None => full_chunk,
+                        };
+                        Ok((
+                            c_idx,
+                            DocumentHit {
+                                path: row.get(1)?,
+                                title: row.get(2)?,
+                                source_type: row.get(3)?,
+                                sensitivity: row.get(4)?,
+                                start_line: anchored_start,
+                                end_line: row.get::<_, i64>(6)? as usize,
+                                snippet: center_snippet(&redact_secrets(&snippet_src), &terms, 1200),
+                                score,
+                            },
+                        ))
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            for res in rows {
+                let (c_idx, hit) = res.map_err(|e| e.to_string())?;
+                by_chunk_idx
+                    .entry(c_idx)
+                    .and_modify(|existing| {
+                        if hit.score > existing.score {
+                            *existing = hit.clone();
+                        }
+                    })
+                    .or_insert(hit);
+            }
+            if by_chunk_idx.len() >= clamped_limit {
+                break;
+            }
+        }
+
+        let mut ranked: Vec<DocumentHit> = by_chunk_idx.into_values().collect();
+        ranked.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(clamped_limit);
+        Ok(ranked)
+    }
+
+    fn enrich_single_doc_chunks_with_vectors(
+        &self,
+        exact_path: &str,
+        query: &str,
+        q_vec: &[f32],
+        allow_private: bool,
+        chunk_hits: &mut Vec<DocumentHit>,
+    ) -> Result<(), String> {
+        let terms = extract_search_terms(query);
+        let mut sql = String::from(
+            "SELECT d.path, d.title, d.source_type, d.sensitivity,
+                    c.start_line, c.end_line, c.text, c.embedding
+             FROM chunks c
+             JOIN documents d ON d.id = c.doc_id
+             WHERE d.path = ?1 AND c.embedding IS NOT NULL",
+        );
+        if !allow_private {
+            sql.push_str(" AND d.sensitivity != 'private_local'");
+        }
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![exact_path], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)? as usize,
+                    row.get::<_, i64>(5)? as usize,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        for row_res in rows {
+            let (path, title, source_type, sensitivity, start_line, end_line, text, blob) =
+                row_res.map_err(|e| e.to_string())?;
+            let sim = cosine_similarity_le_blob(q_vec, &blob);
+            if let Some(existing) = chunk_hits.iter_mut().find(|h| h.start_line == start_line) {
+                if sim > 0.0 {
+                    existing.score += (sim as f64) * 6.0;
+                }
+            } else if passes_vector_gate(sim, false) {
+                chunk_hits.push(DocumentHit {
+                    path,
+                    title,
+                    source_type,
+                    sensitivity,
+                    start_line,
+                    end_line,
+                    snippet: center_snippet(&redact_secrets(&text), &terms, 1200),
+                    score: (sim as f64) * 6.0,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Boosts chunks whose standalone section/subsection heading line matches the user's topic terms
+/// (e.g. `4  Product and Technical Philosophy` or `\section{Product and Technical Philosophy}` or
+/// `## Product Philosophy`) and returns the 0-based line offset of that heading inside the chunk
+/// so `ReadDocument` anchors cleanly at the exact section boundary (ignoring TOC `. . .` lines).
+fn chunk_section_heading_match(chunk_text: &str, terms: &[String]) -> (f64, Option<usize>) {
+    if terms.is_empty() {
+        return (0.0, None);
+    }
+    let mut best_matches = 0usize;
+    let mut best_offset: Option<usize> = None;
+    for (line_idx, raw_line) in chunk_text.lines().enumerate() {
+        let t = raw_line.trim();
+        if t.len() < 3
+            || t.len() > 96
+            || t.ends_with('.')
+            || t.ends_with(',')
+            || t.ends_with(';')
+            || t.contains(". . .")
+            || t.contains("....")
+        {
+            continue;
+        }
+        let is_markdown_hdr = t.starts_with('#');
+        let is_latex_hdr = t.contains("\\section{")
+            || t.contains("\\subsection{")
+            || t.contains("\\subsubsection{");
+        let starts_numbered_sec = t
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+            && t.split_whitespace().count() <= 10;
+        let is_compact_title_line = t.split_whitespace().count() <= 7
+            && t.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+
+        if is_markdown_hdr || is_latex_hdr || starts_numbered_sec || is_compact_title_line {
+            let lower = t.to_ascii_lowercase();
+            let matched = terms
+                .iter()
+                .filter(|term| lower.contains(term.as_str()))
+                .count();
+            if matched > best_matches {
+                best_matches = matched;
+                best_offset = Some(line_idx);
+            }
+        }
+    }
+    ((best_matches as f64) * 6.0, best_offset)
 }
 
 fn append_doc_filters(
@@ -534,4 +945,102 @@ fn append_doc_filters(
             }
         }
     }
+}
+
+/// Structural quality & format-intent prior so human-authored prose documents (`.pdf`, `.md`,
+/// `.tex`, `.org`, `.rst`, `.txt`) naturally outrank machine/config/data dumps (`.json`, `.log`,
+/// code) unless the query explicitly asks for code or config formats.
+fn document_quality_prior(path: &str, source_type: &str, query_terms: &[String]) -> f64 {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let wants_code_or_data = query_terms.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "script"
+                | "code"
+                | "function"
+                | "struct"
+                | "json"
+                | "toml"
+                | "yaml"
+                | "yml"
+                | "csv"
+                | "sql"
+                | "py"
+                | "rs"
+                | "sh"
+                | "ts"
+                | "js"
+                | "lua"
+        )
+    });
+    let wants_prose_paper = query_terms.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "paper"
+                | "papers"
+                | "pdf"
+                | "article"
+                | "thesis"
+                | "report"
+                | "whitepaper"
+                | "manuscript"
+                | "essay"
+        )
+    });
+    let wants_latex = query_terms
+        .iter()
+        .any(|t| matches!(t.as_str(), "tex" | "latex"));
+    let wants_image = query_terms.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "image"
+                | "images"
+                | "img"
+                | "photo"
+                | "photos"
+                | "picture"
+                | "pictures"
+                | "screenshot"
+                | "screenshots"
+                | "diagram"
+                | "diagrams"
+                | "chart"
+                | "charts"
+                | "wallpaper"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+        )
+    });
+
+    let mut bonus = 0.0;
+    if !wants_code_or_data && !wants_image {
+        bonus += match source_type {
+            "pdf" | "markdown" | "latex" => 1.2,
+            "text" if matches!(ext.as_str(), "txt" | "org" | "rst") => 1.0,
+            "text" if matches!(ext.as_str(), "json" | "csv" | "tsv") => -0.6,
+            "image" => -0.2,
+            _ => 0.0,
+        };
+    }
+    if wants_image && source_type == "image" {
+        bonus += 3.8;
+    } else if wants_latex && source_type == "latex" {
+        bonus += 3.5;
+    } else if wants_prose_paper {
+        bonus += match source_type {
+            "pdf" => 3.5,
+            "markdown" | "latex" => 1.8,
+            _ => 0.0,
+        };
+    }
+    bonus
 }

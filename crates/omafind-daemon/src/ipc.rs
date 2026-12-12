@@ -1,9 +1,10 @@
 //! Bounded, same-UID Unix-socket IPC client handler and typed request dispatcher.
 
+use crate::agy_planner::{handle_plan_query, PlanQueryInput};
 use crate::approvals::{
     list_pending_approvals, request_send_approval, resolve_draft, DRAFT_TTL_SECS,
 };
-use crate::embedder::{embed_query_if_ready, ollama_health};
+use crate::embedder::{embed_query_if_ready, ollama_health, ollama_health_fast};
 use crate::indexer::full_scan_with_options;
 use crate::search::{handle_deidentify_for_web, handle_distill_private, handle_unified_query};
 use crate::state::DaemonState;
@@ -21,7 +22,7 @@ use tokio::net::UnixStream;
 
 const MAX_IPC_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
-async fn sync_email_now(state: &DaemonState) -> Result<EmailSyncSummary, String> {
+pub(crate) async fn sync_email_now(state: &DaemonState) -> Result<EmailSyncSummary, String> {
     let _guard = state.email_sync_lock.lock().await;
     let email_cfg = &state.config.connectors.email;
     if !email_cfg.enabled {
@@ -50,7 +51,12 @@ pub(crate) async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     let mut reader = BufReader::new(limited);
     let mut line = String::new();
 
-    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+    let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    if n == 0 {
         return;
     }
 
@@ -78,14 +84,22 @@ async fn dispatch_request(
         DaemonRequest::Ping => Ok(DaemonResponse::Ok),
         DaemonRequest::OllamaStatus => Ok(DaemonResponse::OllamaStatus(ollama_health(&state).await)),
         DaemonRequest::Status => {
-            let ollama = ollama_health(&state).await;
-            let st = Arc::clone(&state);
-            let stats = tokio::task::spawn_blocking(move || {
-                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
-                db.stats(Some(&st.db_file))
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            let stats_fut = async {
+                if let Some((cached, fresh)) = state.cached_stats_stale_ok() {
+                    if !fresh {
+                        state.spawn_stats_refresh_if_needed();
+                    }
+                    Ok::<_, String>(cached)
+                } else {
+                    let st = Arc::clone(&state);
+                    tokio::task::spawn_blocking(move || st.refresh_stats_blocking())
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            let (ollama, stats) = tokio::join!(ollama_health_fast(&state), stats_fut);
+            let stats = stats?;
+            let (has_cloud_key, has_tavily_key) = state.cached_ai_cred_flags();
             let roots = state
                 .policy
                 .resolved_roots()
@@ -103,6 +117,8 @@ async fn dispatch_request(
                 email_address,
                 whatsapp_enabled: state.config.connectors.whatsapp.enabled,
                 ollama,
+                has_cloud_key,
+                has_tavily_key,
             })
         }
         DaemonRequest::Reindex { include_messages } => {
@@ -111,6 +127,9 @@ async fn dispatch_request(
                 tokio::task::spawn_blocking(move || full_scan_with_options(&st, include_messages))
                     .await
                     .map_err(|e| e.to_string())??;
+            if summary.indexed > 0 || summary.removed > 0 || summary.messages_cleaned > 0 {
+                state.notify_update("files");
+            }
             Ok(DaemonResponse::Reindexed(summary))
         }
         DaemonRequest::SyncEmail => Ok(DaemonResponse::EmailSynced(sync_email_now(&state).await?)),
@@ -126,6 +145,43 @@ async fn dispatch_request(
         DaemonRequest::DeidentifyForWeb { query, snippets } => {
             let public_query = handle_deidentify_for_web(&state, &query, &snippets).await?;
             Ok(DaemonResponse::DeidentifiedQuery { public_query })
+        }
+        DaemonRequest::PlannerRoute { deep_plan } => {
+            let (model, fb) = state
+                .agy_planner
+                .predicted_route(&state.config.planner, deep_plan);
+            Ok(DaemonResponse::PlannerRoute {
+                model,
+                fallback_from: fb.as_ref().map(|(from, _)| from.clone()),
+                fallback_kind: fb.map(|(_, kind)| kind.to_string()),
+            })
+        }
+        DaemonRequest::PlanQuery {
+            query,
+            working_memory_contacts,
+            working_memory_docs,
+            allow_web,
+            can_send_whatsapp,
+            force_local,
+            deep_plan,
+        } => {
+            let (plan, sanitized_prompt) = handle_plan_query(
+                state,
+                PlanQueryInput {
+                    query,
+                    working_memory_contacts,
+                    working_memory_docs,
+                    allow_web,
+                    can_send_whatsapp,
+                    force_local,
+                    deep_plan,
+                },
+            )
+            .await?;
+            Ok(DaemonResponse::PlannedExecution {
+                plan,
+                sanitized_prompt,
+            })
         }
         DaemonRequest::SearchDocuments {
             query,
@@ -196,7 +252,7 @@ async fn dispatch_request(
             let hits = tokio::task::spawn_blocking(move || {
                 let db = st.db_reader.lock().map_err(|e| e.to_string())?;
                 if let Some(ref s) = sender {
-                    if query.trim().is_empty() && since_ts.is_none() && archived.is_none() {
+                    if query.trim().is_empty() {
                         let resolved = db
                             .resolve_contacts(s, &st.config.contacts.aliases, 3)
                             .unwrap_or_default();
@@ -206,9 +262,11 @@ async fn dispatch_request(
                             .flat_map(|c| c.raw_senders)
                             .collect();
                         if !raw_senders.is_empty() {
-                            let contact_hits = db.search_messages_by_senders(
+                            let contact_hits = db.search_messages_by_senders_filtered(
                                 &raw_senders,
                                 connector.as_deref(),
+                                since_ts,
+                                archived,
                                 allow_private,
                                 limit,
                             )?;
@@ -241,9 +299,11 @@ async fn dispatch_request(
                             .flat_map(|c| c.raw_senders)
                             .collect();
                         if !raw_senders.is_empty() {
-                            hits = db.search_messages_by_senders(
+                            hits = db.search_messages_by_senders_filtered(
                                 &raw_senders,
                                 connector.as_deref(),
+                                since_ts,
+                                archived,
                                 allow_private,
                                 limit,
                             )?;
@@ -323,6 +383,7 @@ async fn dispatch_request(
             }
         }
         DaemonRequest::CreateDraft {
+            connector,
             to,
             cc,
             subject,
@@ -333,23 +394,47 @@ async fn dispatch_request(
             if to.is_empty() {
                 return Err("Draft requires at least one recipient".into());
             }
-            let safe_atts = validate_attachment_paths(
-                &state.policy,
-                &attachments,
-                state.config.indexer.max_file_size_mb,
-            )?;
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            let draft = db.create_draft(
-                &DraftInput {
-                    to,
-                    cc,
-                    subject,
-                    body,
-                    attachments: safe_atts,
-                    reply_to_message_id,
-                },
-                DRAFT_TTL_SECS,
-            )?;
+            let st = Arc::clone(&state);
+            let draft = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let conn = if connector.eq_ignore_ascii_case("whatsapp") {
+                    "whatsapp".to_string()
+                } else {
+                    "email".to_string()
+                };
+                let (clean_to, clean_cc, safe_atts) = if conn == "whatsapp" {
+                    let clean_jids = validate_whatsapp_jids(&to)?;
+                    if !cc.is_empty() {
+                        return Err("WhatsApp drafts do not support CC recipients.".into());
+                    }
+                    if !attachments.is_empty() {
+                        return Err("WhatsApp drafts do not support file attachments.".into());
+                    }
+                    (clean_jids, Vec::new(), Vec::new())
+                } else {
+                    let atts = validate_attachment_paths(
+                        &st.policy,
+                        &attachments,
+                        st.config.indexer.max_file_size_mb,
+                    )?;
+                    (to, cc, atts)
+                };
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                db.create_draft(
+                    &DraftInput {
+                        connector: conn,
+                        to: clean_to,
+                        cc: clean_cc,
+                        subject,
+                        body,
+                        attachments: safe_atts,
+                        reply_to_message_id,
+                    },
+                    DRAFT_TTL_SECS,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("drafts");
             Ok(DaemonResponse::DraftCreated { draft })
         }
         DaemonRequest::UpdateDraft {
@@ -360,34 +445,68 @@ async fn dispatch_request(
             body,
             attachments,
         } => {
-            let validated = match attachments {
-                Some(ref raw) => Some(validate_attachment_paths(
-                    &state.policy,
-                    raw,
-                    state.config.indexer.max_file_size_mb,
-                )?),
-                None => None,
-            };
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            let draft = db.update_draft(
-                &draft_id,
-                &to,
-                &cc,
-                &subject,
-                &body,
-                validated.as_deref(),
-            )?;
+            let st = Arc::clone(&state);
+            let draft = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let existing = {
+                    let rdb = st.db_reader.lock().map_err(|e| e.to_string())?;
+                    rdb.get_draft(&draft_id)?
+                        .ok_or_else(|| format!("Draft '{draft_id}' not found"))?
+                };
+                let (clean_to, clean_cc, validated_atts) = if existing.connector == "whatsapp" {
+                    let clean_jids = validate_whatsapp_jids(&to)?;
+                    if cc.iter().any(|c| !c.trim().is_empty()) {
+                        return Err("WhatsApp drafts do not support CC recipients.".into());
+                    }
+                    if attachments
+                        .as_ref()
+                        .is_some_and(|a| a.iter().any(|p| !p.trim().is_empty()))
+                    {
+                        return Err("WhatsApp drafts do not support file attachments.".into());
+                    }
+                    (clean_jids, Vec::new(), Some(Vec::new()))
+                } else {
+                    let v = match attachments {
+                        Some(ref raw) => Some(validate_attachment_paths(
+                            &st.policy,
+                            raw,
+                            st.config.indexer.max_file_size_mb,
+                        )?),
+                        None => None,
+                    };
+                    (to, cc, v)
+                };
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                db.update_draft(
+                    &draft_id,
+                    &clean_to,
+                    &clean_cc,
+                    &subject,
+                    &body,
+                    validated_atts.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("drafts");
             Ok(DaemonResponse::DraftUpdated { draft })
         }
         DaemonRequest::ListDrafts { include_closed } => {
-            let db = state.db_reader.lock().map_err(|e| e.to_string())?;
-            Ok(DaemonResponse::DraftsList {
-                drafts: db.list_drafts(include_closed)?,
+            let st = Arc::clone(&state);
+            let drafts = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                db.list_drafts(include_closed)
             })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::DraftsList { drafts })
         }
-        DaemonRequest::ListPendingApprovals => Ok(DaemonResponse::PendingApprovals {
-            entries: list_pending_approvals(&state)?,
-        }),
+        DaemonRequest::ListPendingApprovals => {
+            let st = Arc::clone(&state);
+            let entries = tokio::task::spawn_blocking(move || list_pending_approvals(&st))
+                .await
+                .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::PendingApprovals { entries })
+        }
         DaemonRequest::RequestSendApproval { draft_id } => Ok(DaemonResponse::SendOutcome(
             request_send_approval(state, draft_id).await?,
         )),
@@ -410,20 +529,50 @@ async fn dispatch_request(
                 .as_deref()
                 .map(Sensitivity::from_str_loose)
                 .unwrap_or(Sensitivity::Workspace);
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.upsert_artifact(&id, &kind, &title, &body_text, updated_at, sens)?;
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                db.upsert_artifact(&id, &kind, &title, &body_text, updated_at, sens)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("artifacts");
             Ok(DaemonResponse::Ok)
         }
         DaemonRequest::DeleteArtifact { id } => {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.delete_artifact(&id)?;
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                db.delete_artifact(&id)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("artifacts");
             Ok(DaemonResponse::Ok)
         }
         DaemonRequest::ListChatThreads { limit } => {
-            let db = state.db_reader.lock().map_err(|e| e.to_string())?;
-            Ok(DaemonResponse::ChatThreadsList {
-                threads_json: db.list_chat_threads(limit.unwrap_or(50))?,
+            let lim = limit.unwrap_or(50);
+            if let Some(cached) = state.cached_recent_threads(lim) {
+                return Ok(DaemonResponse::ChatThreadsList {
+                    threads_json: cached,
+                });
+            }
+            let st = Arc::clone(&state);
+            let threads_json = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                let fetch_lim = if lim <= 10 { 10 } else { lim };
+                let rows = db.list_chat_threads(fetch_lim)?;
+                if lim <= 10 {
+                    st.store_recent_threads(&rows);
+                    Ok::<_, String>(rows.into_iter().take(lim).collect())
+                } else {
+                    st.store_recent_threads(&rows);
+                    Ok(rows)
+                }
             })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::ChatThreadsList { threads_json })
         }
         DaemonRequest::UpsertChatThread {
             id,
@@ -431,19 +580,115 @@ async fn dispatch_request(
             updated_at,
             payload_json,
         } => {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.upsert_chat_thread(&id, &title, updated_at, &payload_json)?;
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                let res = db.upsert_chat_thread(&id, &title, updated_at, &payload_json);
+                st.invalidate_recent_threads();
+                res
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::Ok)
         }
         DaemonRequest::DeleteChatThread { id } => {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.delete_chat_thread(&id)?;
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                let res = db.delete_chat_thread(&id);
+                st.invalidate_recent_threads();
+                res
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::Ok)
         }
         DaemonRequest::ClearChatThreads => {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.clear_chat_threads()?;
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                let res = db.clear_chat_threads();
+                st.invalidate_recent_threads();
+                res
+            })
+            .await
+            .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::Ok)
         }
+        DaemonRequest::ListRemoteAudit { limit, status } => {
+            let st = Arc::clone(&state);
+            let lim = limit.unwrap_or(100);
+            let entries = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                db.list_remote_audit(lim, status.as_deref())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::RemoteAuditList { entries })
+        }
+        DaemonRequest::ListProtocols { runs_limit } => {
+            let st = Arc::clone(&state);
+            let lim = runs_limit.unwrap_or(25);
+            let (protocols, runs) = tokio::task::spawn_blocking(move || {
+                let _ = omafind_core::protocols::ensure_starter_protocol_if_missing();
+                let protocols = omafind_core::protocols::load_all_protocols();
+                let runs = st
+                    .db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .list_protocol_runs(lim)?;
+                Ok::<_, String>((protocols, runs))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::ProtocolsList { protocols, runs })
+        }
+        DaemonRequest::RunProtocol {
+            name,
+            note,
+            dry_run,
+        } => {
+            let spec = omafind_core::protocols::find_protocol(&name).ok_or_else(|| {
+                format!(
+                    "Protocol `{name}` not found in {}.",
+                    omafind_core::paths::protocols_dir().display()
+                )
+            })?;
+            let ctx = crate::command_centre::protocol_executor::ProtocolExecContext {
+                trigger_text: format!(
+                    "/p {}{name}{}",
+                    if dry_run { "--dry-run " } else { "" },
+                    note.as_deref()
+                        .map(|n| format!(" {n}"))
+                        .unwrap_or_default()
+                ),
+                note,
+                dry_run,
+                ..Default::default()
+            };
+            let run = crate::command_centre::protocol_executor::execute_protocol_run(
+                &state, &spec, ctx, None, 0,
+            )
+            .await;
+            Ok(DaemonResponse::ProtocolRunOutcome { run })
+        }
     }
+}
+
+fn validate_whatsapp_jids(to: &[String]) -> Result<Vec<String>, String> {
+    let non_empty: Vec<String> = to
+        .iter()
+        .map(|s| s.trim().strip_prefix("wa:").unwrap_or(s.trim()).to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty.len() != 1 {
+        return Err("WhatsApp drafts require exactly one recipient JID.".into());
+    }
+    let jid = &non_empty[0];
+    if !jid.contains('@') || jid.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "Invalid WhatsApp recipient JID '{jid}' (expected <id>@s.whatsapp.net, <id>@lid, or <id>@g.us)."
+        ));
+    }
+    Ok(non_empty)
 }

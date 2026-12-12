@@ -29,16 +29,18 @@ fn build_archive_folder_candidates(
             out.push(trimmed.to_string());
         }
     }
-    if !sync_archived {
-        return out;
-    }
-    for name in server_folders {
-        let trimmed = name.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if is_archive_folder(trimmed) && seen_lower.insert(lower) {
-            out.push(trimmed.to_string());
+    if sync_archived {
+        for name in server_folders {
+            let trimmed = name.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if is_archive_folder(trimmed) && seen_lower.insert(lower) {
+                out.push(trimmed.to_string());
+            }
         }
     }
+    // Sync archive folders (e.g. `[Gmail]/All Mail`) BEFORE active folders (`INBOX`, `Sent`)
+    // so active folder labels & `archived = false` always take precedence for shared Message-IDs.
+    out.sort_by_key(|f| if is_archive_folder(f) { 0usize } else { 1usize });
     out
 }
 
@@ -55,14 +57,20 @@ async fn fetch_uid_batch(
         .join(",");
 
     // Always use BODY.PEEK[] so background indexing never alters unread flags.
-    let fetches_stream = session
-        .uid_fetch(&seq_set, "(UID BODY.PEEK[])")
-        .await
-        .map_err(|e| format!("IMAP UID FETCH failed: {e}"))?;
-    let fetches: Vec<_> = fetches_stream
-        .try_collect()
-        .await
-        .map_err(|e| format!("IMAP fetch stream failed: {e}"))?;
+    let fetches_stream = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        session.uid_fetch(&seq_set, "(UID BODY.PEEK[])"),
+    )
+    .await
+    .map_err(|_| "IMAP UID FETCH timed out".to_string())?
+    .map_err(|e| format!("IMAP UID FETCH failed: {e}"))?;
+    let fetches: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        fetches_stream.try_collect(),
+    )
+    .await
+    .map_err(|_| "IMAP fetch stream timed out".to_string())?
+    .map_err(|e| format!("IMAP fetch stream failed: {e}"))?;
 
     let mut max_uid = 0u32;
     let mut min_uid = u32::MAX;
@@ -105,10 +113,15 @@ pub(crate) async fn sync_email_session(
     let mut total_upserted = 0usize;
 
     for folder in &target_folders {
-        let Ok(mailbox) = session.select(folder).await else {
+        let Ok(Ok(mailbox)) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), session.select(folder)).await
+        else {
             continue;
         };
         folders_synced += 1;
+        if mailbox.exists == 0 {
+            continue;
+        }
         let uid_validity = mailbox.uid_validity.unwrap_or(1);
         let folder_key = format!("imap:{}:{folder}", cfg.account_name);
         let min_kv_key = format!("imap_min_uid:{}:{folder}:{uid_validity}", cfg.account_name);
@@ -137,14 +150,22 @@ pub(crate) async fn sync_email_session(
 
         // 1. Forward incremental UIDs (or newest slice on initial connect)
         let uids_set = match prev_cursor {
-            Some((prev_val, last_uid)) if prev_val == uid_validity && last_uid > 0 => session
-                .uid_search(format!("UID {}:*", last_uid.saturating_add(1)))
+            Some((prev_val, last_uid)) if prev_val == uid_validity && last_uid > 0 => {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    session.uid_search(format!("UID {}:*", last_uid.saturating_add(1))),
+                )
                 .await
-                .map_err(|e| format!("IMAP incremental UID SEARCH failed on {folder}: {e}"))?,
-            _ => session
-                .uid_search(&search_expr)
-                .await
-                .map_err(|e| format!("IMAP {search_expr} search failed on {folder}: {e}"))?,
+                .map_err(|_| format!("IMAP incremental UID SEARCH timed out on {folder}"))?
+                .map_err(|e| format!("IMAP incremental UID SEARCH failed on {folder}: {e}"))?
+            }
+            _ => tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                session.uid_search(&search_expr),
+            )
+            .await
+            .map_err(|_| format!("IMAP {search_expr} search timed out on {folder}"))?
+            .map_err(|e| format!("IMAP {search_expr} search failed on {folder}: {e}"))?,
         };
 
         let mut uids: Vec<u32> = uids_set.into_iter().collect();

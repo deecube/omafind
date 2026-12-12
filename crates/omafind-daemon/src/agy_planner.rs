@@ -1,0 +1,735 @@
+//! Warm, air-gapped blind cloud planner worker (`agy` / Gemini 4 Neon) with a secondary cloud
+//! fallback model (default Claude Opus 5.5 Low via `agy`) for quota/rate-limit/provider failures,
+//! and automatic local Ollama fallback as the final tier.
+//!
+//! Privacy invariants:
+//! - Only pseudonymized placeholder queries (`[PERSON_1]`, `[GROUP_1]`, `[USER_TEXT_1]`, ...) ever reach `agy`
+//!   (the fallback model receives the byte-identical blind prompt; nothing is re-sanitized or widened).
+//! - `agy` runs in an empty `0700` sandbox directory with `--mode plan --disable-slash-commands`.
+//! - Any attempted tool call inside `step_update` immediately aborts the cloud turn, kills the
+//!   worker session, and falls back to local Ollama (never retried on another cloud model).
+//! - Re-hydration happens strictly on-device inside `omafind-d` before returning `ExecutionPlan`.
+
+use crate::state::DaemonState;
+use omafind_core::audit::append_audit;
+use omafind_core::config::{PlannerConfig, PlannerMode};
+use omafind_core::paths::{ensure_secure_dir, home_dir, runtime_dir};
+use omafind_core::planner::{
+    build_blind_planner_prompt, execution_plan_from_local_query_plan,
+    parse_and_validate_execution_plan, plan_query_local, pseudonymize_for_cloud_planner,
+    ExecutionPlan,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub fn find_agy_binary() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("agy");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    [
+        PathBuf::from("/usr/bin/agy"),
+        home_dir()
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("bin")
+            .join("agy"),
+        home_dir().join(".local").join("bin").join("agy"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+struct WarmAgySession {
+    model: String,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    turns: usize,
+    last_used: Instant,
+}
+
+impl WarmAgySession {
+    async fn kill_quietly(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+}
+
+/// Typed failure of a single blind planning turn, so the worker can decide deterministically
+/// whether a secondary cloud model may be tried (provider failures) or not (safety/latency).
+#[derive(Debug)]
+enum PlanTurnError {
+    /// `agy` binary could not be launched — a different model would fail identically.
+    Spawn(String),
+    /// Tool-call tripwire fired: treat as a safety signal and go strictly local.
+    SafetyAbort(String),
+    /// Turn exceeded `timeout_secs`: retrying another cloud model would double user latency.
+    Timeout(String),
+    /// Provider/model-level failure (quota exhausted, rate-limited, model unavailable, crashed
+    /// stream, empty/non-SUCCESS result) — eligible for the secondary cloud model.
+    Provider(String),
+}
+
+impl PlanTurnError {
+    fn message(&self) -> &str {
+        match self {
+            Self::Spawn(m) | Self::SafetyAbort(m) | Self::Timeout(m) | Self::Provider(m) => m,
+        }
+    }
+}
+
+/// Heuristically detects usage-quota / rate-limit / capacity exhaustion in provider error text.
+fn is_quota_error(msg: &str) -> bool {
+    let l = msg.to_ascii_lowercase();
+    [
+        "quota",
+        "resource_exhausted",
+        "resource exhausted",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "too many requests",
+        "429",
+        "usage limit",
+        "limit reached",
+        "limit exceeded",
+        "exhausted",
+        "out of credits",
+        "insufficient credits",
+        "capacity",
+        "overloaded",
+    ]
+    .iter()
+    .any(|needle| l.contains(needle))
+}
+
+/// Describes a secondary-model planning turn so callers can surface it in audit logs and UIs.
+#[derive(Debug, Clone)]
+pub struct PlannerFallback {
+    /// Primary model slug that was skipped or failed (e.g. `gemini-4-neon-low`).
+    pub from_model: String,
+    /// `quota` | `cooldown` | `unavailable`.
+    pub kind: &'static str,
+    /// Truncated provider error text (audit only; never shown verbatim in chat UIs).
+    pub detail: String,
+}
+
+pub struct AgyPlannerWorker {
+    fast_session: AsyncMutex<Option<WarmAgySession>>,
+    deep_session: AsyncMutex<Option<WarmAgySession>>,
+    fallback_session: AsyncMutex<Option<WarmAgySession>>,
+    /// Primary models currently in quota cooldown (`model -> skip until`).
+    exhausted_until: StdMutex<HashMap<String, Instant>>,
+}
+
+impl Default for AgyPlannerWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgyPlannerWorker {
+    pub fn new() -> Self {
+        Self {
+            fast_session: AsyncMutex::new(None),
+            deep_session: AsyncMutex::new(None),
+            fallback_session: AsyncMutex::new(None),
+            exhausted_until: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        for slot in [&self.fast_session, &self.deep_session, &self.fallback_session] {
+            if let Some(mut sess) = slot.lock().await.take() {
+                sess.kill_quietly().await;
+            }
+        }
+    }
+
+    fn is_in_cooldown(&self, model: &str) -> bool {
+        let Ok(mut map) = self.exhausted_until.lock() else {
+            return false;
+        };
+        match map.get(model) {
+            Some(until) if Instant::now() < *until => true,
+            Some(_) => {
+                map.remove(model);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_exhausted(&self, model: &str, cooldown: Duration) {
+        if let Ok(mut map) = self.exhausted_until.lock() {
+            map.insert(model.to_string(), Instant::now() + cooldown);
+        }
+    }
+
+    /// Pre-spawns the fast `agy` language-server session in the background after daemon startup
+    /// so the user's very first planned query skips the ~6s cold-start penalty. If the fast model
+    /// is in quota cooldown, pre-warms the fallback model instead.
+    pub async fn prewarm_if_enabled(&self, cfg: &PlannerConfig) {
+        if !matches!(cfg.mode, PlannerMode::Adaptive | PlannerMode::Always) {
+            return;
+        }
+        let Some(agy_bin) = find_agy_binary() else {
+            return;
+        };
+        let fast = cfg.fast_model.trim();
+        let fallback = cfg.fallback_model.trim();
+        let (slot, model) = if !fast.is_empty() && self.is_in_cooldown(fast) && !fallback.is_empty() {
+            (&self.fallback_session, fallback)
+        } else {
+            (&self.fast_session, fast)
+        };
+        if model.is_empty() {
+            return;
+        }
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            if let Ok(fresh) = spawn_warm_session(&agy_bin, model) {
+                *guard = Some(fresh);
+            }
+        }
+    }
+
+    /// Reaps any idle warm `agy` worker that has exceeded `idle_ttl_secs`.
+    pub async fn reap_if_idle(&self, idle_ttl_secs: u64) {
+        let ttl = Duration::from_secs(idle_ttl_secs.max(60));
+        for slot in [&self.fast_session, &self.deep_session, &self.fallback_session] {
+            let mut guard = slot.lock().await;
+            let expired = guard
+                .as_ref()
+                .is_some_and(|s| s.last_used.elapsed() >= ttl);
+            if expired {
+                if let Some(mut sess) = guard.take() {
+                    sess.kill_quietly().await;
+                }
+            }
+        }
+    }
+
+    /// Predicts (without any network call) which model the next blind plan will use, so UIs can
+    /// label the live Plan card truthfully: `(model, Some((bypassed_primary, kind)))`.
+    pub fn predicted_route(
+        &self,
+        cfg: &PlannerConfig,
+        deep_plan: bool,
+    ) -> (String, Option<(String, &'static str)>) {
+        let primary = primary_model(cfg, deep_plan);
+        let fallback = cfg.fallback_model.trim();
+        if !fallback.is_empty() && fallback != primary && self.is_in_cooldown(primary) {
+            return (fallback.to_string(), Some((primary.to_string(), "cooldown")));
+        }
+        (primary.to_string(), None)
+    }
+
+    /// Executes a single zero-PII planning turn: primary model first (fast or deep), then the
+    /// configured secondary cloud model on provider-level failure (quota, rate-limit, outage).
+    /// Returns `(raw_response, used_model, fallback)`.
+    pub async fn run_blind_plan(
+        &self,
+        cfg: &PlannerConfig,
+        blind_prompt: &str,
+        deep_plan: bool,
+    ) -> Result<(String, String, Option<PlannerFallback>), String> {
+        let agy_bin = find_agy_binary()
+            .ok_or_else(|| "`agy` binary not found in PATH for cloud planning".to_string())?;
+        let primary = primary_model(cfg, deep_plan);
+        if primary.is_empty() {
+            return Err("Planner model is empty in config.toml".into());
+        }
+        let fallback = cfg.fallback_model.trim();
+        let has_fallback = !fallback.is_empty() && fallback != primary;
+        let primary_slot = if deep_plan {
+            &self.deep_session
+        } else {
+            &self.fast_session
+        };
+
+        // Skip a primary that recently reported quota exhaustion (no wasted round-trip).
+        if has_fallback && self.is_in_cooldown(primary) {
+            let info = PlannerFallback {
+                from_model: primary.to_string(),
+                kind: "cooldown",
+                detail: format!("{primary} in quota cooldown"),
+            };
+            return self
+                .run_on_slot(&self.fallback_session, &agy_bin, fallback, cfg, blind_prompt)
+                .await
+                .map(|resp| (resp, fallback.to_string(), Some(info)))
+                .map_err(|e| format!("fallback {fallback} failed: {}", e.message()));
+        }
+
+        let primary_err = match self
+            .run_on_slot(primary_slot, &agy_bin, primary, cfg, blind_prompt)
+            .await
+        {
+            Ok(resp) => return Ok((resp, primary.to_string(), None)),
+            Err(e) => e,
+        };
+
+        let PlanTurnError::Provider(ref msg) = primary_err else {
+            return Err(primary_err.message().to_string());
+        };
+        if !has_fallback {
+            return Err(msg.clone());
+        }
+        // Classify on the error text with the model slug removed so a model name can never
+        // masquerade as a quota keyword.
+        let quota = is_quota_error(&msg.replace(primary, ""));
+        if quota {
+            self.mark_exhausted(primary, Duration::from_secs(cfg.quota_cooldown_secs.max(60)));
+        }
+        let detail: String = msg.chars().take(160).collect();
+        let info = PlannerFallback {
+            from_model: primary.to_string(),
+            kind: if quota { "quota" } else { "unavailable" },
+            detail: detail.clone(),
+        };
+        eprintln!(
+            "[omafind-d] agy planner primary {primary} failed ({}: {detail}); retrying blind plan on {fallback}",
+            info.kind
+        );
+        self.run_on_slot(&self.fallback_session, &agy_bin, fallback, cfg, blind_prompt)
+            .await
+            .map(|resp| (resp, fallback.to_string(), Some(info)))
+            .map_err(|e| format!("primary {primary} failed ({msg}); fallback {fallback} failed: {}", e.message()))
+    }
+
+    async fn run_on_slot(
+        &self,
+        slot: &AsyncMutex<Option<WarmAgySession>>,
+        agy_bin: &PathBuf,
+        model: &str,
+        cfg: &PlannerConfig,
+        blind_prompt: &str,
+    ) -> Result<String, PlanTurnError> {
+        let max_turns = cfg.max_turns_per_session.max(1);
+        let idle_ttl = Duration::from_secs(cfg.idle_ttl_secs.max(60));
+        let timeout = Duration::from_secs(cfg.timeout_secs.clamp(10, 120));
+
+        let mut guard = slot.lock().await;
+        let needs_respawn = match guard.as_mut() {
+            None => true,
+            Some(sess) => {
+                let exited = matches!(sess.child.try_wait(), Ok(Some(_)) | Err(_));
+                exited
+                    || sess.model != model
+                    || sess.turns >= max_turns
+                    || sess.last_used.elapsed() >= idle_ttl
+            }
+        };
+        if needs_respawn {
+            if let Some(mut old) = guard.take() {
+                old.kill_quietly().await;
+            }
+            let fresh = spawn_warm_session(agy_bin, model).map_err(PlanTurnError::Spawn)?;
+            *guard = Some(fresh);
+        }
+
+        let sess = guard.as_mut().ok_or_else(|| {
+            PlanTurnError::Spawn("Failed initializing warm agy planner session".to_string())
+        })?;
+
+        let outcome =
+            tokio::time::timeout(timeout, run_single_stream_turn(sess, blind_prompt)).await;
+        match outcome {
+            Ok(Ok(response_text)) => {
+                sess.turns += 1;
+                sess.last_used = Instant::now();
+                Ok(response_text)
+            }
+            Ok(Err(err)) => {
+                if let Some(mut broken) = guard.take() {
+                    broken.kill_quietly().await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                if let Some(mut stalled) = guard.take() {
+                    stalled.kill_quietly().await;
+                }
+                Err(PlanTurnError::Timeout(format!(
+                    "agy planner ({model}) timed out after {}s",
+                    timeout.as_secs()
+                )))
+            }
+        }
+    }
+}
+
+fn primary_model(cfg: &PlannerConfig, deep_plan: bool) -> &str {
+    if deep_plan {
+        return cfg.model.trim();
+    }
+    let fm = cfg.fast_model.trim();
+    if fm.is_empty() {
+        cfg.model.trim()
+    } else {
+        fm
+    }
+}
+
+fn spawn_warm_session(agy_bin: &PathBuf, model: &str) -> Result<WarmAgySession, String> {
+    let sandbox_dir = runtime_dir().join("planner_sandbox");
+    ensure_secure_dir(&sandbox_dir)
+        .map_err(|e| format!("Failed preparing planner sandbox dir: {e}"))?;
+
+    let mut child = Command::new(agy_bin)
+        .args([
+            "--model",
+            model,
+            "--mode",
+            "plan",
+            "--disable-slash-commands",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--print",
+            "",
+        ])
+        .current_dir(&sandbox_dir)
+        .env("NO_COLOR", "1")
+        .env_remove("OMAFIND_SQLCIPHER_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed spawning agy planner ({}): {e}", agy_bin.display()))?;
+
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed attaching stdin to agy planner".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed attaching stdout to agy planner".to_string())?;
+
+    Ok(WarmAgySession {
+        model: model.to_string(),
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        turns: 0,
+        last_used: Instant::now(),
+    })
+}
+
+async fn run_single_stream_turn(
+    sess: &mut WarmAgySession,
+    prompt: &str,
+) -> Result<String, PlanTurnError> {
+    use PlanTurnError::{Provider, SafetyAbort};
+    let frame = json!({
+        "event": "user",
+        "message": { "content": prompt }
+    });
+    let mut line = serde_json::to_string(&frame).map_err(|e| Provider(e.to_string()))?;
+    line.push('\n');
+    sess.stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| Provider(format!("Failed writing prompt to agy planner: {e}")))?;
+    sess.stdin
+        .flush()
+        .await
+        .map_err(|e| Provider(format!("Failed flushing agy planner stdin: {e}")))?;
+
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        let n = sess
+            .stdout
+            .read_line(&mut raw)
+            .await
+            .map_err(|e| Provider(format!("Failed reading agy planner stdout: {e}")))?;
+        if n == 0 {
+            return Err(Provider("agy planner process closed stdout unexpectedly".into()));
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let event_name = ev
+            .get("event")
+            .and_then(Value::as_str)
+            .or_else(|| ev.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+
+        // Safety tripwire: blind planner must NEVER execute tools during planning.
+        if event_name == "tool_call" || event_name == "tool_use" {
+            return Err(SafetyAbort(
+                "Aborted blind planner turn: unexpected tool call event".into(),
+            ));
+        }
+        if event_name == "step_update" {
+            let step_type = ev
+                .pointer("/step/type")
+                .or_else(|| ev.pointer("/step_update/type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if step_type.contains("TOOL") && !step_type.contains("PLANNER") {
+                return Err(SafetyAbort(format!(
+                    "Aborted blind planner turn: unexpected tool step ({step_type})"
+                )));
+            }
+        }
+
+        if event_name == "error" {
+            let msg = ev
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| ev.pointer("/error/message").and_then(Value::as_str))
+                .or_else(|| ev.pointer("/result/error").and_then(Value::as_str))
+                .or_else(|| ev.get("message").and_then(Value::as_str))
+                .unwrap_or("unknown agy planner error");
+            return Err(Provider(msg.to_string()));
+        }
+
+        if event_name == "result" {
+            let status = ev
+                .pointer("/result/status")
+                .or_else(|| ev.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("SUCCESS");
+            if !status.eq_ignore_ascii_case("SUCCESS") {
+                let err = ev
+                    .pointer("/result/error")
+                    .or_else(|| ev.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(status);
+                return Err(Provider(format!("agy planner returned status={status}: {err}")));
+            }
+            let response = ev
+                .pointer("/result/response")
+                .and_then(Value::as_str)
+                .or_else(|| ev.get("response").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if response.is_empty() {
+                return Err(Provider("agy planner returned an empty response".into()));
+            }
+            return Ok(response);
+        }
+    }
+}
+
+/// Top-level daemon handler for `DaemonRequest::PlanQuery`:
+/// 1. Pseudonymizes `query` + working-memory labels on-device against live `EntityIndex`.
+/// 2. Calls the warm blind `agy` primary (Gemini 4 Neon) worker unless `force_local` / `LocalOnly` / `Off`,
+///    retrying the identical blind prompt on `fallback_model` (Claude Opus 5.5 Low) on quota/provider failure.
+/// 3. Validates & re-hydrates placeholders strictly on-device.
+/// 4. Falls back cleanly to local Ollama (`plan_query_local`) on any remaining cloud error/timeout/offline.
+pub struct PlanQueryInput {
+    pub query: String,
+    pub working_memory_contacts: Vec<String>,
+    pub working_memory_docs: Vec<String>,
+    pub allow_web: bool,
+    pub can_send_whatsapp: bool,
+    pub force_local: bool,
+    pub deep_plan: bool,
+}
+
+pub async fn handle_plan_query(
+    state: Arc<DaemonState>,
+    input: PlanQueryInput,
+) -> Result<(ExecutionPlan, String), String> {
+    let PlanQueryInput {
+        query,
+        working_memory_contacts,
+        working_memory_docs,
+        allow_web,
+        can_send_whatsapp,
+        force_local,
+        deep_plan,
+    } = input;
+    let cfg = state.config.clone();
+    if cfg.planner.mode == PlannerMode::Off {
+        return Err("Planner is disabled (`[planner] mode = \"off\"`).".into());
+    }
+
+    let allow_cloud = !force_local && cfg.planner.mode != PlannerMode::LocalOnly;
+
+    if allow_cloud {
+        let st_clone = Arc::clone(&state);
+        let q_clone = query.clone();
+        let mem_c = working_memory_contacts.clone();
+        let mem_d = working_memory_docs.clone();
+        let pseudo = tokio::task::spawn_blocking(move || {
+            let entity_index = st_clone.entity_index();
+            pseudonymize_for_cloud_planner(&q_clone, &entity_index, &mem_c, &mem_d)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let blind_prompt = build_blind_planner_prompt(
+            &pseudo.sanitized_query,
+            pseudo.memory_summary.as_deref(),
+            allow_web,
+            can_send_whatsapp,
+        );
+
+        let audit_model = if deep_plan {
+            cfg.planner.model.as_str()
+        } else {
+            cfg.planner.fast_model.as_str()
+        };
+        if cfg.privacy.audit_log {
+            append_audit(
+                "agy_plan",
+                &format!(
+                    "model={} placeholders={} sanitized_query={}",
+                    audit_model,
+                    pseudo.placeholder_count(),
+                    pseudo.sanitized_query
+                ),
+            );
+        }
+
+        match state
+            .agy_planner
+            .run_blind_plan(&cfg.planner, &blind_prompt, deep_plan)
+            .await
+        {
+            Ok((raw_json, used_model, fallback)) => {
+                if let Some(ref fb) = fallback {
+                    if cfg.privacy.audit_log {
+                        append_audit(
+                            "agy_plan_fallback",
+                            &format!(
+                                "from_model={} used_model={used_model} kind={} detail={}",
+                                fb.from_model, fb.kind, fb.detail
+                            ),
+                        );
+                    }
+                }
+                let source = format!("agy:{used_model}");
+                match parse_and_validate_execution_plan(&raw_json, source) {
+                    Ok(mut plan) => {
+                        if let Some(fb) = fallback {
+                            plan.fallback_from = Some(fb.from_model);
+                            plan.fallback_kind = Some(fb.kind.to_string());
+                        }
+                        pseudo.rehydrate_plan(&mut plan);
+                        return Ok((plan, pseudo.sanitized_query));
+                    }
+                    Err(parse_err) => {
+                        eprintln!(
+                            "[omafind-d] agy planner JSON validation failed (falling back to local Ollama): {parse_err}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "[omafind-d] agy planner unavailable (falling back to local Ollama): {err}"
+                );
+            }
+        }
+    }
+
+    // Local Ollama fallback (strictly on-device).
+    let mut mem_parts = Vec::new();
+    if !working_memory_contacts.is_empty() {
+        mem_parts.push(format!(
+            "- Contacts: {}",
+            working_memory_contacts.join(", ")
+        ));
+    }
+    if !working_memory_docs.is_empty() {
+        mem_parts.push(format!("- Files: {}", working_memory_docs.join(", ")));
+    }
+    let mem_hint = (!mem_parts.is_empty()).then(|| mem_parts.join("\n"));
+    let qp = plan_query_local(
+        &state.ollama,
+        &cfg.ollama.chat_model,
+        &query,
+        mem_hint.as_deref(),
+    )
+    .await?;
+    let plan = execution_plan_from_local_query_plan(&qp, &cfg.ollama.chat_model);
+    Ok((plan, "local".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_quota_and_rate_limit_errors_but_not_generic_failures() {
+        for msg in [
+            "RESOURCE_EXHAUSTED: Quota exceeded for model gemini-4-neon-low",
+            "agy planner returned status=ERROR: 429 Too Many Requests",
+            "You have reached your usage limit for Gemini 4 Neon",
+            "rate limit exceeded, retry later",
+            "model is overloaded",
+        ] {
+            assert!(is_quota_error(msg), "expected quota classification: {msg}");
+        }
+        for msg in [
+            "agy planner process closed stdout unexpectedly",
+            "agy planner returned an empty response",
+            "invalid JSON",
+        ] {
+            assert!(!is_quota_error(msg), "unexpected quota classification: {msg}");
+        }
+    }
+
+    #[test]
+    fn quota_cooldown_expires_and_is_per_model() {
+        let w = AgyPlannerWorker::new();
+        assert!(!w.is_in_cooldown("gemini-4-neon-low"));
+        w.mark_exhausted("gemini-4-neon-low", Duration::from_secs(60));
+        assert!(w.is_in_cooldown("gemini-4-neon-low"));
+        assert!(!w.is_in_cooldown("gemini-4-neon-high"));
+        w.mark_exhausted("gemini-4-neon-high", Duration::from_millis(0));
+        assert!(!w.is_in_cooldown("gemini-4-neon-high"));
+    }
+
+    #[test]
+    fn predicted_route_reports_fallback_only_during_primary_cooldown() {
+        let w = AgyPlannerWorker::new();
+        let cfg = PlannerConfig::default();
+        let (m, fb) = w.predicted_route(&cfg, false);
+        assert_eq!(m, "gemini-4-neon-low");
+        assert!(fb.is_none());
+
+        w.mark_exhausted("gemini-4-neon-low", Duration::from_secs(60));
+        let (m, fb) = w.predicted_route(&cfg, false);
+        assert_eq!(m, "claude-opus-5-5-low");
+        assert_eq!(fb, Some(("gemini-4-neon-low".to_string(), "cooldown")));
+
+        // Deep planning uses its own primary, unaffected by the fast model's cooldown.
+        let (m, fb) = w.predicted_route(&cfg, true);
+        assert_eq!(m, "gemini-4-neon-high");
+        assert!(fb.is_none());
+
+        // Disabled fallback never reroutes.
+        let off = PlannerConfig {
+            fallback_model: String::new(),
+            ..PlannerConfig::default()
+        };
+        assert_eq!(w.predicted_route(&off, false).0, "gemini-4-neon-low");
+    }
+}

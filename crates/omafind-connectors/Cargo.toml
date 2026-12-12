@@ -19,6 +19,8 @@ omafind-core = { path = "../omafind-core" }
 qr2term = { workspace = true, optional = true }
 rusqlite.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true

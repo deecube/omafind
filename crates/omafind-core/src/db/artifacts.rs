@@ -8,9 +8,9 @@ use super::query::{
 use super::{ArtifactHit, IndexDb};
 use crate::policy::Sensitivity;
 use crate::redact::redact_secrets;
-use crate::vector::{cosine_similarity, decode_f32_blob};
-use rusqlite::params;
-use std::collections::HashMap;
+use crate::vector::cosine_similarity_le_blob;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
 
 impl IndexDb {
     pub fn upsert_artifact(
@@ -81,6 +81,32 @@ impl IndexDb {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn set_artifact_embeddings_batch(
+        &mut self,
+        items: &[(String, Vec<u8>)],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE artifacts SET embedding = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, blob) in items {
+                updated += stmt
+                    .execute(params![blob.as_slice(), id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     fn run_artifact_fts(&self, fts_match: &str, limit: usize) -> Result<Vec<ArtifactHit>, String> {
@@ -161,47 +187,65 @@ impl IndexDb {
             return Ok(fts_hits.into_iter().take(clamped_limit).collect());
         };
 
+        // Two-phase zero-allocation vector recall: scan `(id, embedding)` first, then hydrate winners.
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, kind, title, body_text, sensitivity, updated_at, embedding
+                "SELECT id, embedding
                  FROM artifacts WHERE embedding IS NOT NULL
-                 ORDER BY updated_at DESC LIMIT 1000",
+                 ORDER BY updated_at DESC LIMIT 2000",
             )
             .map_err(|e| e.to_string())?;
 
         let mut by_id: HashMap<String, ArtifactHit> =
             fts_hits.iter().map(|a| (a.id.clone(), a.clone())).collect();
+        let fts_ids: HashSet<String> = by_id.keys().cloned().collect();
         let mut vec_scored: Vec<(String, f32)> = Vec::new();
         let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                ))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
             .map_err(|e| e.to_string())?;
         for r in rows {
-            let (id, kind, title, body, sensitivity, updated_at, blob) =
-                r.map_err(|e| e.to_string())?;
-            let emb = decode_f32_blob(&blob);
-            let sim = cosine_similarity(q_vec, &emb);
-            if passes_vector_gate(sim, by_id.contains_key(&id)) {
-                vec_scored.push((id.clone(), sim));
-                by_id.entry(id.clone()).or_insert_with(|| ArtifactHit {
-                    id,
-                    kind,
-                    title,
-                    snippet: center_snippet(&redact_secrets(&body), &terms, 450),
-                    sensitivity,
-                    updated_at,
-                    score: sim as f64,
-                });
+            let (id, blob) = r.map_err(|e| e.to_string())?;
+            let sim = cosine_similarity_le_blob(q_vec, &blob);
+            if passes_vector_gate(sim, fts_ids.contains(&id)) {
+                vec_scored.push((id, sim));
+            }
+        }
+        drop(stmt);
+
+        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        vec_scored.truncate(clamped_limit * 2);
+
+        if !vec_scored.is_empty() {
+            let mut hyd = self
+                .conn
+                .prepare(
+                    "SELECT id, kind, title, body_text, sensitivity, updated_at
+                     FROM artifacts WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for (id, sim) in &vec_scored {
+                if fts_ids.contains(id) {
+                    continue;
+                }
+                if let Some(hit) = hyd
+                    .query_row(params![id], |r| {
+                        let body: String = r.get(3)?;
+                        Ok(ArtifactHit {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            title: r.get(2)?,
+                            snippet: center_snippet(&redact_secrets(&body), &terms, 450),
+                            sensitivity: r.get(4)?,
+                            updated_at: r.get(5)?,
+                            score: *sim as f64,
+                        })
+                    })
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                {
+                    by_id.insert(id.clone(), hit);
+                }
             }
         }
 

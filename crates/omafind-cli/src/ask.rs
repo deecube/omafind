@@ -15,6 +15,8 @@ pub struct AskOptions {
     pub force_llm: bool,
     pub allow_cloud_once: bool,
     pub include_screen: bool,
+    pub force_plan: bool,
+    pub deep_plan: bool,
 }
 
 pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
@@ -22,11 +24,19 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
     let vault = SecretVault::Keyring;
     let ai_creds = vault.load_ai_credentials().await;
 
-    // Accept piped stdin cleanly (`git diff | omafind ask "summarize this"`).
+    // Accept piped stdin cleanly (`git diff | omafind ask "summarize this"`), safely trimming
+    // any multi-byte UTF-8 boundary split at the 64 KiB cap instead of dropping the whole buffer.
     let stdin_extra = if !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        let _ = io::stdin().take(64 * 1024).read_to_string(&mut buf);
-        let trimmed = buf.trim().to_string();
+        let mut raw = Vec::new();
+        let _ = io::stdin().take(64 * 1024).read_to_end(&mut raw);
+        let text = match std::str::from_utf8(&raw) {
+            Ok(s) => s.to_string(),
+            Err(e) if e.error_len().is_none() => {
+                String::from_utf8_lossy(&raw[..e.valid_up_to()]).into_owned()
+            }
+            Err(_) => String::from_utf8_lossy(&raw).into_owned(),
+        };
+        let trimmed = text.trim().to_string();
         (!trimmed.is_empty()).then_some(trimmed)
     } else {
         None
@@ -60,6 +70,9 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
             local_only: opts.local_only,
             force_web: opts.force_web,
             allow_cloud_once: opts.allow_cloud_once,
+            force_plan: opts.force_plan,
+            deep_plan: opts.deep_plan,
+            explicit_continue: false,
         },
         ConversationMemory::default(),
         |ev| match ev {
@@ -83,6 +96,76 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
                     yellow(&format!(" → {summary} ({elapsed_ms}ms)"))
                 };
                 eprintln!("{tag}");
+            }
+            AgentEvent::PlanPlanningStarted {
+                planner_label,
+                zero_pii,
+                fallback_note,
+                ..
+            } if stderr_tty => {
+                let z = if zero_pii { " · zero-PII" } else { "" };
+                let fb = if fallback_note.is_some() { " · ↻ fallback" } else { "" };
+                eprintln!(
+                    "{}",
+                    dim(&format!("  ▎ Plan · {planner_label}{fb}{z} · compiling DAG…"))
+                );
+            }
+            AgentEvent::PlanCreated(plan) if stderr_tty => {
+                let z = if plan.zero_pii { " · zero-PII" } else { "" };
+                let fb = if plan.fallback_note.is_some() { " · ↻ fallback" } else { "" };
+                let ms_tag = plan
+                    .compile_ms
+                    .map(|m| format!(" in {m}ms"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "{}",
+                    dim(&format!(
+                        "  ▎ Plan · {}{fb}{z} · {} ({} step(s){ms_tag})",
+                        plan.planner_label,
+                        plan.intent_label,
+                        plan.steps.len()
+                    ))
+                );
+                for s in &plan.steps {
+                    let dep = if s.depends_on.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ← {}", s.depends_on.join(","))
+                    };
+                    eprintln!(
+                        "{}",
+                        dim(&format!("  ▎   ○ {}  {}{dep}", s.id, s.label))
+                    );
+                }
+            }
+            AgentEvent::PlanStepUpdated {
+                step_id,
+                status,
+                summary,
+                elapsed_ms,
+            } if stderr_tty => {
+                use omafind_core::agent::PlanStepStatus;
+                match status {
+                    PlanStepStatus::Completed | PlanStepStatus::Skipped | PlanStepStatus::Failed => {
+                        let icon = match status {
+                            PlanStepStatus::Completed => "✓",
+                            PlanStepStatus::Skipped => "–",
+                            _ => "✗",
+                        };
+                        let sum = summary.as_deref().unwrap_or("");
+                        let ms = elapsed_ms
+                            .filter(|&m| m > 0)
+                            .map(|m| format!(" ({m}ms)"))
+                            .unwrap_or_default();
+                        let line = format!("  ▎   {icon} {step_id}  {sum}{ms}");
+                        if status == PlanStepStatus::Failed {
+                            eprintln!("{}", yellow(&line));
+                        } else {
+                            eprintln!("{}", dim(&line));
+                        }
+                    }
+                    _ => {}
+                }
             }
             AgentEvent::RouteSelected {
                 route_label,
@@ -113,17 +196,25 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
     }
 
     if let Some(draft) = outcome.created_draft {
+        let kind = if draft.connector == "whatsapp" {
+            "WhatsApp draft"
+        } else {
+            "Email draft"
+        };
+        let target_label = if draft.connector == "whatsapp" {
+            format!("chat: {} ({})", draft.subject, draft.to.join(", "))
+        } else {
+            format!("to: {}, subject: {}", draft.to.join(", "), draft.subject)
+        };
         eprintln!(
-            "\n{} Draft created: {} (to: {}, subject: {})",
+            "\n{} {kind} created: {} ({target_label})",
             green("✓"),
             yellow(&draft.draft_id),
-            draft.to.join(", "),
-            draft.subject
         );
         eprintln!(
-            "  Review/edit: {}  |  Send: {}",
+            "  Review/edit: {}  |  Confirm & send: {}",
             dim(&format!("omafind drafts edit {}", draft.draft_id)),
-            dim(&format!("omafind drafts send {}", draft.draft_id))
+            dim(&format!("omafind drafts review {}", draft.draft_id))
         );
     }
 

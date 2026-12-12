@@ -39,6 +39,7 @@ pub async fn send_draft_via_smtp(
         .map_err(|e| format!("Invalid sender address '{}': {e}", cfg.email_address))?;
 
     let mut builder = Message::builder()
+        .message_id(None)
         .from(from_mbox)
         .subject(draft.subject.trim());
 
@@ -60,14 +61,14 @@ pub async fn send_draft_via_smtp(
     }
 
     if let Some(reply_id) = draft.reply_to_message_id.as_deref() {
-        let cleaned = reply_id.split(':').next_back().unwrap_or(reply_id).trim();
-        if cleaned.starts_with('<') && cleaned.ends_with('>') {
-            builder = builder.in_reply_to(cleaned.to_string());
+        if let Some(rfc_id) = extract_rfc5322_message_id(reply_id, &cfg.account_name) {
+            builder = builder.in_reply_to(rfc_id.clone()).references(rfc_id);
         }
     }
 
     let message = if safe_attachments.is_empty() {
         builder
+            .header(ContentType::TEXT_PLAIN)
             .body(draft.body.clone())
             .map_err(|e| format!("Failed building MIME email: {e}"))?
     } else {
@@ -119,6 +120,34 @@ pub async fn send_draft_via_smtp(
         .map_err(|e| format!("SMTP dispatch failed: {e}"))?;
 
     Ok(msg_id)
+}
+
+fn extract_rfc5322_message_id(raw: &str, account_name: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let acct_prefix = format!("email:{account_name}:");
+    let stripped = if let Some(rest) = trimmed.strip_prefix(&acct_prefix) {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("email:") {
+        // Strip `account:` if the remaining tail still contains `@` (true Message-ID vs `INBOX:42`).
+        match rest.split_once(':') {
+            Some((_, after_acct)) if after_acct.contains('@') => after_acct,
+            _ => rest,
+        }
+    } else {
+        trimmed
+    };
+    let bare = stripped
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if bare.is_empty()
+        || !bare.contains('@')
+        || bare.chars().any(|c| c.is_whitespace() || c == '<' || c == '>')
+    {
+        return None;
+    }
+    Some(format!("<{bare}>"))
 }
 
 fn guess_content_type(path: &Path) -> ContentType {

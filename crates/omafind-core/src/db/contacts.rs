@@ -49,21 +49,183 @@ fn compact_alnum(s: &str) -> String {
 }
 
 fn clean_display_name(raw: &str) -> String {
-    let stripped = raw
+    let normalized = raw
         .trim()
         .trim_matches('"')
         .trim_matches('\'')
-        .trim();
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     // Strip trailing WhatsApp LID/JID suffix like `alexrivera99 (100000000000001)`
-    if let Some(paren) = stripped.rfind(" (") {
-        if stripped.ends_with(')') {
-            let inner = &stripped[paren + 2..stripped.len() - 1];
+    if let Some(paren) = normalized.rfind(" (") {
+        if normalized.ends_with(')') {
+            let inner = &normalized[paren + 2..normalized.len() - 1];
             if inner.len() >= 6 && inner.chars().all(|c| c.is_ascii_digit() || c == '+' || c == '@') {
-                return stripped[..paren].trim().to_string();
+                return normalized[..paren].trim().to_string();
             }
         }
     }
-    stripped.to_string()
+    normalized
+}
+
+fn is_generic_role_token(raw: &str) -> bool {
+    let compact = compact_alnum(raw);
+    if compact.is_empty() {
+        return false;
+    }
+    if matches!(
+        compact.as_str(),
+        "noreply"
+            | "donotreply"
+            | "hello"
+            | "hi"
+            | "info"
+            | "contact"
+            | "support"
+            | "help"
+            | "helpdesk"
+            | "service"
+            | "services"
+            | "customercare"
+            | "customerservice"
+            | "customersupport"
+            | "sales"
+            | "marketing"
+            | "news"
+            | "newsletter"
+            | "newsletters"
+            | "updates"
+            | "update"
+            | "notifications"
+            | "notification"
+            | "notify"
+            | "alerts"
+            | "alert"
+            | "billing"
+            | "invoice"
+            | "invoices"
+            | "payments"
+            | "payment"
+            | "receipt"
+            | "receipts"
+            | "orders"
+            | "order"
+            | "shipping"
+            | "delivery"
+            | "account"
+            | "accounts"
+            | "admin"
+            | "administrator"
+            | "team"
+            | "community"
+            | "events"
+            | "event"
+            | "mailer"
+            | "mailerdaemon"
+            | "mail"
+            | "email"
+            | "postmaster"
+            | "daemon"
+            | "bounce"
+            | "bounces"
+            | "feedback"
+            | "security"
+            | "verify"
+            | "verification"
+            | "auth"
+            | "otp"
+            | "automated"
+            | "auto"
+            | "reply"
+            | "announcements"
+            | "announcement"
+            | "digest"
+            | "concierge"
+            | "care"
+            | "careers"
+            | "jobs"
+            | "hr"
+            | "recruiting"
+            | "talent"
+            | "press"
+            | "media"
+            | "legal"
+            | "privacy"
+            | "compliance"
+            | "statements"
+            | "statement"
+            | "reports"
+            | "report"
+            | "system"
+            | "bot"
+            | "store"
+            | "shop"
+            | "reservations"
+            | "booking"
+            | "bookings"
+            | "tickets"
+            | "members"
+            | "membership"
+            | "rewards"
+            | "offers"
+            | "promo"
+            | "promotions"
+            | "storefront"
+            | "communications"
+            | "agreements"
+            | "enquiries"
+            | "inquiry"
+            | "office"
+            | "desk"
+            | "welcome"
+            | "onboarding"
+            | "editors"
+            | "editorial"
+            | "webmaster"
+            | "hostmaster"
+            | "abuse"
+            | "root"
+    ) {
+        return true;
+    }
+    compact.starts_with("noreply")
+        || compact.starts_with("donotreply")
+        || compact.starts_with("mailerdaemon")
+        || compact.starts_with("notifications")
+        || compact.starts_with("newsletter")
+}
+
+fn is_relay_email(email: &str) -> bool {
+    email.ends_with("privaterelay.appleid.com")
+}
+
+fn email_domain(email: &str) -> Option<&str> {
+    email.split_once('@').map(|(_, d)| d)
+}
+
+pub fn is_automated_email_address(email: &str) -> bool {
+    let lower = email.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if is_relay_email(&lower) {
+        return true;
+    }
+    lower
+        .split_once('@')
+        .is_some_and(|(lp, _)| is_generic_role_token(lp))
+}
+
+fn is_automated_identity(id: &IdentityRow) -> bool {
+    if is_relay_email(&id.email_addr) {
+        return true;
+    }
+    if !id.email_addr.is_empty()
+        && (is_generic_role_token(&id.local_part) || is_generic_role_token(&id.compact_key))
+    {
+        return true;
+    }
+    false
 }
 
 pub(crate) fn parse_identity(raw: &str) -> ParsedIdentity {
@@ -232,7 +394,10 @@ impl IndexDb {
                 .or_insert((cnt, ts));
         }
 
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM contact_identities", [])
             .map_err(|e| e.to_string())?;
         let mut inserted = 0usize;
@@ -297,8 +462,8 @@ impl IndexDb {
 
         let mut uf = UnionFind::new(identities.len());
         let mut by_email: HashMap<&str, usize> = HashMap::new();
-        let mut by_local: HashMap<&str, usize> = HashMap::new();
-        let mut by_compact: HashMap<&str, usize> = HashMap::new();
+        let mut by_local: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_compact: HashMap<&str, Vec<usize>> = HashMap::new();
 
         for (i, id) in identities.iter().enumerate() {
             if !id.email_addr.is_empty() {
@@ -308,30 +473,75 @@ impl IndexDb {
                     by_email.insert(id.email_addr.as_str(), i);
                 }
             }
-            if id.local_part.len() >= 5 {
-                if let Some(&prev) = by_local.get(id.local_part.as_str()) {
-                    uf.union(prev, i);
-                } else {
-                    by_local.insert(id.local_part.as_str(), i);
+            if id.local_part.len() >= 5
+                && !is_generic_role_token(&id.local_part)
+                && !is_relay_email(&id.email_addr)
+            {
+                by_local.entry(id.local_part.as_str()).or_default().push(i);
+            }
+            if id.compact_key.len() >= 5
+                && !is_generic_role_token(&id.compact_key)
+                && !is_relay_email(&id.email_addr)
+            {
+                by_compact.entry(id.compact_key.as_str()).or_default().push(i);
+            }
+        }
+
+        // Cross-channel linking by exact local_part ONLY when at least one identity is non-email
+        // (e.g., WhatsApp handle) and at most one distinct email domain shares that local_part
+        // (prevents unrelated `alex@companyA` and `alex@companyB` from transitively chaining).
+        for bucket in by_local.values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            let email_domains: HashSet<&str> = bucket
+                .iter()
+                .filter_map(|&idx| email_domain(&identities[idx].email_addr))
+                .collect();
+            let has_non_email = bucket.iter().any(|&idx| identities[idx].email_addr.is_empty());
+            if has_non_email && email_domains.len() <= 1 {
+                let first = bucket[0];
+                for &other in &bucket[1..] {
+                    uf.union(first, other);
                 }
             }
-            if id.compact_key.len() >= 5 {
-                if let Some(&prev) = by_compact.get(id.compact_key.as_str()) {
-                    uf.union(prev, i);
-                } else {
-                    by_compact.insert(id.compact_key.as_str(), i);
+        }
+
+        // Link identities sharing an exact non-generic display-name compact_key, keeping
+        // distinct automated/role senders at different email domains separate.
+        for bucket in by_compact.values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            for a_pos in 0..bucket.len() {
+                let i = bucket[a_pos];
+                let a = &identities[i];
+                for &j in &bucket[a_pos + 1..] {
+                    let b = &identities[j];
+                    let both_auto_diff_domain = is_automated_identity(a)
+                        && is_automated_identity(b)
+                        && email_domain(&a.email_addr) != email_domain(&b.email_addr);
+                    if !both_auto_diff_domain {
+                        uf.union(i, j);
+                    }
                 }
             }
         }
 
         // O(N) prefix-bucket cross-channel linking: bucket identities by their 5-char prefix
         // so `alexrivera` (Email display) links with `alexrivera99` (WhatsApp handle) in <1ms
-        // instead of an O(N^2) all-pairs scan.
+        // without falsely bridging distinct people sharing only a first name (`michael` !-> `michaelscott` + `michaelchen`).
         let mut prefix_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, id) in identities.iter().enumerate() {
+            if is_automated_identity(id) || is_generic_role_token(&id.local_part) || is_generic_role_token(&id.compact_key) {
+                continue;
+            }
             for key in [id.compact_key.as_str(), id.local_part.as_str()] {
                 if key.len() >= 5 && key.is_ascii() {
-                    prefix_buckets.entry(&key[..5]).or_default().push(i);
+                    let bucket = prefix_buckets.entry(&key[..5]).or_default();
+                    if bucket.last() != Some(&i) {
+                        bucket.push(i);
+                    }
                 }
             }
         }
@@ -349,8 +559,13 @@ impl IndexDb {
                         continue;
                     }
                     let b = &identities[j];
-                    if b.local_part.starts_with(&a.compact_key)
-                        || b.compact_key.starts_with(&a.compact_key)
+                    let numeric_suffix_match = |longer: &str, base: &str| -> bool {
+                        longer
+                            .strip_prefix(base)
+                            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()))
+                    };
+                    if numeric_suffix_match(&b.local_part, &a.compact_key)
+                        || numeric_suffix_match(&b.compact_key, &a.compact_key)
                     {
                         uf.union(i, j);
                     }
@@ -358,8 +573,9 @@ impl IndexDb {
             }
         }
 
-        // Apply user-configured `[contacts.aliases]` links.
-        let mut cluster_aliases: HashMap<usize, BTreeSet<String>> = HashMap::new();
+        // Apply user-configured `[contacts.aliases]` links first, then map to final union-find roots
+        // so subsequent unions never orphan an earlier alias under a stale root.
+        let mut pending_alias_links: Vec<(usize, String)> = Vec::new();
         for (alias, targets) in config_aliases {
             let mut matched_indices = Vec::new();
             for t in targets {
@@ -382,12 +598,13 @@ impl IndexDb {
                 for &other in matched_indices.iter().skip(1) {
                     uf.union(first, other);
                 }
-                let root = uf.find(first);
-                cluster_aliases
-                    .entry(root)
-                    .or_default()
-                    .insert(alias.clone());
+                pending_alias_links.push((first, alias.clone()));
             }
+        }
+        let mut cluster_aliases: HashMap<usize, BTreeSet<String>> = HashMap::new();
+        for (member_idx, alias) in pending_alias_links {
+            let root = uf.find(member_idx);
+            cluster_aliases.entry(root).or_default().insert(alias);
         }
 
         // Group rows by union-find root.
@@ -458,13 +675,40 @@ impl IndexDb {
                     .unwrap_or_default();
             }
 
-            let aliases: Vec<String> = cluster_aliases
+            let mut aliases: Vec<String> = cluster_aliases
                 .get(&root)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default();
+            let is_self_cluster = members
+                .iter()
+                .any(|m| m.raw_value.eq_ignore_ascii_case("Me (Self)"));
+            if is_self_cluster {
+                for builtin in [
+                    "myself",
+                    "self",
+                    "note to self",
+                    "message yourself",
+                    "saved messages",
+                ] {
+                    if !aliases.iter().any(|a| a.eq_ignore_ascii_case(builtin)) {
+                        aliases.push(builtin.to_string());
+                    }
+                }
+            }
+
+            let is_automated = !channels.contains("whatsapp")
+                && !is_self_cluster
+                && aliases.is_empty()
+                && members.iter().all(|m| is_automated_identity(m));
 
             let score = if q_trim.is_empty() {
-                1.0 + (msg_count as f64).ln_1p() * 0.1
+                if is_automated {
+                    1.0
+                } else if channels.len() > 1 || is_self_cluster || !aliases.is_empty() {
+                    3.0
+                } else {
+                    2.0
+                }
             } else {
                 score_contact_cluster(
                     &q_trim,
@@ -513,10 +757,11 @@ impl IndexDb {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let raw_display: String = r.get(2)?;
                 Ok(IdentityRow {
                     connector: r.get(0)?,
                     raw_value: r.get(1)?,
-                    display_name: r.get(2)?,
+                    display_name: clean_display_name(&raw_display),
                     email_addr: r.get(3)?,
                     local_part: r.get(4)?,
                     compact_key: r.get(5)?,
@@ -755,5 +1000,235 @@ mod tests {
             .search_messages_by_senders(&ro_hits[0].raw_senders, None, true, 10)
             .unwrap();
         assert_eq!(ro_msgs.len(), 2);
+
+        // Distinct people sharing a first name must NEVER transitively merge via a bare first-name WA handle!
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "em_m1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_m1".into(),
+                sender: "Michael Scott <mscott@dunder.example>".into(),
+                recipients: vec![],
+                subject: "Paper".into(),
+                sent_at: 4000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Order details".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_m2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_m2".into(),
+                sender: "Michael Chen <mchen@lab.example>".into(),
+                recipients: vec![],
+                subject: "Lab".into(),
+                sent_at: 4100,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Lab notes".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "wa_m3".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "michael".into(),
+                thread_id: "wa:m3".into(),
+                sender: "michael".into(),
+                recipients: vec![],
+                subject: "".into(),
+                sent_at: 4200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Hey".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let scott = db.resolve_contacts("michael scott", &aliases, 5).unwrap();
+        assert!(!scott.is_empty());
+        assert_eq!(scott[0].display_name, "Michael Scott");
+        assert!(!scott[0].emails.contains(&"mchen@lab.example".to_string()));
+    }
+
+    #[test]
+    fn merges_split_lid_threads_and_resolves_myself_to_self_chat() {
+        let tmp = std::env::temp_dir().join(format!(
+            "omafind_self_merge_test_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let mut db = IndexDb::open_with_key(&tmp, None).unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "whatsapp:277068541632594@lid:MSG1".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "277068541632594".into(),
+                thread_id: "wa:277068541632594@lid".into(),
+                sender: "Me".into(),
+                recipients: vec!["277068541632594@lid".into()],
+                subject: String::new(),
+                sent_at: 1000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Hello world".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "whatsapp:919800000001@s.whatsapp.net:MSG0".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "919800000001".into(),
+                thread_id: "wa:919800000001@s.whatsapp.net".into(),
+                sender: "Me".into(),
+                recipients: vec!["919800000001@s.whatsapp.net".into()],
+                subject: String::new(),
+                sent_at: 900,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Earlier self note".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "whatsapp:277068541632594@lid:MSG0".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "277068541632594".into(),
+                thread_id: "wa:277068541632594@lid".into(),
+                sender: "Me".into(),
+                recipients: vec!["277068541632594@lid".into()],
+                subject: String::new(),
+                sent_at: 900,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Earlier self note".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let moved = db
+            .merge_connector_thread_alias(
+                "whatsapp",
+                "wa:277068541632594@lid",
+                "wa:919800000001@s.whatsapp.net",
+            )
+            .unwrap();
+        assert_eq!(moved, 2); // 1 deduped + 1 migrated
+
+        let relabeled = db
+            .update_connector_thread_label(
+                "whatsapp",
+                "wa:919800000001@s.whatsapp.net",
+                "Me (Self)",
+            )
+            .unwrap();
+        assert_eq!(relabeled, 2);
+
+        let thread = db
+            .get_thread("wa:919800000001@s.whatsapp.net", true, 10)
+            .unwrap();
+        assert_eq!(thread.len(), 2);
+        assert!(thread.iter().all(|m| m.chat_or_folder == "Me (Self)"));
+        assert!(db
+            .get_thread("wa:277068541632594@lid", true, 10)
+            .unwrap()
+            .is_empty());
+
+        let aliases = HashMap::new();
+        let resolved = db.resolve_contacts("myself", &aliases, 5).unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].display_name, "Me (Self)");
+        let msgs = db
+            .search_messages_by_senders(&resolved[0].raw_senders, Some("whatsapp"), true, 10)
+            .unwrap();
+        assert_eq!(msgs.len(), 1); // deduplicated latest-per-thread
+        assert_eq!(msgs[0].chat_or_folder, "Me (Self)");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn never_mega_clusters_generic_noreply_senders_and_sanitizes_multiline_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("noreply.db");
+        let mut db = IndexDb::open_with_key(&db_path, None).unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "em_a".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_a".into(),
+                sender: "\"MicroMasters® Program in Data, \r\n Economics, and Design of Policy\" <no-reply@edx.example>".into(),
+                recipients: vec![],
+                subject: "Welcome".into(),
+                sent_at: 1000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Course updates".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_b".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_b".into(),
+                sender: "Acme Corp <no-reply@acme.example>".into(),
+                recipients: vec![],
+                subject: "Invoice".into(),
+                sent_at: 2000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Receipt".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_c".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_c".into(),
+                sender: "Newsletter <hello@newsletter.example>".into(),
+                recipients: vec![],
+                subject: "Weekly".into(),
+                sent_at: 3000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Digest".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_human".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t_h".into(),
+                sender: "Priya Sharma <priya.sharma@studio.example>".into(),
+                recipients: vec![],
+                subject: "Design review".into(),
+                sent_at: 2500,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Notes attached".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let aliases = HashMap::new();
+        let all = db.resolve_contacts("", &aliases, 50).unwrap();
+        assert_eq!(all.len(), 4, "unrelated no-reply/hello senders must remain distinct");
+
+        // Real named personal contact should outrank automated bots on empty query.
+        assert_eq!(all[0].display_name, "Priya Sharma");
+
+        let edx = all.iter().find(|c| c.emails.contains(&"no-reply@edx.example".to_string())).unwrap();
+        assert!(!edx.display_name.contains('\r') && !edx.display_name.contains('\n'));
+        assert_eq!(
+            edx.display_name,
+            "MicroMasters® Program in Data, Economics, and Design of Policy"
+        );
+        assert_eq!(edx.emails, vec!["no-reply@edx.example"]);
     }
 }

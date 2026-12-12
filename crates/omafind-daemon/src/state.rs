@@ -1,7 +1,10 @@
 //! Shared daemon state, approval registry, cached Ollama health, and update pub/sub bus.
 
+use crate::agy_planner::AgyPlannerWorker;
+use crate::command_centre::CommandCentre;
+use omafind_connectors::whatsapp::WaSender;
 use omafind_core::config::OmafindConfig;
-use omafind_core::db::{EntityIndex, IndexDb};
+use omafind_core::db::{EntityIndex, IndexDb, IndexStats};
 use omafind_core::ipc::SendOutcomePayload;
 use omafind_core::ollama::{OllamaClient, OllamaHealth};
 use omafind_core::policy::PolicyMatcher;
@@ -13,7 +16,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
-const OLLAMA_HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
+const OLLAMA_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
+const STATS_CACHE_TTL: Duration = Duration::from_secs(20);
+const AI_CRED_FLAGS_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) struct PendingApprovalState {
     pub(crate) waiter: Option<oneshot::Sender<SendOutcomePayload>>,
@@ -30,11 +35,21 @@ pub struct DaemonState {
     pub db_file: PathBuf,
     pub vault: SecretVault,
     pub ollama: OllamaClient,
+    pub wa_sender: WaSender,
+    pub agy_planner: AgyPlannerWorker,
+    pub command_centre: CommandCentre,
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
     pub(crate) email_sync_lock: Arc<AsyncMutex<()>>,
     pub(crate) embedding_busy: AtomicBool,
     health_cache: Mutex<Option<(Instant, OllamaHealth)>>,
+    health_refresh_in_flight: AtomicBool,
+    stats_cache: Mutex<Option<(u64, Instant, IndexStats)>>,
+    stats_refresh_in_flight: AtomicBool,
+    recent_threads_cache: Mutex<Option<Vec<String>>>,
+    ai_cred_flags_cache: Mutex<Option<(Instant, bool, bool)>>,
+    ai_cred_flags_refresh_in_flight: AtomicBool,
     entity_index_cache: RwLock<(u64, Arc<EntityIndex>)>,
+    entity_rebuild_lock: Mutex<()>,
     update_seq: AtomicU64,
     pub(crate) update_tx: watch::Sender<(u64, String)>,
 }
@@ -74,7 +89,7 @@ impl DaemonState {
         vault: SecretVault,
     ) -> Result<Self, String> {
         let policy = PolicyMatcher::from_config(&config)?;
-        let ollama = OllamaClient::new(&config.ollama.url)?;
+        let ollama = OllamaClient::new(&config.ollama.url)?.with_thinking(config.ollama.thinking);
         let (update_tx, _) = watch::channel((1u64, "init".to_string()));
         Ok(Self {
             config,
@@ -84,25 +99,44 @@ impl DaemonState {
             db_file,
             vault,
             ollama,
+            wa_sender: WaSender::new(),
+            agy_planner: AgyPlannerWorker::new(),
+            command_centre: CommandCentre::new(),
             pending_approvals: Mutex::new(HashMap::new()),
             email_sync_lock: Arc::new(AsyncMutex::new(())),
             embedding_busy: AtomicBool::new(false),
             health_cache: Mutex::new(None),
+            health_refresh_in_flight: AtomicBool::new(false),
+            stats_cache: Mutex::new(None),
+            stats_refresh_in_flight: AtomicBool::new(false),
+            recent_threads_cache: Mutex::new(None),
+            ai_cred_flags_cache: Mutex::new(None),
+            ai_cred_flags_refresh_in_flight: AtomicBool::new(false),
             entity_index_cache: RwLock::new((0, Arc::new(EntityIndex::default()))),
+            entity_rebuild_lock: Mutex::new(()),
             update_seq: AtomicU64::new(1),
             update_tx,
         })
     }
 
     /// Returns the cached in-memory `EntityIndex` in `<50ns` when fresh, or lazily rebuilds it
-    /// from `db_reader` whenever `update_seq` advances (startup / new email / WhatsApp / file).
+    /// from `db_reader` under a single-flight rebuild lock whenever `update_seq` advances.
     pub fn entity_index(&self) -> Arc<EntityIndex> {
         let cur_seq = self.update_seq.load(Ordering::Acquire);
         if let Ok(guard) = self.entity_index_cache.read() {
-            if guard.0 == cur_seq {
+            if guard.0 >= cur_seq && guard.0 != 0 {
                 return Arc::clone(&guard.1);
             }
         }
+
+        let _single_flight = self.entity_rebuild_lock.lock().ok();
+        let cur_seq = self.update_seq.load(Ordering::Acquire);
+        if let Ok(guard) = self.entity_index_cache.read() {
+            if guard.0 >= cur_seq && guard.0 != 0 {
+                return Arc::clone(&guard.1);
+            }
+        }
+
         let root_paths: Vec<String> = self
             .config
             .indexer
@@ -118,7 +152,11 @@ impl DaemonState {
             .map(Arc::new);
         if let Some(fresh) = rebuilt {
             if let Ok(mut guard) = self.entity_index_cache.write() {
-                *guard = (cur_seq, Arc::clone(&fresh));
+                if cur_seq >= guard.0 {
+                    *guard = (cur_seq, Arc::clone(&fresh));
+                } else {
+                    return Arc::clone(&guard.1);
+                }
             }
             return fresh;
         }
@@ -143,10 +181,124 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn cached_health_stale_ok(&self) -> Option<(OllamaHealth, bool)> {
+        let guard = self.health_cache.lock().ok()?;
+        let (at, health) = guard.as_ref()?;
+        Some((health.clone(), at.elapsed() < OLLAMA_HEALTH_CACHE_TTL))
+    }
+
+    pub(crate) fn try_begin_health_refresh(&self) -> bool {
+        self.health_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn finish_health_refresh(&self) {
+        self.health_refresh_in_flight.store(false, Ordering::Release);
+    }
+
     pub(crate) fn store_health(&self, health: &OllamaHealth) {
         if let Ok(mut guard) = self.health_cache.lock() {
             *guard = Some((Instant::now(), health.clone()));
         }
+    }
+
+    pub(crate) fn cached_stats_stale_ok(&self) -> Option<(IndexStats, bool)> {
+        let cur_seq = self.update_seq.load(Ordering::Acquire);
+        let guard = self.stats_cache.lock().ok()?;
+        let (seq, at, stats) = guard.as_ref()?;
+        let fresh = *seq == cur_seq && at.elapsed() < STATS_CACHE_TTL;
+        Some((stats.clone(), fresh))
+    }
+
+    pub(crate) fn store_stats(&self, stats: &IndexStats) {
+        let cur_seq = self.update_seq.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.stats_cache.lock() {
+            *guard = Some((cur_seq, Instant::now(), stats.clone()));
+        }
+    }
+
+    pub(crate) fn refresh_stats_blocking(&self) -> Result<IndexStats, String> {
+        let db = self.db_reader.lock().map_err(|e| e.to_string())?;
+        let stats = db.stats(Some(&self.db_file))?;
+        self.store_stats(&stats);
+        Ok(stats)
+    }
+
+    pub(crate) fn spawn_stats_refresh_if_needed(self: &Arc<Self>) {
+        if self
+            .stats_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _ = st.refresh_stats_blocking();
+            st.stats_refresh_in_flight.store(false, Ordering::Release);
+        });
+    }
+
+    pub(crate) fn cached_recent_threads(&self, limit: usize) -> Option<Vec<String>> {
+        if limit > 10 {
+            return None;
+        }
+        let guard = self.recent_threads_cache.lock().ok()?;
+        let cached = guard.as_ref()?;
+        Some(cached.iter().take(limit).cloned().collect())
+    }
+
+    pub(crate) fn store_recent_threads(&self, threads: &[String]) {
+        if let Ok(mut guard) = self.recent_threads_cache.lock() {
+            *guard = Some(threads.iter().take(10).cloned().collect());
+        }
+    }
+
+    pub(crate) fn invalidate_recent_threads(&self) {
+        if let Ok(mut guard) = self.recent_threads_cache.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn cached_ai_cred_flags(self: &Arc<Self>) -> (bool, bool) {
+        if let Ok(guard) = self.ai_cred_flags_cache.lock() {
+            if let Some((at, cloud, tavily)) = *guard {
+                if at.elapsed() >= AI_CRED_FLAGS_TTL {
+                    self.spawn_ai_cred_flags_refresh();
+                }
+                return (cloud, tavily);
+            }
+        }
+        self.spawn_ai_cred_flags_refresh();
+        (false, false)
+    }
+
+    pub(crate) fn store_ai_cred_flags(&self, has_cloud: bool, has_tavily: bool) {
+        if let Ok(mut guard) = self.ai_cred_flags_cache.lock() {
+            *guard = Some((Instant::now(), has_cloud, has_tavily));
+        }
+    }
+
+    pub(crate) fn spawn_ai_cred_flags_refresh(self: &Arc<Self>) {
+        if self
+            .ai_cred_flags_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let st = Arc::clone(self);
+        tokio::spawn(async move {
+            let creds = st.vault.load_ai_credentials().await;
+            let has_cloud = creds
+                .api_key_for_provider(&st.config.ai.provider)
+                .is_some();
+            let has_tavily = creds.tavily_api_key.is_some();
+            st.store_ai_cred_flags(has_cloud, has_tavily);
+            st.ai_cred_flags_refresh_in_flight
+                .store(false, Ordering::Release);
+        });
     }
 }
 

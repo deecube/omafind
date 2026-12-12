@@ -11,10 +11,16 @@
 //! windows), falling back to bounded Damerau-Levenshtein fuzzy matching only when exact lookup misses.
 
 use super::contacts::{levenshtein_bounded, ContactSummary};
+use super::query::is_common_english_stopword;
 use super::IndexDb;
 use crate::paths::expand_home;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Any single word appearing across at least this many distinct contacts/chats in the user's
+/// own index (e.g. `"bank"`, `"services"`, `"india"`, `"clinic"`, `"payments"`) is treated as
+/// a generic low-IDF vocabulary word rather than a unique person/organization identifier.
+const HIGH_DF_SUPPRESS_THRESHOLD: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityKind {
@@ -52,26 +58,19 @@ pub struct EntityIndex {
     entries: Vec<DictEntry>,
     exact_map: HashMap<String, Vec<usize>>,
     compact_map: HashMap<String, Vec<usize>>,
+    /// Per-token document frequency across distinct `Contact`/`WhatsAppChat` entries.
+    token_df: HashMap<String, usize>,
 }
 
-const SINGLE_TOKEN_STOPWORDS: &[&str] = &[
-    "the", "a", "an", "my", "our", "your", "his", "her", "their", "this", "that", "these", "those",
-    "can", "could", "would", "will", "should", "may", "might", "please", "pls", "hey", "hi",
-    "hello", "find", "show", "get", "pull", "check", "search", "list", "read", "open", "tell",
-    "give", "send", "draft", "reply", "write", "compose", "summarize", "summary", "explain",
-    "compare", "verify", "analyze", "latest", "last", "recent", "newest", "new", "old", "older",
-    "previous", "earlier", "first", "all", "any", "some", "from", "in", "on", "at", "to", "of",
-    "for", "with", "about", "regarding", "mentioning", "and", "or", "but", "not", "no", "is",
-    "are", "was", "were", "be", "been", "do", "does", "did", "have", "has", "had", "what", "who",
-    "when", "where", "why", "how", "which", "me", "you", "we", "they", "them", "him", "it",
-    "email", "emails", "mail", "inbox", "sent", "whatsapp", "wa", "chat", "chats", "message",
-    "messages", "group", "groups", "team", "teams", "file", "files", "document", "documents",
-    "doc", "docs", "pdf", "note", "notes", "paper", "papers", "folder", "project", "projects",
-    "desktop", "documents", "downloads", "home", "local", "online", "web", "internet", "today",
-    "yesterday", "week", "month", "year", "info", "details", "contact", "program", "support",
-    "service", "services", "update", "updates", "alert", "alerts", "news", "newsletter", "order",
-    "payment", "invoice", "bill", "bank", "report", "reports", "work", "personal", "core",
-    "architecture", "architectural", "principles", "principle", "system", "code", "app", "test",
+/// Entity-linking-only generic nouns not stripped from FTS5 search (`query.rs`), so single words
+/// like `"contact"` or `"first"` still work in document search while never linking as person names.
+const ENTITY_ONLY_STOPWORDS: &[&str] = &[
+    "old", "older", "previous", "earlier", "first", "group", "groups", "team", "teams", "pdf",
+    "paper", "papers", "project", "projects", "desktop", "downloads", "home", "today", "yesterday",
+    "week", "month", "year", "contact", "contacts", "phone", "number", "numbers", "address",
+    "addresses", "website", "link", "links", "patient", "assistance", "eligibility", "official",
+    "program", "status", "question", "answer", "work", "personal", "core", "architecture",
+    "architectural", "principles", "principle", "code", "app", "test",
 ];
 
 fn normalize_words(raw: &str) -> Vec<String> {
@@ -89,7 +88,7 @@ fn compact_alnum(raw: &str) -> String {
 }
 
 fn is_single_token_stop(tok: &str) -> bool {
-    tok.len() < 3 || SINGLE_TOKEN_STOPWORDS.contains(&tok)
+    tok.len() < 3 || is_common_english_stopword(tok) || ENTITY_ONLY_STOPWORDS.contains(&tok)
 }
 
 fn register_key(map: &mut HashMap<String, Vec<usize>>, key: String, idx: usize) {
@@ -177,8 +176,17 @@ impl EntityIndex {
             }
 
             let idx = index.entries.len();
+            let mut entry_tokens: HashSet<String> = HashSet::new();
             for k in &norm_keys {
                 register_key(&mut index.exact_map, k.clone(), idx);
+                for tok in k.split_whitespace() {
+                    if tok.len() >= 3 {
+                        entry_tokens.insert(tok.to_string());
+                    }
+                }
+            }
+            for tok in entry_tokens {
+                *index.token_df.entry(tok).or_insert(0) += 1;
             }
             for k in &comp_keys {
                 register_key(&mut index.compact_map, k.clone(), idx);
@@ -215,6 +223,64 @@ impl EntityIndex {
         }
 
         index
+    }
+
+    /// Returns the number of distinct indexed contacts/chats containing `tok`.
+    pub fn contact_df(&self, tok: &str) -> usize {
+        self.token_df.get(tok).copied().unwrap_or(0)
+    }
+
+    fn is_high_df_generic(&self, tok: &str) -> bool {
+        self.contact_df(tok) >= HIGH_DF_SUPPRESS_THRESHOLD
+    }
+
+    /// Smooth IDF specificity bonus: rare unique tokens (`df == 1` -> `+1.15`) strictly outrank
+    /// common multi-sender tokens (`df == 2` -> `+0.73`, `df == 3` -> `+0.58`).
+    fn idf_bonus(&self, tok: &str) -> f64 {
+        let df = self.contact_df(tok).max(1) as f64;
+        0.8 / (1.0 + df).ln()
+    }
+
+    /// Returns a lowercase token blocklist of indexed personal contact & WhatsApp names/handles
+    /// (excluding contacts belonging to `allowed_org_domain` and high-DF generic words).
+    pub fn personal_pii_tokens(&self, allowed_org_domain: Option<&str>) -> HashSet<String> {
+        let mut pii = HashSet::new();
+        let org_dom = allowed_org_domain
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        for entry in &self.entries {
+            if !matches!(entry.kind, EntityKind::Contact | EntityKind::WhatsAppChat) {
+                continue;
+            }
+            if let Some(ref dom) = org_dom {
+                let is_this_org = entry.raw_senders.iter().any(|s| {
+                    let sl = s.to_ascii_lowercase();
+                    sl.contains(&format!("@{dom}"))
+                });
+                if is_this_org {
+                    continue;
+                }
+            }
+            for w in entry.canonical_name.split(|c: char| !c.is_alphanumeric()) {
+                let lw = w.to_ascii_lowercase();
+                if lw.len() >= 3 && !is_single_token_stop(&lw) && !self.is_high_df_generic(&lw) {
+                    pii.insert(lw);
+                }
+            }
+            for k in &entry.normalized_keys {
+                for w in k.split_whitespace() {
+                    if w.len() >= 3 && !is_single_token_stop(w) && !self.is_high_df_generic(w) {
+                        pii.insert(w.to_string());
+                    }
+                }
+            }
+            for ck in &entry.compact_keys {
+                if ck.len() >= 4 && !self.is_high_df_generic(ck) {
+                    pii.insert(ck.clone());
+                }
+            }
+        }
+        pii
     }
 
     fn register_project_dir(
@@ -301,8 +367,17 @@ impl EntityIndex {
 
                 let mut matched_ids: Vec<(usize, f64)> = Vec::new();
                 if let Some(ids) = self.exact_map.get(&phrase) {
+                    let base = if n == 1 {
+                        if self.is_high_df_generic(&slice[0]) {
+                            8.8
+                        } else {
+                            10.0 + self.idf_bonus(&slice[0])
+                        }
+                    } else {
+                        10.0
+                    };
                     for &id in ids {
-                        matched_ids.push((id, 10.0));
+                        matched_ids.push((id, base));
                     }
                 }
                 if matched_ids.is_empty() && comp.len() >= 5 {
@@ -346,10 +421,13 @@ impl EntityIndex {
         // ONLY when Pass 1 found zero exact/compact entities.
         if linked.is_empty() {
             // 2a: Exact first-word match on multi-word contacts (e.g. `"anything new from alex?"` -> `"Alex Rivera"`).
+            // High-DF generic vocabulary tokens appearing across >= 4 distinct senders (e.g. `"bank"`,
+            // `"services"`, `"india"`) are automatically suppressed via Contact-DF without hardcoding.
             for w in &words {
-                if w.len() < 4 || is_single_token_stop(w) {
+                if w.len() < 4 || is_single_token_stop(w) || self.is_high_df_generic(w) {
                     continue;
                 }
+                let conf = 8.0 + self.idf_bonus(w);
                 for entry in &self.entries {
                     if entry.kind == EntityKind::ProjectRoot {
                         continue;
@@ -364,7 +442,7 @@ impl EntityIndex {
                             matched_phrase: w.clone(),
                             raw_senders: entry.raw_senders.clone(),
                             path_prefix: entry.path_prefix.clone(),
-                            confidence: 8.2,
+                            confidence: conf,
                             token_len: 1,
                             last_seen: entry.last_seen,
                         });
@@ -392,6 +470,9 @@ impl EntityIndex {
             for start in 0..=words.len() - n {
                 let slice = &words[start..start + n];
                 if slice.iter().any(|w| is_single_token_stop(w)) {
+                    continue;
+                }
+                if n == 1 && self.is_high_df_generic(&slice[0]) {
                     continue;
                 }
                 let comp = slice.concat();
@@ -564,5 +645,103 @@ mod tests {
         assert_eq!(proj_hits.len(), 1);
         assert_eq!(proj_hits[0].kind, EntityKind::ProjectRoot);
         assert_eq!(proj_hits[0].canonical_name, "demo-app");
+    }
+
+    #[test]
+    fn contact_df_automatically_suppresses_generic_multi_sender_words_and_ranks_rare_entities_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("df_test.db");
+        let mut db = IndexDb::open_with_key(&db_path, None).unwrap();
+
+        // 4 distinct senders share the generic word "Ventures" (NOT in any hardcoded stopword list),
+        // while "Kiran" appears on only 1 sender (df == 1).
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "m1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t1".into(),
+                sender: "Alpha Ventures <alpha@ventures1.example>".into(),
+                recipients: vec![],
+                subject: "Newsletter".into(),
+                sent_at: 5000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Update".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "m2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t2".into(),
+                sender: "Beta Ventures <beta@ventures2.example>".into(),
+                recipients: vec![],
+                subject: "Promo".into(),
+                sent_at: 5100,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Promo".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "m3".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t3".into(),
+                sender: "Gamma Ventures <gamma@ventures3.example>".into(),
+                recipients: vec![],
+                subject: "Alert".into(),
+                sent_at: 5200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Alert".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "m4".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t4".into(),
+                sender: "Delta Ventures <delta@ventures4.example>".into(),
+                recipients: vec![],
+                subject: "Loan offer".into(),
+                sent_at: 9999,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Offer".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "m5".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t5".into(),
+                sender: "kiran papv3 <kiranpapv3@organon.example>".into(),
+                recipients: vec![],
+                subject: "Prescription".into(),
+                sent_at: 4000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Eligibility approved".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let idx = EntityIndex::build(&db, &HashMap::new(), &[]).unwrap();
+        assert_eq!(idx.contact_df("ventures"), 4);
+        assert_eq!(idx.contact_df("kiran"), 1);
+
+        // Even though Delta Ventures is much newer (sent_at=9999) and "ventures" is not hardcoded,
+        // Contact-DF suppresses "ventures" so ONLY kiran papv3 links!
+        let hits = idx.link_query("Whats the latest email from KIRAN about ventures?");
+        assert_eq!(hits.len(), 1, "expected only kiran, got {hits:?}");
+        assert_eq!(hits[0].canonical_name, "kiran papv3");
+
+        // And "ventures" is excluded from personal PII tokens because it is a high-DF generic word.
+        let pii = idx.personal_pii_tokens(None);
+        assert!(!pii.contains("ventures"));
+        assert!(pii.contains("kiran"));
     }
 }

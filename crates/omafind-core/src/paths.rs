@@ -17,6 +17,13 @@ pub fn config_path() -> PathBuf {
     base.join("omafind").join("config.toml")
 }
 
+pub fn protocols_dir() -> PathBuf {
+    config_path()
+        .parent()
+        .map(|p| p.join("protocols"))
+        .unwrap_or_else(|| home_dir().join(".config/omafind/protocols"))
+}
+
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -32,9 +39,13 @@ pub fn state_dir() -> PathBuf {
 }
 
 pub fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".cache"))
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(dir)
+    } else {
+        let fallback = home_dir().join(".cache").join("omafind");
+        let _ = ensure_secure_dir(&fallback);
+        fallback
+    }
 }
 
 pub fn db_path() -> PathBuf {

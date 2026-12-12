@@ -1,8 +1,8 @@
-# `omafind` Technical Implementation & Product Architecture
+# `omafind` Technical Architecture & User Workflows
 
-**Status:** Implemented through Phase 4 (`v0.6.0` shipped & deployed) · Phase 5 Planned  
+**Status:** Pure-Rust Workspace Deployed (`omafind-core`, `omafind-connectors`, `omafind-daemon`, `omafind-tui`, `omafind-cli`)  
 **Baseline:** [README.md](../README.md) · [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md)  
-**Target Platform:** Omarchy Linux (Arch + Hyprland + Wayland) with Vicinae (`v0.30.1+`) and MCP clients (`agy`, Claude Code, Codex)
+**Target Platform:** Omarchy Linux (Arch + Hyprland + Wayland) with native Ratatui HUD (`omafind-tui`) and MCP clients (`agy`, Claude Code, Codex)
 
 ---
 
@@ -10,411 +10,364 @@
 
 | Area | Decision | Rationale |
 |---|---|---|
-| **1. Core Runtime** | **Rust** (`omafind-d` + `omafind` Cargo workspace) | Single fast static/dynamic native binary (`<15 MB` idle RSS, sub-5ms socket/FTS5 latency), bundled SQLite FTS5, true zero-dependency installation via prebuilt `x86_64` GitHub Release binaries + source-built Arch `PKGBUILD` |
-| **2. Email Connector** | **Standard IMAP + SMTP** (`async-imap` + `mail-parser` + `lettre`) | Broadest compatibility across Gmail (App Password / XOAUTH2), Fastmail, Proton Mail Bridge, iCloud, Zoho, and self-hosted Maildir/IMAP servers |
-| **3. Send Confirmation UX** | **Vicinae-Native Out-of-Band Gate** (`@deecube/ai-web-search:drafts` + `draft.approve` IPC) | Cohesive Omarchy-themed Vicinae UI modal/view launched automatically when sending from `agy` or `SUPER + SPACE` — keeps `send` physically impossible for prompt injection while feeling native |
-| **4. Messaging Connector** | **WhatsApp** (Multi-Device Linked-Device Sync, opt-in read-only) | Captures live + synced chats/groups (`whatsapp-rust` + `qr2term`), persisted in `whatsapp.db` (`0600`) |
-| **5. Local AI & Vectors** | **Ollama** (`127.0.0.1:11434`, `/api/embed` batch + `/api/chat`) | Hybrid semantic + BM25 document/message recall (`nomic-embed-text`) and on-device `qwen2.5:3b` synthesis with KV-prefix pinning (`keep_alive: "15m"`, `num_ctx: 2048`) |
+| **1. Core Runtime & UI** | **100% Pure Rust Workspace** (`omafind-d`, `omafind` CLI/MCP, `omafind-tui`) | Zero Electron, zero Node/npm, zero external launcher dependencies; sub-25ms socket/FTS5 latency; live Omarchy palette theming via `colors.toml` |
+| **2. Storage & Encryption** | **AES-256 SQLCipher WAL + FTS5 + Dense Vectors** (`bundled-sqlcipher`) | `index.db` and `whatsapp.db` (`chmod 0600`) encrypted at rest with keys stored in Linux Secret Service (`SecretVault` over `org.freedesktop.secrets`), transparent plaintext-to-SQLCipher migration on startup |
+| **3. Email Connector** | **Standard IMAP IDLE + SMTP** (`async-imap` + `mail-parser` + `lettre`) | Incremental UID `BODY.PEEK[]` sync, HTML sanitizer, TLS/STARTTLS dispatch, and out-of-band human confirmation gate |
+| **4. WhatsApp & Command Centre** | **`whatsapp-rust` `0.7` + `qr2term` (`read_only = true` default)** | Linked-Device Multi-Device sync into `whatsapp.db`; opt-in confirmed outbound drafts (`read_only = false`) + authenticated `Me (Self)` Workstation Command Centre (`/ask`, `/agy`, `/sh`, `/run`, `/save`, `/p`) |
+| **5. Local AI, Vectors & Planning** | **Local Ollama + Optional Zero-PII Cloud Planner + Optional Cloud/Web** | Local `nomic-embed-text` dense embeddings + local synthesis (`fail_closed_on_private = true`); adaptive zero-PII pseudonymized cloud DAG planner (`gemini-4-neon-low`/`high`, fallback `claude-opus-5-5-low`, fallback local Ollama); optional Groq/OpenAI + Tavily for public/scrubbed queries |
+| **6. Wayland Screen Context** | **4-Layer Native Hyprland Capture** (`hyprland_toplevel_export_manager_v1`) | Zero-flash offscreen window SHM capture, exact-text extraction (`tmux`, open docs via `/proc`, selection, clipboard), in-process PGM (`P5`) `tesseract` OCR fallback, and `slurp`+`grim` `/screen region` |
 
 ---
 
 ## 1. Entry Points, Shortcuts & Positioning Alongside `agy`
 
-### Shortcuts & Entry Flow (Current Deployment)
-| Shortcut | Command | Purpose |
+### Shortcuts & Entry Points
+
+| Entry Point | Command | Purpose |
 |---|---|---|
-| **`SUPER + SPACE`** | `~/.local/bin/omafind hud` (`vicinae state open` → close if open, else `vicinae cmd launch @deecube/ai-web-search:ask`) | Primary **Personal Context & AI HUD** (`omafind`): shows a calm Omarchy-style navigation menu when idle, streams 100% local FTS5/vector matches across files, emails, messages, drafts, and prior artifacts as you type, and synthesizes answers or drafts safely |
-| **`SUPER + ALT + Q`** | `vicinae toggle` | Native **Vicinae OS Launcher**: app launching, window/focus, calculator, clipboard history, filename search (`files_search`), and system commands (falls back to `AI Web Search` with `unifiedQuery` hydration) |
-| **`SUPER + ALT + A`** | `~/.local/bin/omafind ask-screen` | Captures visible window / terminal `cwd` / browser tab / dark-aware OCR before toggling `@deecube/ai-web-search:screen` |
-| **`SUPER + ALT + SPACE`** | `{ menu = "root" }` | Omarchy system menu |
+| **`SUPER + SPACE`** | `~/.local/bin/omafind hud --floating` | Primary **Pure-Rust Split-Pane TUI HUD**: serene Landing (`JUMP` + `RECENT`), unified `/` command drawer, live conversational AI, `/search` (`Ctrl+F`), `/history`, `/contacts`, `/images`, `/drafts`, `/protocols`, `/audit`, and `/stats` (`Ctrl+O`) |
+| **`SUPER + ALT + A`** | `~/.local/bin/omafind ask-screen --floating` | Captures visible behind-window context via the 4-layer Wayland pipeline and opens **Ask Screen** in `omafind-tui` |
+| **Terminal / CLI** | `omafind [tui\|search\|ask\|context\|drafts\|protocol\|audit\|auth\|roots\|eval\|doctor]` | Full headless/CLI access, automation, JSON/TSV scripting, and diagnostics |
+| **Agent Bridge** | `omafind mcp` & `/agy` (`Ctrl+G`) | Stdio JSON-RPC 2.0 MCP server (9 tools) + structured session handoff into `agy` |
 
-### Separation of Concerns: Vicinae Core vs `omafind` vs `agy`
-Trying to rebuild OS launcher primitives that Vicinae already owns (or autonomous multi-step coding agents that `agy` already owns) fragments the desktop. At the same time, Vicinae's root search cannot execute live async queries against custom SQLite FTS5 + Ollama vector indexes without launching an extension command. The boundary is therefore deliberate:
+### Separation of Responsibilities: OS Launcher vs `omafind` vs `agy`
 
-| Capability | Vicinae Core + `vicinae mcp` *(Already Exists — Do Not Rebuild)* | `agy` CLI *(Agent Runtime)* | `omafind` (`omafind-d` + HUD) *(What We Own)* |
+| Capability | System / Vicinae MCP *(Coexisting OS Utilities)* | `agy` CLI *(Autonomous Agent Runtime)* | `omafind` (`omafind-d` + `omafind-tui` + `omafind`) *(Personal Knowledge & Automation)* |
 |---|---|---|---|
-| **OS Launcher & Quick Utilities (`SUPER + ALT + Q`)** | **Apps**, **filename search (`files_search`)**, **clipboard history (`clipboard_search_history`)**, snippets, calculator, **`system_open`** | Interactive terminal/IDE sessions | **Never duplicates** apps, clipboard history, or generic filename picking; exposes `Ctrl + L` quick pivot if user wants Vicinae Launcher |
-| **Personal Context & Artifact Search (`SUPER + SPACE`)** | None for full-text PDF/email/message/semantic recall | On-demand `rg`/`fd` (no persistent personal index) | **100% local live type-ahead search** (`< 25ms` FTS5 + `nomic-embed-text` vectors) across **document/PDF content, IMAP emails, WhatsApp, pending drafts, and previously created AI chats/artifacts** |
-| **Desktop & Screen Awareness** | None (beyond own window state) | Sees repo files, not Wayland desktop behind terminal | Active monitor/workspace/window geometry, terminal `cwd`/process, browser tab metadata, dark-mode in-memory `grim + magick + tesseract` OCR (`SUPER + ALT + A`) |
-| **Personal Comms & Safe Send** | None | None | IMAP sync + SMTP (`lettre`), opt-in read-only WhatsApp Multi-Device sync, Linux Secret Service (`org.freedesktop.secrets`), and out-of-band Draft Edit & Send gate |
-| **Privacy Firewall & Observability** | Caller-managed | General workspace permissions | `public` / `workspace` / `private_local` sensitivity tiers, zero-LLM fast-path, hybrid split-synthesis, and menu-accessible **Observability Inspector (`Advanced → Ctrl+Shift+O`)** |
-
-### What We Deliberately Reuse From Vicinae (`v0.30.1+`)
-* **MCP Coexistence:** `omafind install --with-mcp` registers **both** `vicinae` (`clipboard_search_history`, `clipboard_read_entry`, `files_search`, `system_open`) and `omafind` side-by-side so `omafind mcp` never duplicates Vicinae primitives.
-* **Window Sizing & Canvas Allocation:** Vicinae defaults `launcher_window.size` to `770 × 480`, which cramps Markdown answers, inline drafts, and master-detail previews into narrow truncated columns. `omafind install` / `~/.config/vicinae/settings.json` should size `launcher_window.size` generously (e.g., `1040 × 660` scaled cleanly to the active display while preserving Vicinae's ~`1.6:1` aspect ratio) so answers and type-ahead personal context hits have room to breathe.
+| **Personal Index & Retrieval** | OS filename search (`files_search`), clipboard history | Ad-hoc repo `rg`/`fd` | **Sub-25ms hybrid FTS5 + dense vector recall** across files, PDFs, OCR images, IMAP emails, WhatsApp, pending drafts, and saved AI chats |
+| **Screen & Document Context** | None beyond launcher state | Sees repo files, not Wayland windows behind terminal | **4-layer capture**: offscreen Hyprland buffer, `tmux` scrollback, open local PDFs/files via `/proc`, selection/clipboard, PGM OCR, `/screen region` |
+| **Personal Comms & Remote Ops** | None | None | IMAP/SMTP email sync & send, WhatsApp sync & drafts, **WhatsApp `Me (Self)` Command Centre**, **Composable TOML Protocols** |
+| **Privacy & Out-of-Band Safety** | Caller-managed | General workspace rules | `Sensitivity` tiers, `PolicyMatcher`, **Zero-PII pseudonymized planner**, `omafind_query_private` distillation, non-forgeable draft & `/ok` gates |
 
 ---
 
-## 2. System Architecture
+## 2. System Architecture & Subsystem Diagrams
+
+### 2.1 Overall Pure-Rust Architecture
 
 ```mermaid
 flowchart LR
-    User["User Shortcuts & CLI\n(SUPER+SPACE Unified HUD / SUPER+ALT+Q Launcher / SUPER+ALT+A Ask Screen)"]
+    User["User Entry Points\nSUPER+SPACE TUI / SUPER+ALT+A Screen / CLI"]
 
-    subgraph HUD["Instant Desktop HUD (Vicinae + Extension)"]
-        VicUI["Vicinae Extension\n(ask / history / screen / search-context / drafts)"]
-        VicMCP["vicinae mcp\n(files_search, clipboard, system_open)"]
+    subgraph TUI_CLI["omafind Binary & TUI HUD"]
+        TUI["omafind-tui (Ratatui Split-Pane HUD)\nLanding / Chat / Search / History / Contacts / Audit / Protocols"]
+        CLI["omafind CLI & Screen Context\n4-Layer Wayland Capture & Handoff"]
+        MCP["omafind mcp\n9 Hardened JSON-RPC Tools"]
     end
 
-    subgraph RustEngine["omafind Native Rust Engine (systemd --user)"]
-        CLI["omafind CLI & omafind mcp\n(stdio JSON-RPC 2.0)"]
-        Daemon["omafind-d (Tokio Daemon)\n(Unix Socket: XDG_RUNTIME_DIR/omafind.sock)"]
-        SQLite["SQLite WAL + FTS5 + Float32 Vectors\n(index.db, chmod 0600)"]
-        Audit["Append-Only Action Log\n(audit.log, chmod 0600)"]
-        Keyring["Linux Secret Service D-Bus\n(org.freedesktop.secrets)"]
+    subgraph Daemon["omafind-d (Tokio Background Daemon)"]
+        IPC["Unix Socket Server\nXDG_RUNTIME_DIR/omafind.sock (0600 + SO_PEERCRED)"]
+        Search["Unified Query & EntityIndex\nFTS5 BM25 + RRF Vectors + Contact Graph"]
+        PlannerHost["Zero-PII Blind Cloud Planner Host\nWarm agy Session Manager"]
+        CC["WhatsApp Command Centre & Gate\nexecutors + protocol_executor + 2-step /ok Gate"]
     end
 
-    subgraph Connectors["Capture & Data Connectors"]
-        ScreenCap["Wayland Screen Capture\n(hyprctl + grim + magick + tesseract)"]
-        FSWatch["notify File & PDF Indexer\n(~/Desktop, ~/Documents, Obsidian)"]
-        MailConn["Standard IMAP IDLE & SMTP\n(async-imap + mail-parser + lettre)"]
-        WAConn["WhatsApp Linked Device\n(Multi-Device Read-Only Sync)"]
+    subgraph Storage["Encrypted Persistence & Vault"]
+        IndexDB["SQLCipher AES-256 index.db (0600)\ndocs, chunks, messages, drafts, history, remote_audit, protocol_runs"]
+        WaDB["SQLCipher AES-256 whatsapp.db (0600)\nMulti-Device Signal Session"]
+        Vault["SecretVault\nLinux Secret Service (org.freedesktop.secrets)"]
+        AuditLog["Append-Only Action Log\naudit.log (0600)"]
     end
 
-    subgraph Agents["Reasoning & Execution"]
-        Agy["Antigravity CLI (agy)\n& MCP Clients"]
-        Ollama["Local Ollama (127.0.0.1:11434)\n(Embed + private_local Chat)"]
-        Cloud["Cloud LLMs & Web Search\n(Groq / Antigravity / Tavily)"]
+    subgraph Connectors["Local Watchers & External Connectors"]
+        FS["inotify FS Indexer\npdftotext + tesseract Image OCR"]
+        Mail["async-imap IDLE & lettre SMTP\nEncrypted Mail Sync & Dispatch"]
+        WA["whatsapp-rust Multi-Device\nLive Chats, Media Tray & Self-Chat Commands"]
     end
 
-    User --> VicUI
-    User --> Agy
-    VicUI -->|"Ctrl+Shift+G handoff"| Agy
-    VicUI <-->|"draft.approve & search RPC"| Daemon
-    Agy --> VicMCP
-    Agy --> CLI
-    CLI <--> Daemon
-    Daemon --> SQLite
-    Daemon --> Audit
-    Daemon --> Keyring
-    Daemon --> ScreenCap
-    Daemon --> FSWatch
-    Daemon --> MailConn
-    Daemon --> WAConn
-    Daemon <-->|"Embeddings & private_local"| Ollama
-    VicUI -->|"privacy_tier = local"| Ollama
-    VicUI -->|"privacy_tier = cloud"| Cloud
-    Agy --> Cloud
+    subgraph Models["Inference & Reasoning Backends"]
+        Ollama["Local Ollama (127.0.0.1:11434)\nnomic-embed-text + Local Chat"]
+        AgyPlanner["agy Cloud Planner (Zero-PII Only)\ngemini-4-neon -> claude-opus-5-5 fallback"]
+        CloudWeb["Optional Groq/OpenAI + Tavily\nWorkspace / De-Identified Public Queries"]
+    end
+
+    User --> TUI
+    User --> CLI
+    TUI <-->|"Same-UID IPC"| IPC
+    CLI <-->|"Same-UID IPC"| IPC
+    MCP <-->|"Same-UID IPC"| IPC
+    AgyClient["External agy / MCP Clients"] <-->|"stdio JSON-RPC"| MCP
+    TUI -->|"Ctrl+G /agy handoff"| AgyClient
+
+    IPC --> Search
+    IPC --> PlannerHost
+    IPC --> CC
+    Search <--> IndexDB
+    CC <--> IndexDB
+    CC --> AuditLog
+    Daemon --> Vault
+
+    FS --> IndexDB
+    Mail <--> IndexDB
+    WA <--> IndexDB
+    WA <--> WaDB
+    WA -->|"Live Me (Self) Envelopes"| CC
+
+    Daemon <-->|"Local Embeddings & Synthesis"| Ollama
+    PlannerHost <-->|"Pseudonymized Prompt Only"| AgyPlanner
+    TUI -->|"Public / Scrubbed Synthesis"| CloudWeb
+    Search -->|"De-Identified Public Terms"| CloudWeb
 ```
 
 ---
 
-## 3. End-to-End User Flows
+### 2.2 Privacy Firewall, Zero-PII Cloud Planning & Split-Synthesis
 
-### Flow 1 — Complex Cross-Silo Workflow (User Example)
-**Goal:** *"Find file X on my Desktop, compare its contents with what's on my screen, verify the results from the web, and draft and send an email."*
+Privacy is enforced across **five concentric control layers** rather than a single toggle: ingestion exclusion, rest encryption, capture filtering, query pseudonymization/split-synthesis, and non-forgeable execution gates.
+
+```mermaid
+flowchart TD
+    subgraph L1["1. Ingestion & Filesystem Guardrails (omafind-core/policy.rs)"]
+        RawFiles["Local Roots (~/Desktop, ~/Documents, Custom Roots)"] --> HardExcl{"is_hard_excluded_path & exclude_globs\n(.ssh, .gnupg, .aws, .env*, *.pem, *.key, .git)"}
+        HardExcl -->|"Blocked"| DropFile["Never Indexed & Never Readable via MCP/Drafts"]
+        HardExcl -->|"Allowed"| Extract["Extract Text/PDF/Image OCR\n+ Strip Zero-Width Fillers"]
+        Extract --> TierTag["Assign Sensitivity Tier\n(public / workspace / private_local)"]
+    end
+
+    subgraph L2["2. At-Rest Encryption & Secret Custody (vault.rs + db/sqlcipher.rs)"]
+        Keyring["SecretVault (org.freedesktop.secrets)\nDB Key, IMAP/SMTP Passwords, API Keys"] --> Cipher["SQLCipher AES-256 Page Encryption\nindex.db + whatsapp.db (chmod 0600)"]
+        TierTag --> Cipher
+        PeerCred["IPC Auth: Unix Socket 0600\n+ SO_PEERCRED UID Match"] --> Cipher
+    end
+
+    subgraph L3["3. Screen & Outbound Scrubbing (redact.rs + context.rs)"]
+        ScreenReq["Screen Context Request (/screen, MCP)"] --> WinBlock{"is_sensitive_window?\n(1password, bitwarden, keepassxc,\nincognito, private browsing, seahorse)"}
+        WinBlock -->|"Sensitive Window Detected"| DenyScreen["Return blocked=true\nSkip wl-paste, Wayland Buffer & OCR"]
+        WinBlock -->|"Safe Window"| CleanScreen["4-Layer Capture -> redact_secrets()\nStrips API Keys, Tokens & PEM Blocks"]
+    end
+
+    subgraph L4["4. Query Privacy Router & Zero-PII Planner (planner.rs + search.rs)"]
+        UserQ["User Query + Retrieved Context C\n(Docs, Mail, WhatsApp, Screen)"] --> FastPath{"Pure Lookup\n(try_zero_llm_lookup)?"}
+        FastPath -->|"Yes (sub-25ms)"| LocalCard["Zero-LLM Grounded Summary\nZero Model Egress"]
+        FastPath -->|"No"| PlanCheck{"PlannerMode\n(Adaptive / Always / Explicit)?"}
+
+        PlanCheck -->|"LocalOnly / --local"| LocalPlan["Local Ollama Micro-Planner\n(plan_query_local)"]
+        PlanCheck -->|"Blind Cloud Plan Allowed"| Mask["pseudonymize_for_cloud_planner()\n[USER_TEXT_N], [EMAIL_N], [PATH_N],\n[PHONE_N], [NUM_N], [PERSON_N], [GROUP_N], [DOC_N]\n+ redact_secrets()"]
+        Mask -->|"Zero PII Leaves Device"| AgyCloud["agy Cloud Planner (gemini-4-neon)\nQuota Fallback: claude-opus-5-5-low\nTimeout Fallback: Local Ollama"]
+        AgyCloud --> Rehydrate["Local rehydrate_plan()\nRestores Exact IDs/Entities Locally"]
+
+        Rehydrate --> TierRouter{"max(sensitivity in C)\nor --local Flag?"}
+        LocalPlan --> TierRouter
+
+        TierRouter -->|"private_local (No Web Needed)"| LocalSynth{"Ollama Reachable?"}
+        LocalSynth -->|"Yes"| OllamaRun["100% Local Ollama Synthesis\n(keep_alive=15m, thinking=false default)"]
+        LocalSynth -->|"No & fail_closed_on_private=true"| FailClosed["Fail-Closed Choice Card\n[Local Excerpts | Setup Ollama | Consent Cloud Once]"]
+
+        TierRouter -->|"private_local + Public Web Needed\n(Hybrid Split-Synthesis)"| ScrubWeb["handle_deidentify_for_web()\nEntityIndex PII Token Removal"]
+        ScrubWeb -->|"Scrubbed Public Terms Only"| Tavily["Tavily Public Web Search -> [W#]"]
+        Tavily --> HybridLocal["Local Ollama Combines\nPrivate [D#]/[M#] + Public [W#]"]
+
+        TierRouter -->|"public / workspace"| CloudSynth["Groq/OpenAI + Tavily\n(Requires User Config)"]
+    end
+
+    subgraph L5["5. External MCP & Action Confirmation Boundaries"]
+        McpClient["Cloud MCP Client (agy / Claude Code)"] -->|"omafind_query_private"| McpDistill["On-Device Ollama Distillation\nBlocks Raw private_local Body Egress"]
+        McpClient -->|"omafind_search_* / get_screen_context"| UntrustedWrap["wrap_untrusted() Delimiters\n+ redact_secrets()"]
+        McpClient -->|"omafind_send_email_draft"| NonceGate["32-Byte Out-of-Band Approval Nonce\nMCP Never Sees Nonce; Human Confirms in UI/CLI"]
+    end
+```
+
+---
+
+### 2.3 WhatsApp Workstation Command Centre & Composable Protocols
+
+When WhatsApp is paired (`omafind auth add-whatsapp`) and explicitly opted into interactive mode (`[connectors.whatsapp] read_only = false` and `[remote] enabled = true`), the `Me (Self)` chat acts as an authenticated, fail-closed mobile command centre monitored live in `/audit`.
+
+```mermaid
+flowchart LR
+    WAUser["Phone: WhatsApp Me (Self) Chat\nText Commands, Quoted Replies, File/Image Drops"] -->|"whatsapp-rust Live Sync"| Guard["Origin & Replay Guard\n1. is_from_me and self_chat and Live batch\n2. Not DAEMON_REPLY_PREFIX and not in sent_ids\n3. Freshness: within max_command_age_secs and after boot_time\n4. Idempotent: seen_ids ring + SQLCipher kv_state"]
+
+    Guard -->|"Media Attachment Present"| Tray["Stage in WA Media Tray\n(WA_MEDIA_TRAY_KV_KEY)\nAttach Note Caption if Included"]
+    Guard -->|"Text / Command Envelope"| Parse["parser.rs + Reply Session Resolver\n1. Explicit Slash Command\n2. Quoted Swipe-Reply Lookup:\n   wa_reply_ask: | wa_reply_agy: | wa_reply_proto_draft:"]
+
+    Parse -->|"Read-Only Immediate Lane"| RO["/ask, /status, /help, /jobs, /drafts,\n/ask sessions, /agy sessions, /p list,\n/agy --plan, confirm=false /run"]
+    RO -->|"ask_supervisor: ConversationMemory\n+ Local Ollama / Planner"| ReplyPipe
+
+    Parse -->|"Media Save Lane"| SaveEx["/save [dest]\nsave_executor.rs: Path Traversal Block,\nStrict Root Check and Auto-Dedupe"] --> ReplyPipe
+
+    Parse -->|"Mutating Gated Lane"| Gate["2-Step CommandGate (gate.rs)\nMint 6-Char Code (Unambiguous Alphabet)\nPersist Challenge (confirm_ttl_secs=300s)\nEmit notify-send Desktop Alert"]
+    Gate -->|"Phone Replies /ok CODE"| ExecMut["Execute Gated Action:\n- /sh cmd (Bounded Timeout)\n- /agy task (--sandbox, per-repo workspace_lock)\n- /run action (Direct execve, No sh -c)\n- Draft Send (SMTP Email / WhatsApp)"]
+    Gate -->|"Phone Replies /cancel or TTL Expires"| CancelMut["Invalidate Challenge and Mark Audit Cancelled"]
+
+    Parse -->|"Composable Protocol Lane"| Proto["/p name [note]\nprotocol_executor.rs (Max Depth 4)\nDeterministic Routing, Recipients and Attachments"]
+    Proto -->|"ProtocolOp DAG"| ProtoOps["save_media -> get_latest_thread / search_*\n-> template / llm_draft (Local Ollama Only)\n-> create_email_draft / create_whatsapp_draft"]
+    ProtoOps -->|"approve_draft Step"| ProtoPause["Persist Paused Run in SQLCipher protocol_runs\nSend Preview Card + /ok CODE to Phone"]
+    ProtoPause -->|"Swipe-Reply Text to Card"| Revise["protocol_executor: Local Ollama Revises\nONLY subject/body (to: and attachments: Immutable)"]
+    Revise --> ProtoPause
+    ProtoPause -->|"/ok CODE"| Dispatch["Dispatch SMTP / WhatsApp and Resume Remaining DAG Steps"]
+
+    ExecMut --> ReplyPipe["Outbound Sanitizer & Formatter\nredact_secrets() -> markdown_to_whatsapp()\nTag DAEMON_REPLY_PREFIX & Track sent_ids"]
+    Dispatch --> ReplyPipe
+    CancelMut --> ReplyPipe
+
+    ReplyPipe -->|"WhatsApp Reply + Quoted Reply Key KV"| WAUser
+    Guard -.->|"Live Lifecycle Updates"| AuditStore["SQLCipher remote_audit + audit.log (0600)\nViewed Live in TUI /audit & CLI omafind audit"]
+    Gate -.-> AuditStore
+    ExecMut -.-> AuditStore
+    Proto -.-> AuditStore
+```
+
+#### WhatsApp Draft-to-Send & Protocol Approval Sequence
 
 ```mermaid
 sequenceDiagram
-    actor U as User
-    participant HUD as Vicinae HUD
-    participant A as Antigravity CLI (agy)
-    participant OM as omafind mcp / omafind-d
-    participant Web as Web Search (agy)
-    participant Gate as Vicinae Draft Review (Out-of-Band)
-    participant SMTP as Standard SMTP (lettre)
+    participant Phone as User Phone (WhatsApp Me)
+    participant Daemon as omafind-d Command Centre
+    participant Vault as SQLCipher & Local Ollama
+    participant Gate as CommandGate + Desktop Alert
+    participant Out as SMTP / WhatsApp Outbound
 
-    alt Entry A: Starting from Desktop (SUPER + ALT + A)
-        U->>HUD: Press SUPER + ALT + A over invoice/browser window
-        HUD->>OM: omafind_get_screen_context(behind_vicinae=true)
-        OM-->>HUD: Window + Browser Tab URL + OCR text + Selection
-        U->>HUD: Press Ctrl+Shift+G ("Continue in agy")
-        HUD->>A: Spawn terminal with one-shot $XDG_RUNTIME_DIR handoff JSON
-    else Entry B: Asking agy directly in terminal
-        U->>A: "Find file X on Desktop, compare with screen, verify online, email accounting@example.com"
+    Phone->>Daemon: Drop 2 PDFs + caption, then "/p sunshine"
+    Daemon->>Vault: Load ~/.config/omafind/protocols/sunshine.toml
+    Daemon->>Vault: save_media -> deterministic ~/Documents/KIRAN/YYYY-MM-DD/
+    Daemon->>Vault: search_messages / llm_draft (local Ollama only; to & attachments locked)
+    Daemon->>Vault: Insert Email Draft + Save Paused Run in protocol_runs
+    Daemon->>Gate: Issue 6-char /ok CODE + send desktop notify-send
+    Daemon-->>Phone: Send formatted review card (To, Attachments, Draft Body) + "Reply /ok 9K2P"
+    opt Optional Swipe-Reply Revision
+        Phone->>Daemon: Swipe-reply card: "make tone slightly warmer"
+        Daemon->>Vault: Re-draft ONLY subject & body locally (to & attachments immutable)
+        Daemon-->>Phone: Send updated review card + same /ok gate
     end
-
-    A->>OM: omafind_search_documents(query="X", path_prefix="~/Desktop")
-    OM-->>A: Top hits via FTS5 + Ollama hybrid rank (~/Desktop/Pricing_X.pdf)
-    A->>OM: omafind_read_document(path="~/Desktop/Pricing_X.pdf", max_chars=12000)
-    OM-->>A: PDF text wrapped in <untrusted_context>
-    A->>OM: omafind_get_screen_context(behind_vicinae=true, include_ocr=true)
-    OM-->>A: Active window, tab URL, terminal cwd, OCR text
-    A->>A: Compare Desktop file vs On-Screen values
-    A->>Web: Verify authoritative current data online
-    Web-->>A: Verified facts + citation URLs
-
-    A->>OM: omafind_create_email_draft(to=["accounting@example.com"], subject="...", body="...", attachments=[...])
-    OM-->>A: draft_id="dr_9f3a", preview, status="pending_approval" (NEVER sends)
-    A-->>U: Displays diff summary, citations, and created Draft ID
-
-    U->>A: "Send it" (or clicks notification)
-    A->>OM: omafind_send_email_draft(draft_id="dr_9f3a")
-    OM->>Gate: Triggers `vicinae cmd launch @deecube/ai-web-search:drafts` + waits on draft nonce
-    Gate-->>U: Omarchy-themed Vicinae modal: To / Subject / Body / Attachments [Send | Edit in Mail App | Discard]
-    U->>Gate: Select "Send" (or Enter)
-    Gate->>OM: IPC draft.approve(draft_id="dr_9f3a", nonce="...")
-    OM->>SMTP: Authenticate via libsecret + send over TLS/STARTTLS
-    OM->>OM: Append redacted entry to audit.log
-    OM-->>A: { "status": "sent", "message_id": "<...@...>" }
-    A-->>U: Confirmed sent (logged in audit.log)
+    Phone->>Daemon: Reply "/ok 9K2P"
+    Daemon->>Gate: Verify code + TTL + origin
+    Daemon->>Out: Dispatch draft via lettre SMTP (or WA)
+    Daemon->>Vault: Mark protocol_runs completed + log remote_audit & audit.log
+    Daemon-->>Phone: "Sent draft_... (2 attachments) & finished protocol sunshine"
 ```
 
 ---
 
-### Flow 2 — Calm Menu-to-Live-Search Personal Recall (`SUPER + SPACE`, 100% Local)
-**Goal:** *"Open the HUD cleanly, find a file/email/message/past artifact while typing, or ask a question without unnecessary LLM latency."*
+## 3. End-to-End User Workflows
 
-1. User presses **`SUPER + SPACE`** → `omafind hud` launches `@deecube/ai-web-search:ask` in an enlarged Vicinae canvas (`~1040 × 660`) and fires non-blocking `warmOllamaModel` (`qwen2.5:3b`, `keep_alive: "15m"`).
-2. **Idle State (`query === ""`):** Following Omarchy's calm single-line menu navigation (`omarchy.menu`), the HUD displays **no noisy file/email dumps or dead placeholder rows** — only clean drill-down rows (**Menu:** `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`) and the top 3 **Recent** chats (`Enter` drills in, `Esc` pops back).
-3. **As the User Types (`query.length >= 2`):** `ask.tsx` queries `$XDG_RUNTIME_DIR/omafind.sock` (`unified_query`) **100% locally** against `omafind-d`. `omafind-d` runs stopword-free FTS5 prefix BM25 + calibrated `nomic-embed-text` cosine scoring across **Documents, IMAP Emails, WhatsApp messages, Pending Drafts, and Saved AI Chats / Artifacts**.
-4. Matching personal hits appear incrementally below **`Ask AI`** (only shown once typing begins!) so the user can open a file/thread/draft directly in **`< 25ms`**, OR press **`Enter`** on **`Ask AI`** to:
-   - Render an instant `< 20ms` zero-LLM answer via **`tryZeroLlmLookupAnswer`** for pure lookup queries (`Ctrl + R` for Ollama prose synthesis), or
-   - Synthesize privately via `qwen2.5:3b` (or hybrid split-synthesis / cloud when permitted).
-5. **Menu-Driven Observability (`Actions → Advanced` / `Ctrl+Shift+O`):** Pipeline traces (TTFT, retrieval ms, web search ms), hit relevance scores, sensitivity tiers, Ollama health, and vector index coverage live in the pushed **`ObservabilityView`** inspector rather than cluttering the default workflow.
+### Flow 1 — Cross-Silo Desktop + Screen + Web Verification + Draft & Send Email
+*Goal: "Compare file X on my Desktop with what's on my screen, verify details online, and draft and send an email."*
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant TUI as omafind-tui (HUD)
+    participant Cap as 4-Layer Screen Capture
+    participant Daemon as omafind-d
+    participant Planner as Blind Cloud Planner (Zero-PII)
+    participant Ollama as Local Ollama
+    participant SMTP as lettre SMTP
+
+    User->>TUI: Press SUPER+ALT+A (or type /screen then ask)
+    TUI->>Cap: Capture window behind omafind (Wayland SHM / exact doc / OCR)
+    Cap-->>TUI: ScreenContextPayload (blocked=false, redact_secrets applied)
+    User->>TUI: Submit cross-silo query with optional /plan
+    TUI->>Daemon: UnifiedQuery + pseudonymized blind plan request
+    Daemon->>Planner: Send ONLY [DOC_1], [PERSON_1], [USER_TEXT_1] tokens
+    Planner-->>Daemon: Rehydrated DAG plan steps (visualized live in TUI)
+    Daemon->>Daemon: Hybrid FTS5 + dense vector recall ([D1], [M1])
+    Daemon->>Daemon: handle_deidentify_for_web() -> scrubbed Tavily query -> [W1]
+    Daemon-->>TUI: Context + Web Results
+    TUI->>Ollama: Local synthesis (zero raw PII leaves machine) -> response + draft XML payload
+    TUI->>User: Render answer, numbered sources, and inline Draft Card
+    User->>TUI: Review / edit in $EDITOR (Ctrl+E) -> Send Now
+    TUI->>Daemon: draft.approve(draft_id, confirmation_nonce)
+    Daemon->>SMTP: Dispatch email + write audit.log
+```
+
+### Flow 2 — Serene Landing to Instant Local Recall (`SUPER + SPACE`)
+1. `SUPER + SPACE` opens `omafind-tui` directly in the user's active Omarchy palette (`colors.toml`), showing the **Landing** view (`JUMP` quick-routes + clickable `RECENT` chats from AES-256 SQLCipher `index.db`).
+2. Pressing `/` opens the unified command drawer (`/search`, `/history`, `/contacts`, `/drafts`, `/images`, `/protocols`, `/audit`, `/screen`, `/stats`, `/agy`, `/plan`, `/deep`).
+3. Pressing `Ctrl+F` (or `/search`) opens full split-pane recall across **`All | Docs | Images | Mail | WA | Drafts`** in `<25 ms` without waking any LLM.
+4. Navigating back from `/history`, `/contacts`, `/drafts`, `/audit`, or `/protocols` uses `Esc` cleanly; inside an active conversation, `/clear` (or `Ctrl+L`) returns to Landing while keeping the chat persisted in `/history`.
+
+### Flow 3 — `agy` Agent Cross-Silo Check (`omafind mcp`)
+1. Inside `agy`, the user asks: *"Check my latest WhatsApp and email threads with Alex, inspect the PDF in ~/Documents, and stage a reply."*
+2. `agy` invokes `omafind_search_messages`, `omafind_search_documents`, `omafind_read_document`, and `omafind_get_thread` over `omafind mcp`. Raw `private_local` content is blocked if `cloud_mcp_allow_private = false`; `agy` uses `omafind_query_private` so `omafind-d` distills an answer locally via Ollama instead of leaking private text.
+3. `agy` calls `omafind_create_email_draft` (or `omafind_create_whatsapp_draft`) and `omafind_send_email_draft(draft_id)`. `omafind-d` generates an out-of-band confirmation gate and launches human review before SMTP/WhatsApp dispatch is possible.
+
+### Flow 4 — Instant Zero-Flash Screen & Region Help (`SUPER + ALT + A` & `/screen`)
+1. **Layer 1 (`wayland_capture.rs`):** Connects directly to `hyprland_toplevel_export_manager_v1` to copy the behind-window texture into an anonymous `memfd` SHM buffer with zero flicker and zero window movement.
+2. **Layer 2 (`context.rs`):** Extracts exact text before falling back to OCR: primary selection (`wl-paste -p`), `tmux` pane scrollback, open local files/PDFs discovered via `/proc/<pid>/{fd,cmdline}` (checked against `PolicyMatcher`), and clipboard (`wl-paste`).
+3. **Layer 3 (`context.rs` / `wayland_capture.rs`):** Converts dark/light SHM buffers in-process to auto-inverted PGM (`P5`) and runs tuned `tesseract` OCR in memory (no temp PNGs).
+4. **Layer 4 (`/screen region`):** Runs `slurp` + `grim` for targeted region OCR on dense dashboards or browsers.
+
+### Flow 5 — Strict `private_local` Isolation & Fail-Closed Routing
+1. Folders marked `private_local` (e.g., `~/Documents/Taxes`), synced IMAP mail, and WhatsApp chats default to `Sensitivity::PrivateLocal`.
+2. Pure retrieval lookups (`try_zero_llm_lookup`) resolve directly in `<25 ms` with zero LLM execution.
+3. Analytical local queries run locally on Ollama (`127.0.0.1:11434`, `thinking = false` default, static KV-prefix pinning). If Ollama is unreachable while `fail_closed_on_private = true`, `omafind` refuses silent cloud fallback and surfaces explicit local/consent actions.
+4. When cloud web verification is required alongside private context (`HybridSplit`), `handle_deidentify_for_web` strips personal PII tokens before querying Tavily, and local Ollama merges `[D#]`/`[M#]` with `[W#]` locally.
+
+### Flow 6 — WhatsApp `Me (Self)` Command Centre & `/audit` Monitor
+1. From mobile WhatsApp (`Me (Self)`), send `/ask <question>` (with persistent `ConversationMemory` + swipe-reply thread isolation), `/agy <task>` (sandboxed headless `agy` with workspace locks and `-c` session continuation), `/sh <cmd>`, or `/run <name>`.
+2. Mutating actions issue a 6-character `/ok <CODE>` confirmation challenge (`confirm_ttl_secs = 300s`) and trigger a local desktop notification; read-only queries execute immediately.
+3. On the workstation, `/audit` in `omafind-tui` or `omafind audit -f` displays every trigger, parsed verb, challenge code, execution trace, duration, and outbound WhatsApp reply in real time.
+
+### Flow 7 — Composable TOML Protocols (`/protocols` & `/p`)
+1. Protocols are declarative DAG recipes stored in `~/.config/omafind/protocols/<name>.toml`, inspectable and editable in `$EDITOR` directly from `/protocols` or `/p edit <name>` with live TOML validation on save.
+2. Example end-to-end flow: drop receipts/PDFs into WhatsApp `Me (Self)` -> run `/p sunshine` -> `save_media` writes files deterministically to `~/Documents/KIRAN/<YYYY-MM-DD>/` -> `llm_draft` composes email body locally on Ollama -> `create_email_draft` attaches saved files to the locked recipient -> `approve_draft` pauses durably in SQLCipher `protocol_runs` and sends a phone review card -> swipe-reply to tweak phrasing (without changing recipient/attachments) -> reply `/ok <CODE>` to send via SMTP and complete the protocol.
 
 ---
 
-### Flow 3 — WhatsApp + Email Cross-Check Before a Meeting (`agy` + `omafind mcp`)
-**Goal:** *"Pull the latest requirements from the Client Alpha WhatsApp group and Sarah's email, check against `~/Documents/Specs/alpha.md`, and flag anything missing."*
+## 4. Core Technical Modules, Configuration & Schemas
 
-1. `agy` calls `omafind_search_messages(source="whatsapp", chat="Client Alpha", since="7d")`.
-2. `agy` calls `omafind_search_messages(source="email", sender="sarah", since="7d")`.
-3. `agy` calls `omafind_read_document("~/Documents/Specs/alpha.md")`.
-4. All returned messages carry `<untrusted_context source="whatsapp|email" ...>` boundaries and scrubbed credentials.
-5. `agy` highlights conflicting requirements across WhatsApp vs Email vs Markdown spec and optionally prepares a summary draft via `omafind_create_email_draft`.
-
----
-
-### Flow 4 — Instant Terminal & Browser Screen Help (`SUPER + ALT + A`)
-**Goal:** User sees a runtime panic/stack trace in `foot` or an error banner in Chromium.
-
-1. User presses **`SUPER + ALT + A`** (`Ask Screen`).
-2. `omafind context --behind-vicinae --json` checks the focused window against the security deny-list (`1password`, `bitwarden`, `keepassxc`, `polkit`, `pinentry`, `seahorse`, `incognito`, `private browsing`).
-3. If clear: collects terminal `cwd`/process or active browser tab via `BrowserExtension.getTabs()`, runs in-memory dark-mode `grim | magick | tesseract`, scrubs accidental keys (`gsk_`, `tvly-`, `AKIA`, `Bearer `), and streams into Vicinae **Ask Screen**.
-4. Press **`Ctrl + Shift + G`** at any time to spawn `agy` directly inside the captured terminal `cwd` with the full screen context attached.
-
----
-
-### Flow 5 — Strict Local-Only Inference on Private Documents (`Ollama` Router)
-**Goal:** Query `~/Documents/Taxes/2025_filing.pdf` or a WhatsApp/email thread tagged `private_local`.
-
-1. Rule in `~/.config/omafind/config.toml` assigns `sensitivity = "private_local"`.
-2. In Vicinae (`Ask` HUD / `Ask Screen`): `omafind` automatically routes synthesis exclusively to **Ollama** (`http://127.0.0.1:11434/api/chat`, default `qwen2.5:3b`) and disables Tavily web egress on personal-only intents (`prefersLocalOnly`).
-3. If Ollama isn't running or the model isn't pulled, `omafind` fails closed with an inline Choice Card (`[Show Excerpts] | [Setup Ollama Guide] | [Allow Cloud Once]`) showing actionable commands (`sudo systemctl enable --now ollama && ollama pull qwen2.5:3b`).
-4. For cloud-backed MCP clients like `agy`, `private_local` sources stay blocked unless `cloud_mcp_allow_private = true` is explicitly toggled by the user.
-
----
-
-## 4. Detailed Engineering Specification
-
-### 4.1 Cargo Workspace & Distribution Strategy (Zero-Friction Omarchy Install)
-To combine **native Rust speed** with **instant installability for every Omarchy user** (even without `cargo` installed):
+### 4.1 Cargo Workspace Layout
 
 ```text
 omafind/
-├── Cargo.toml                       # Workspace root
+├── Cargo.toml                           # Pure-Rust workspace + opt-level profiles (release & dist)
+├── bin/omafind                          # Thin CLI wrapper & install/update/doctor/Hyprland manager
 ├── crates/
-│   ├── omafind-core/                # Config, libsecret vault, sensitivity policy, redactor, SQLite WAL + FTS5 + vector math
-│   ├── omafind-connectors/          # FS watcher (notify + pdftotext), IMAP/SMTP (async-imap + lettre), WhatsApp MD sync
-│   ├── omafind-daemon/              # `omafind-d`: Tokio Unix socket server, indexing pipeline, Ollama embedder, Draft gate
-│   └── omafind-cli/                 # Unified `omafind` binary (install, doctor, theme/hook sync, context, auth, drafts, mcp)
-├── extension/                       # Vicinae TypeScript/React extension (ask, history, screen, search-context, drafts)
-├── integration/                     # Omarchy templates & hooks (theme-set, font-set, systemd --user unit)
-└── PKGBUILD                         # Builds Rust binary from source on Arch/AUR (`makedepends=('cargo' ...)`)
+│   ├── omafind-core/                    # SQLCipher index & history, EntityIndex, contact graph, privacy policy, redact, planner, protocols, vault, Ollama/AI clients
+│   ├── omafind-connectors/              # async-imap IDLE + mail-parser + lettre SMTP, whatsapp-rust MD sync + media tray
+│   ├── omafind-daemon/                  # omafind-d: Tokio socket IPC, notify/OCR/pdftotext indexer, embedder, blind agy_planner, WhatsApp command_centre
+│   ├── omafind-tui/                     # Native Ratatui split-pane HUD (Landing, Chat, Search, History, Contacts, Audit, Protocols, Sixel/halfblock image preview)
+│   └── omafind-cli/                     # omafind CLI, 4-layer Wayland capture, 9-tool stdio MCP server, agy handoff
+├── integration/systemd/                 # systemd --user unit (omafind-d.service)
+├── docs/                                # Architecture, threat model & roadmap documentation
+└── PKGBUILD                             # Source-built Arch Linux recipe
 ```
 
-#### Core Crates Selection
-* **Async & IPC:** `tokio` (full, Unix domain sockets, signal handling, timers) + `serde` / `serde_json` + `toml`
-* **Database & Full-Text Search:** `rusqlite` with `features = ["bundled", "modern_sqlite"]` (compiles SQLite + FTS5 + JSON1 directly into the binary — identical behavior across every machine)
-* **File Watching & PDF Extraction:** `notify` (kernel `inotify` on Linux) + `ignore` (respects `.gitignore` + `exclude_globs`) + `pdftotext` subprocess/binding
-* **IMAP & SMTP:** `async-imap` + `tokio-rustls` + `mail-parser` + `lettre` (with `tokio1-rustls-tls`)
-* **WhatsApp Linked-Device Sync:** `whatsapp-rust` `0.7` (with nightly `simd` feature disabled for stable Rust) + `qr2term` `0.3` terminal QR pairing (`omafind auth add-whatsapp` / `remove-whatsapp`), persisting SQLite session state in `~/.local/share/omafind/whatsapp.db` (`0600`)
-* **Secrets Vault:** `secret-service` (D-Bus native talk to `gnome-keyring` / `keepassxc` / `kwallet` over `zbus` — no shell-out required)
-* **Local Ollama Client:** `reqwest` (rustls, localhost HTTP client to `127.0.0.1:11434`)
-* **Desktop Confirm Trigger:** `zbus` / `notify-rust` + `vicinae cmd launch @deecube/ai-web-search:drafts`
+### 4.2 Out-of-Band Confirmation Gate (Email, WhatsApp & Remote Actions)
 
-#### Distribution Model for All Omarchy Users
-1. **Binary GitHub Releases (`.github/workflows/release.yml`):** Publishes `omafind-vX.Y.Z-x86_64-linux.tar.gz` containing the compiled `omafind` binary + prebuilt extension + `.sha256` checksums. `install.sh` downloads and verifies SHA-256 into `~/.local/bin/omafind` in ~3 seconds — zero Rust toolchain needed by end users.
-2. **Arch / AUR `PKGBUILD`:** Compiles cleanly via `cargo build --release --locked`, installing `/usr/bin/omafind`, `/usr/lib/systemd/user/omafind-d.service`, and `/usr/share/omafind/`.
+Passing `confirm = true` as an LLM tool parameter lets prompt injection inside untrusted documents or emails forge outbound actions. `omafind` enforces cryptographic out-of-band confirmation everywhere:
 
----
+* **MCP Email & WhatsApp Drafts (`omafind_send_email_draft`):** `omafind-d` generates an ephemeral 32-byte random nonce (SHA-256 `approval_nonce_hash` stored on the `drafts` row in `index.db`). `omafind mcp` never receives this nonce. Only a separate same-UID confirmation call from the desktop `/drafts` HUD, `omafind drafts confirm`, or an explicit WhatsApp `/ok <CODE>` challenge completes `lettre` SMTP or `whatsapp-rust` dispatch.
+* **WhatsApp Command Centre (`/sh`, `/agy`, `confirm = true` `/run`, draft sends):** `CommandGate` mints a single-use 6-character code (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789` omitting `0/O/1/I`), binds it to `PendingAction` + `origin_msg_id` + `expires_at`, emits a desktop `notify-send` alert, and requires the user to send `/ok <CODE>` before execution.
 
-### 4.2 Cohesive Out-of-Band Email Confirmation Flow (Zero Prompt-Injection Bypass)
-Why most AI email tools fail security: passing `confirm=true` as an LLM tool parameter lets an injected email/webpage trick the model into sending mail without asking the human.
-
-Our cohesive Omarchy UX solves both security and ergonomics:
-1. When `omafind_send_email_draft(draft_id)` executes over MCP, `omafind-d` generates an ephemeral cryptographic `nonce` (`32` random bytes, SHA-256 stored on the draft row, TTL 180s) — **`omafind mcp` NEVER sees the nonce!**
-2. `omafind-d` immediately triggers:
-   ```bash
-   vicinae cmd launch @deecube/ai-web-search:drafts
-   ```
-   (Plus a desktop notification fallback if `vicinae.service` is temporarily down, or `omarchy-launch-floating-terminal` running `omafind drafts confirm <draft_id>`.)
-3. The **`Review Drafts`** Vicinae view connects directly over the same-UID `$XDG_RUNTIME_DIR/omafind.sock`, loads the pending draft (`To`, `Cc`, `Subject`, `Attachments`, full body), and renders **Send Now**, **Open in Mail App (`xdg-email`)**, or **Discard** in the user's active Omarchy theme.
-4. Clicking **Send Now** invokes `draft.approve(draft_id, confirmation_nonce)` over the Unix socket. Only then does `omafind-d` send via `lettre` SMTP and return `{ "status": "sent" }` back to `agy`.
-
-Result: **one keyboard-driven Vicinae modal**, zero awkward terminal scripts, and mathematically impossible for an LLM tool-call loop to forge human approval.
-
----
-
-### 4.3 WhatsApp Connector Architecture (`v0.6.0`)
-Because desktop messaging privacy matters, WhatsApp integration is **explicitly opt-in** (`omafind auth add-whatsapp`) and **read-only by default**:
-
-* **Pairing UX:** `omafind auth add-whatsapp` (or `--phone <number>` pair code) renders a crisp Unicode QR code in the terminal (`qr2term`) for WhatsApp → *Linked Devices → Link a Device*.
-* **Session Security:** Device pairing keys and Signal session state live in `$XDG_DATA_HOME/omafind/whatsapp.db` (`0600` strict permissions).
-* **Selective Sync Filtering:** Users configure `exclude_chats` (e.g., ignore noisy broadcast groups); status broadcasts and newsletters are skipped automatically (`is_status_broadcast()` / `is_newsletter()`).
-* **Indexed Fields:** Text messages, quoted reply context, media captions (image/PDF filenames & captions), sender display name, chat title, and timestamp go into `messages` / `messages_fts` (+ Ollama vector embeddings) with `sensitivity = "private_local"` by default.
-* **Resilience & Safety Notice:** Read-only passive Multi-Device listener with exponential backoff reconnect; never automates bulk sends, avoiding spam/account-flag behavior while keeping personal recall instant.
-
----
-
-### 4.4 SQLite Schema (`~/.local/share/omafind/index.db`, `0600`)
-
-```sql
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE IF NOT EXISTS documents (
-    id INTEGER PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
-    source_type TEXT NOT NULL,             -- 'markdown' | 'pdf' | 'text' | 'code'
-    sensitivity TEXT NOT NULL,             -- 'public' | 'workspace' | 'private_local'
-    title TEXT,
-    mtime_ns INTEGER NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    content_hash TEXT NOT NULL,
-    indexed_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS chunks (
-    id INTEGER PRIMARY KEY,
-    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-    chunk_index INTEGER NOT NULL,
-    start_line INTEGER,
-    end_line INTEGER,
-    page_num INTEGER,
-    text TEXT NOT NULL,
-    embedding BLOB                         -- Normalized IEEE-754 float32 LE vector (Ollama)
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-    text,
-    title,
-    path,
-    content='chunks',
-    content_rowid='id',
-    tokenize='porter unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-    INSERT INTO chunks_fts(rowid, text, title, path)
-    SELECT new.id, new.text, d.title, d.path FROM documents d WHERE d.id = new.doc_id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-    INSERT INTO chunks_fts(chunks_fts, rowid, text, title, path)
-    VALUES('delete', old.id, old.text, '', '');
-END;
-
-CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,                   -- 'email:<uidvalidity>:<uid>' | 'whatsapp:<chat_jid>:<msg_id>'
-    connector TEXT NOT NULL,               -- 'email' | 'whatsapp'
-    chat_or_folder TEXT NOT NULL,          -- Folder name or WhatsApp JID/group title
-    thread_id TEXT NOT NULL,
-    sender TEXT NOT NULL,
-    recipients_json TEXT NOT NULL,
-    subject TEXT,
-    sent_at INTEGER NOT NULL,
-    sensitivity TEXT NOT NULL,
-    body_text TEXT NOT NULL,
-    attachments_json TEXT,
-    embedding BLOB                         -- Normalized float32 vector (Ollama)
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    subject,
-    sender,
-    chat_or_folder,
-    body_text,
-    content='messages',
-    content_rowid='rowid',
-    tokenize='porter unicode61'
-);
-
-CREATE TABLE IF NOT EXISTS drafts (
-    draft_id TEXT PRIMARY KEY,
-    connector TEXT NOT NULL,               -- 'email'
-    to_json TEXT NOT NULL,
-    cc_json TEXT,
-    subject TEXT NOT NULL,
-    body TEXT NOT NULL,
-    attachments_json TEXT,
-    status TEXT NOT NULL,                  -- 'pending' | 'awaiting_ui' | 'sent' | 'discarded' | 'expired'
-    approval_nonce_hash TEXT,              -- Out-of-band gate token (never exposed over MCP)
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    sent_message_id TEXT
-);
-```
-
----
-
-### 4.5 Graceful Orchestration, Split-Synthesis & Privacy Router UX
-
-Users should never have to think about which command to open or which LLM backend is safe for the data in front of them, nor should they suffer jarring window jumps between launcher, terminal, and mail dialogs.
-
-#### A. Omarchy-Inspired HUD Hierarchy, Window Sizing & Idle vs Active Search
-* **Separation of Responsibilities:** Vicinae Core (`SUPER + ALT + Q`) remains the authoritative OS launcher for apps, calculator, snippets, clipboard history, and quick filename picks (`files_search`). `omafind` (`SUPER + SPACE`) avoids rebuilding those primitives and focuses strictly on **local semantic/full-text recall across personal context & artifacts**, **Wayland screen awareness**, **private/hybrid synthesis**, and **out-of-band email drafting/sending**.
-* **Generous Spatial Allocation:** Because Vicinae's stock `launcher_window.size` (`770 × 480`) clips master-detail rows and squeezes answers/drafts, `omafind install` configures a roomier desktop footprint (default target `1040 × 660`, clamped to monitor resolution) while `ConversationDetailView` hides `<Detail.Metadata>` sidebars by default so answers and email previews span **100% of the canvas** with compact italicized prompt headers (`*query*`) rather than oversized `H2` banners.
-* **Idle vs Live Type-Ahead States:**
-  * *When Idle (`query === ""`):* Only clean Omarchy drill-down rows (**Menu:** `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`) and top 3 `Recent` chats are shown — zero unasked-for document/email spam and no dead placeholder `Ask AI` row.
-  * *While Typing (`query.length >= 2`):* `Ask AI` appears at the top alongside **100% local live matches** (`Documents & PDFs`, `Emails & WhatsApp`, `Drafts`, and `Saved Chats / Artifacts`) returned over `$XDG_RUNTIME_DIR/omafind.sock`. Every match can be opened/resumed directly without invoking an LLM, or fed directly into synthesis.
-* **In-Place Personal Workflows & Draft Editing:** Multi-step personal queries (*local docs + web verify + email draft*) render a clean inline draft card (`Review & Edit Draft` `Enter` → `EditDraftForm` modifying the same `draft_id` in-place; `Revise Draft with AI` `Ctrl+E`; `Send Draft As-Is` `Ctrl+Shift+Enter`; `Discard` `Ctrl+X`). `Continue in agy` (`Ctrl+Shift+G`) stays available in `Advanced` for heavy repo/terminal automation.
-
-#### B. Automatic Sensitivity-Tiered Cloud/Local Routing
-
-```text
-User Query q + Retrieved Context C (documents, emails, WhatsApp, saved artifacts, screen)
-  │
-  ├──► Lookup Fast-Path Check (if personal-only & pure lookup & not Ctrl+R):
-  │      └──► Instant Markdown summary straight from FTS5/hybrid hits (< 20ms, 0ms LLM)
-  │
-  ├──► Classify effective sensitivity S = max(item.sensitivity in C)
-  │      ├── S = public / workspace (cloud allowed)
-  │      │     └──► Route: Cloud AI + Web Search (Tavily)
-  │      ├── S = private_local & no external web facts needed
-  │      │     └──► Route: Local Ollama (127.0.0.1:11434/api/chat, qwen2.5:3b, KV-prefix cached), zero egress
-  │      └── S = private_local & public verification needed (Hybrid Split-Synthesis)
-  │            ├── 1. `fast_deidentify_query` (<1ms) or Local Ollama scrubs PII into public search terms
-  │            ├── 2. Tavily queries web ONLY with scrubbed public query
-  │            └── 3. Local Ollama combines compact private context + verified public facts locally
-  │
-  └──► Fail-Closed Graceful Fallback (if Ollama offline on private_local):
-         • Attempt on-demand wake if local ollama service is installed
-         • Else render calm inline Choice Card (no raw ECONNREFUSED error):
-           [Show Local Excerpts Only] | [Setup Ollama Guide] | [Consent Cloud Once]
-```
-
-#### C. Layered Observability (`Actions → Advanced`) & MCP Private Distillation
-* **Clean by Default, Observable on Demand:** Route tags, hit relevance scores, `sensitivity` labels, chunk line ranges, TTFT/retrieval latency waterfalls, and daemon/vector index counts are intentionally hidden from the default UI and surfaced cleanly inside **Actions (`Ctrl+K`) → Advanced → Observability Inspector (`Ctrl+Shift+O`)** (plus an optional **Show/Hide Inline Telemetry** toggle inside `ConversationDetailView`).
-* **MCP Private Distillation:** For external cloud MCP clients (`agy`, Claude Code), raw `private_local` bodies stay blocked (`cloud_mcp_allow_private = false`); instead, `omafind_query_private(question)` delegates locally to Ollama inside `omafind-d` and returns only a redacted, minimized answer.
-
----
-
-### 4.6 Configuration Schema (`~/.config/omafind/config.toml`)
+### 4.3 Configuration Schema (`~/.config/omafind/config.toml`)
 
 ```toml
 [privacy]
 default_sensitivity = "workspace"
-block_window_classes = ["1password", "bitwarden", "keepassxc", "seahorse", "org.kde.polkit"]
-block_window_titles = ["private browsing", "incognito", "inprivate"]
 cloud_mcp_allow_private = false
 audit_log = true
 
 [ollama]
 enabled = true
 url = "http://127.0.0.1:11434"
-chat_model = "qwen2.5:3b"
+chat_model = "qwen2.5:3b"                  # Override locally (e.g. "qwen3.5:2b")
 embed_model = "nomic-embed-text"
-fail_closed_on_private = true              # Refuse cloud fallback if Ollama is offline
+fail_closed_on_private = true
+thinking = false                           # Keeps local CPU synthesis low-latency
+
+[ai]
+provider = "groq"                          # "groq" | "openai" | "ollama"
+base_url = "https://api.groq.com/openai/v1"
+model = "llama-3.3-70b-versatile"
+web_search_max_results = 5
+
+[planner]
+mode = "adaptive"                          # "adaptive" | "always" | "explicit" | "local_only" | "off"
+fast_model = "gemini-4-neon-low"
+model = "gemini-4-neon-high"
+fallback_model = "claude-opus-5-5-low"     # Used automatically during primary quota cooldown
+quota_cooldown_secs = 900
+timeout_secs = 45
+max_turns_per_session = 16
+idle_ttl_secs = 600
 
 [indexer]
 max_file_size_mb = 25
 chunk_chars = 1800
 chunk_overlap = 200
 exclude_globs = [
-  "**/.git/**", "**/node_modules/**", "**/.venv/**", "**/target/**",
+  "**/.git/**", "**/.obsidian/**", "**/node_modules/**", "**/.venv/**", "**/target/**",
   "**/.ssh/**", "**/.gnupg/**", "**/.aws/**", "**/.env*", "**/*.pem", "**/*.key"
 ]
 
@@ -426,106 +379,74 @@ sensitivity = "workspace"
 path = "~/Documents"
 sensitivity = "workspace"
 
-[[indexer.roots]]
-path = "~/Documents/Taxes"
-sensitivity = "private_local"
-
 [connectors.email]
 enabled = false
 account_name = "primary"
-email_address = ""
-imap_host = ""
 imap_port = 993
-smtp_host = ""
 smtp_port = 587
 smtp_security = "starttls"                 # "starttls" | "tls"
-sync_folders = ["INBOX", "Sent"]
-sync_days = 90
+sync_folders = ["INBOX", "Archive", "Sent"]
+sync_archived = true
+sync_days = 0
+sync_interval_secs = 120
 sensitivity = "private_local"
-# Credentials live exclusively in Linux Secret Service (service="omafind", connector="email")
+allow_send = true
 
 [connectors.whatsapp]
 enabled = false
-read_only = true
-sync_days = 30
+read_only = true                           # Set false to enable confirmed WA drafts & Command Centre
+sync_days = 0
 sensitivity = "private_local"
-exclude_chats = []                         # Optional chat names/JIDs to skip
+exclude_chats = []
+
+[contacts.aliases]
+# example = ["Full Name", "handle"]
+
+[remote]
+enabled = true
+enable_agy = true
+agy_sandbox = true
+agy_skip_permissions = false
+agy_model = ""
+enable_shell = true
+confirm_ttl_secs = 300
+max_command_age_secs = 120
+default_timeout_secs = 300
+default_cwd = "~"
+notify_desktop = true
+# [[remote.actions]] blocks define custom /run <name> shortcuts executed directly via execve
 ```
 
----
-
-### 4.7 MCP Tool Surface (`omafind mcp` Complementing `vicinae mcp`)
+### 4.4 MCP Tool Surface (`omafind mcp`)
 
 | Tool | Read / Write | Input Highlights | Security / Cohesive Behavior |
 |---|---|---|---|
-| `omafind_get_screen_context` | ReadOnly | `{ behind_vicinae?, include_ocr? }` | Blocks sensitive windows; captures terminal `cwd`/process, browser tab, selection, clipboard, dark-aware OCR |
-| `omafind_search_documents` | ReadOnly | `{ query, path_prefix?, file_types?, limit? }` | Hybrid BM25 + Ollama cosine search; excludes secrets; bounded snippets |
-| `omafind_read_document` | ReadOnly | `{ path, start_line?, max_chars? }` | Reads Markdown/PDF (`pdftotext`)/text within allowed roots & sensitivity rules |
-| `omafind_search_messages` | ReadOnly | `{ query, source?: "email"\|"whatsapp"\|"all", sender?, since_days?, limit? }` | Searches unified `messages_fts` + vectors across Email & WhatsApp |
-| `omafind_query_private` | ReadOnly | `{ question, max_sources? }` | Distills answers over `private_local` context locally via Ollama inside `omafind-d`, preventing raw private content egress to cloud MCP clients |
-| `omafind_get_thread` | ReadOnly | `{ thread_id, max_messages? }` | Reconstructs chronological Email or WhatsApp conversation context |
-| `omafind_create_email_draft` | Draft (Non-Destructive) | `{ to, cc?, subject, body, attachments?, reply_to_message_id? }` | Validates attachments aren't excluded secrets; creates draft (`TTL 15m`) & desktop notice |
-| `omafind_send_email_draft` | Destructive (`2-Phase`) | `{ draft_id }` | Opens **Vicinae `Review Drafts`** out-of-band confirmation modal; only dispatches SMTP after human confirms |
+| `omafind_get_screen_context` | ReadOnly | `{ behind?, include_ocr? }` | Blocks password managers & private windows; runs 4-layer capture + `redact_secrets` + `<untrusted_context>` wrapping |
+| `omafind_search_documents` | ReadOnly | `{ query, path_prefix?, file_types?, limit? }` | Hybrid BM25 + dense vector search across Markdown/PDF/text/code; enforces exclusions & `<untrusted_context>` |
+| `omafind_read_document` | ReadOnly | `{ path, start_line?, max_chars? }` | Reads bounded text or `pdftotext` slice within allowed roots & sensitivity rules |
+| `omafind_search_messages` | ReadOnly | `{ query, source?, sender?, since_days?, limit? }` | Hybrid search across synced IMAP Email & WhatsApp with redacted snippets |
+| `omafind_query_private` | ReadOnly | `{ question, max_sources? }` | Distills answers over `private_local` context locally via Ollama inside `omafind-d`, blocking raw private egress |
+| `omafind_get_thread` | ReadOnly | `{ thread_id, max_messages? }` | Reconstructs chronological Email or WhatsApp thread history |
+| `omafind_create_email_draft` | Draft (Non-Destructive) | `{ to, cc?, subject, body, attachments?, reply_to_message_id? }` | Validates attachments via `validate_attachment_paths`; returns `draft_id` (`TTL 15m`) |
+| `omafind_create_whatsapp_draft` | Draft (Non-Destructive) | `{ jid, chat_name?, body, reply_to_message_id? }` | Requires `[connectors.whatsapp] read_only = false`; stages un-sent draft for human review |
+| `omafind_send_email_draft` | Destructive (`2-Phase`) | `{ draft_id }` | Initiates confirmation gate for Email or WhatsApp `draft_id`; dispatches only after out-of-band human approval |
+
+### 4.5 SQLCipher Schema Highlights (`~/.local/share/omafind/index.db`, `0600`)
+
+Core encrypted tables include `documents`, `chunks` (+ `chunks_fts`, `documents_fts`), `messages` (+ `messages_fts`), `drafts` (supporting both `email` and `whatsapp` connectors + `approval_nonce_hash`), `artifacts` (+ `artifacts_fts` & saved chat histories with working memory), `remote_audit` (WhatsApp Command Centre triggers, gate codes, traces, and responses), `remote_agy_sessions`, `protocol_runs` (resumable protocol DAG state), and `kv_state` (replay-prevention ledger, media tray, and swipe-reply thread pointers).
 
 ---
 
-## 5. Phased Implementation Plan
+## 5. Implementation Status & Remaining Roadmap
 
-### Phase 2 (`v0.4.0`) — Rust Workspace + Knowledge Engine + `omafind mcp` + `agy` Bridge
-- [x] Scaffold Cargo workspace (`omafind-core`, `omafind-daemon`, `omafind-cli`) preserving all existing `omafind` CLI commands (`install`, `doctor`, `context`, `ask-screen`, `update`, `uninstall`).
-- [x] Implement `omafind-d` (`systemd --user` service, `0600` Unix socket + `SO_PEERCRED` check, SQLite WAL + FTS5 + `notify` watcher + `pdftotext` PDF indexing).
-- [x] Implement `omafind mcp` exposing `omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document` + `omafind mcp-setup` (`~/.gemini/config/mcp_config.json`).
-- [x] Build Vicinae **`Search Personal Context`** view + **`Continue in agy` (`Ctrl + Shift + G`)** handoff across extension commands.
-- [x] Update GitHub Release workflow + `PKGBUILD` for prebuilt `x86_64` tarballs + source Arch builds.
-
-### Phase 3 (`v0.5.0`) — Standard IMAP/SMTP + Vicinae Draft Review Gate
-- [x] `secret-service` (`org.freedesktop.secrets`) vault commands (`omafind auth add-email`, `omafind auth status`, `omafind auth remove-email`).
-- [x] `async-imap` + `mail-parser` incremental UID sync (`BODY.PEEK[]`) into `messages` / `messages_fts` + HTML sanitization.
-- [x] `lettre` SMTP dispatch + `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft` + append-only `audit.log`.
-- [x] Build Vicinae **`Review Drafts`** command (`@deecube/ai-web-search:drafts`) with `Send Email Now`, `Open in Mail Client`, and `Discard Draft` wired to out-of-band nonce approval.
-- **Milestone Status:** Local vault/sync/SMTP crates compiled, security attachment blocks and draft lifecycle verified via MCP + unit tests; live external provider login/send ready for `omafind auth add-email`.
-
-### Phase 4 (`v0.6.0`) — Graceful Hybrid UX, Ollama Router, CPU Tuning & WhatsApp Connector
-- [x] **Direct `SUPER + SPACE` Unified HUD:** Rebound `SUPER + SPACE` → `omafind hud` (`@deecube/ai-web-search:ask`) and moved Vicinae App Launcher to `SUPER + ALT + Q` (`vicinae toggle`, with `unifiedQuery` context hydration on fallback).
-- [x] **Graceful Sensitivity Privacy Router + Split-Synthesis:** Ollama health/wake check, local `/api/chat` NDJSON streaming (`127.0.0.1:11434/api/chat`, `qwen2.5:3b` default with `STATIC_SYSTEM_PROMPT` KV-prefix pinning, `keep_alive: "15m"`, uniform `num_ctx: 2048`), zero-LLM lookup fast-path (`< 20 ms`), `0.22 ms` deterministic `fast_deidentify_query`, `omafind_query_private` MCP distillation tool, and fail-closed inline Choice Card fallback.
-- [x] **Calibrated Hybrid Vector & FTS5 Retrieval:** Async `nomic-embed-text` batch indexer + RRF ranking alongside stopword-free prefix FTS5 BM25 (`"term"*`), empirical cosine gates (`>= 0.62` standalone / `>= 0.44` corroborating), intent scoping, centered snippets, and HTML preheader zero-width stripping.
-- [x] **WhatsApp Connector (Opt-In Read-Only):** `omafind auth add-whatsapp` (`whatsapp-rust` `0.7` + `qr2term`) QR/pair-code pairing + `whatsapp.db` session store + passive live/history sync into `messages` / `messages_fts` (`sensitivity = "private_local"`).
-- [x] Updated `omafind doctor` diagnostics covering `omafind-d`, Ollama, IMAP, WhatsApp sync health, and updated Hyprland bindings.
-
-### Phase 5 (`v0.7.0`, In Progress) — Spatial HUD, Live Type-Ahead Artifacts, Attachments & Multi-Account Sync
-- [x] **Document Title/Filename Ranking Boost (`db.rs`):** Merged `documents_fts` title/filename hits with `chunks_fts` body hits + broad `OR` fallback slots prior to `limit` slicing so multi-file queries rank named files accurately.
-- [x] **Adaptive Embedder Pacing & Message Re-Sanitization:** Adaptive background `/api/embed` loop (`10s` backlog / `60s` idle) + `omafind reindex --messages` (`messages_fts` rebuild across 192 rows).
-- [x] **Editable Draft UX & Programmatic E2E Verification (`40b54df`..`bcf287f`):** Inline `EditDraftForm` (`To`, `Cc`, `Subject`, `Body`), in-place AI revision (`Ctrl+E`), hardened `<omafind_draft>` parser, and zero-send live E2E test verification.
-- [x] **Omarchy-Inspired HUD & Layered Observability (`2ff441b`..`42f9fdd`):** Serene idle menu (`Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`), full-width answer layout (`Detail.Metadata` off by default, compact italicized prompt caption), hidden idle `Ask AI` placeholder, and `Actions → Advanced → Observability Inspector` (`Ctrl+Shift+O`).
-- [x] **Generous Vicinae Window Canvas:** Configured display-scaled `launcher_window.size` (`1106 × 691` on `2048×1280`; `1040 × 660` default in `settings.omarchy.json` + dynamic calculation in `bin/omafind`) vs Vicinae's `770 × 480` default.
-- [x] **Live Type-Ahead Local Recall Across All Context & Artifacts:** Triggers `100%` local `unified_query` once `query.length >= 2` in `ask.tsx` across files/PDFs, emails, WhatsApp, pending drafts, and `artifacts_fts`/vector-indexed saved AI chats/artifacts beneath `Ask AI`, keeping idle serene and never duplicating Vicinae Core's app/clipboard/filename primitives.
-- [x] **End-to-End Email Draft Attachments:** Extended `UpdateDraft` (`db.rs`, `ipc.rs`, `omafind-daemon`) with `validate_attachment_paths`, added `Form.FilePicker` attachments to `EditDraftForm`, and exposed document paths + `"attachments"` schema hints in `buildUserContextPrompt` *(optional `~/Downloads` root + `.docx` extraction remains planned)*.
-- [ ] **Live Interactive Pairing & Multi-Account Mail:** Run `omafind auth add-whatsapp` QR pairing against a real device, verify `Ask Screen` (`SUPER + ALT + A`) on Chromium + incognito, add clickable draft notifications, and support XOAUTH2 / multi-account `[connectors.email]`.
+See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for the complete milestone checklist:
+* **Shipped:** Native Pure-Rust TUI HUD + Omarchy live palette (`omafind-tui`), AES-256 SQLCipher encryption (`index.db` + `whatsapp.db`), 4-layer zero-flash Wayland screen capture, IMAP/SMTP email sync + attachments + out-of-band gate, WhatsApp two-way sync + Workstation Command Centre + `/audit`, Composable TOML Protocols + `$EDITOR` editing (`/protocols`), Image OCR indexing & TUI preview (`/images`), `EntityIndex` + unified cross-channel contact graph (`/contacts`), and Zero-PII Blind Cloud DAG Planner (`gemini-4-neon` + `claude-opus-5-5-low` fallback).
+* **Open Tracked Gaps:** Optional `.docx` text extraction in `extract.rs` (+ optional `~/Downloads` root), structured active browser tab URL/DOM capture (lost when the deprecated Vicinae browser extension was removed), and multi-account / XOAUTH2 support in `[connectors.email]`.
 
 ---
 
-## 6. Performance Targets, Edge Optimizations & Retrieval Calibration
+## 6. Performance Targets & Retrieval Calibration
 
-### 6.1 Local CPU Inference & Latency Optimizations
-On CPU-only laptops (e.g., Intel `i5-1038NG7` with `AVX-512 VNNI`, zero discrete NPU/GPU offload), local LLM latency is memory-bandwidth bound. `omafind` applies five techniques to keep `private_local` queries snappy:
-1. **Zero-LLM Lookup Fast-Path (`tryZeroLlmLookupAnswer`):** Pure retrieval queries (`"do i have any recent emails from X?"`) format Markdown summaries directly from matched SQLite FTS5 / hybrid RRF records in `< 20 ms` (`0 ms` LLM time); `Ctrl + R` triggers full Ollama synthesis on demand.
-2. **Compact `qwen2.5:3b` Default + HUD Pre-Warming:** `qwen2.5:3b` (`~1.9 GB`) replaces `7b` as default local chat model (`~2.3×` lower RAM bandwidth per token), and opening `SUPER + SPACE` (`ask.tsx`) triggers `warmOllamaModel` (`keep_alive: "15m"`) while typing.
-3. **Static KV-Prefix Pinning & Uniform Context Size:** Local `/api/chat` requests send a byte-identical `STATIC_SYSTEM_PROMPT` (`system` role) with `keep_alive: "15m"` and uniform `num_ctx: 2048` across all callers (`api.ts` and `ollama.rs`), allowing `llama.cpp` to reuse evaluated prefix KV slots without `+5s` context reallocation stalls.
-4. **Deterministic `deidentify_for_web` Fast-Path (`0.22 ms`):** `fast_deidentify_query` scrubs benign/clean web-verification queries directly in Rust before invoking Ollama (`chat_once`), avoiding a second slow prefill pass whenever unnecessary.
-5. **Query-Focused Context Budgeting & Preheader Stripping:** Both HTML ingestion (`sanitize.rs`) and runtime readers (`redact.rs`, `api.ts`) strip invisible zero-width Unicode fillers (`\u034f`, `\u200b`–`\u200d`, `\ufeff`, `\u00ad`), bound local snippets around query terms (`center_snippet`), and auto-skip redundant Tavily web calls on personal-only intents (`prefersLocalOnly`).
-
-### 6.2 Search Precision & Prompt Grounding
-- **Stopword-Free Prefix FTS5 (`extract_search_terms`):** Strips conversational stopwords before building FTS5 expressions (`"term"*` prefix matching for tokens ≥ 3 chars) so natural questions never fall back to `OR`-matching unrelated emails; pure-stopword queries fall back cleanly to chronological recency (`ORDER BY sent_at DESC`).
-- **Empirically Calibrated Hybrid Vector Gates:** Unrelated inbox emails scored up to `0.589` cosine similarity on `nomic-embed-text`; `search_documents_hybrid` and `search_messages_hybrid` require cosine `>= 0.62` when FTS5 finds zero lexical matches (`>= 0.44` when corroborating FTS), and embed only extracted search keywords rather than conversational wrappers.
-- **Temporal & Factual Prompt Grounding:** Prompts inject current date + per-message UTC timestamps (`YYYY-MM-DD HH:MM`) into the user payload and instruct the model never to substitute unrelated hits when no match exists.
-
-| Metric | Target / Observed (`i5-1038NG7` CPU) | Notes |
-|---|---|---|
-| `omafind` CLI / MCP startup | `< 8 ms` | Compiled native Rust binary |
-| Hybrid search (`FTS5` + warm vector RRF, 50k chunks) | `< 25 ms` | SQLite mmap/WAL + in-memory cosine sweep |
-| Zero-LLM personal lookup (`tryZeroLlmLookupAnswer`) | `< 20 ms` | Direct structured FTS5/vector summary card |
-| Deterministic `deidentify_for_web` IPC (`fast_deidentify_query`) | `0.22 ms` | Skips Ollama when no PII markers present |
-| Local `qwen2.5:3b` synthesis (`216` prompt tokens, KV-cached) | `0.51 s` TTFT / `1.54 s` total | `20.4 tok/s` decode (`4.67 s` TTFT on cold start) |
-| `omafind context --behind-vicinae` (no OCR / dark OCR) | `< 60 ms` / `< 600 ms` | Direct IPC / parallelized pipeline, `0` temp PNGs |
-| `omafind-d` idle memory footprint | `< 20 MB` RSS | Single Tokio runtime + `/api/embed` batching |
-| File save → searchable in Vicinae & `agy` | `< 1.5 s` | Kernel `inotify` + incremental chunk hash diff |
+* **Zero-LLM Fast-Path (`try_zero_llm_lookup`):** Pure personal lookups return grounded Markdown answers directly from SQLite FTS5 + dense vectors in `<25 ms` with `0 ms` LLM inference.
+* **Local CPU Inference Efficiency:** `OllamaConfig.thinking` defaults to `false`, requests reuse a byte-identical `STATIC_SYSTEM_PROMPT` (`keep_alive: "15m"`), HTML preheaders strip invisible zero-width fillers (`\u034f`, `\u200b`–`\u200d`, `\ufeff`, `\u00ad`), and fast deterministic web-query de-identification (`handle_deidentify_for_web`) avoids redundant local LLM prefill passes.
+* **Release Build Speed:** Workspace `[profile.release]` uses `opt-level = 1` + `codegen-units = 256` for I/O-bound crates while compiling `libsqlite3-sys`, `ring`, and `omafind-core` at `opt-level = 2` (with `[profile.dist]` reserved for packaged release tarballs).

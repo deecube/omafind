@@ -114,17 +114,25 @@ pub async fn run_email_idle_listener(
         }
 
         loop {
-            if session.select("INBOX").await.is_err() {
-                let _ = session.logout().await;
+            if ! matches!(
+                tokio::time::timeout(Duration::from_secs(20), session.select("INBOX")).await,
+                Ok(Ok(_))
+            ) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
                 break;
             }
             let mut idle = session.idle();
-            if idle.init().await.is_err() {
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(15), idle.init()).await,
+                Ok(Ok(_))
+            ) {
                 eprintln!(
                     "[omafind-d] IMAP IDLE unavailable; falling back to {fallback_secs}s sync interval."
                 );
-                if let Ok(mut s) = idle.done().await {
-                    let _ = s.logout().await;
+                if let Ok(Ok(mut s)) =
+                    tokio::time::timeout(Duration::from_secs(10), idle.done()).await
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(fallback_secs)) => break,
@@ -148,9 +156,9 @@ pub async fn run_email_idle_listener(
                 }
             };
 
-            session = match idle.done().await {
-                Ok(s) => s,
-                Err(_) => break,
+            session = match tokio::time::timeout(Duration::from_secs(15), idle.done()).await {
+                Ok(Ok(s)) => s,
+                _ => break,
             };
 
             match idle_outcome {

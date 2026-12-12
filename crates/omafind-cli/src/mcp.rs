@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 #[derive(Deserialize)]
@@ -87,6 +87,16 @@ struct CreateEmailDraftArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CreateWhatsappDraftArgs {
+    jid: String,
+    #[serde(default)]
+    chat_name: String,
+    body: String,
+    reply_to_message_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SendEmailDraftArgs {
     draft_id: String,
 }
@@ -110,7 +120,7 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_get_screen_context",
                 "title": "Get Screen Context",
-                "description": "Capture the currently visible Wayland window (or window behind overlay), terminal working directory/command, active selection, clipboard, visible windows, and in-memory dark-mode OCR text. Automatically blocks password managers and private browser windows.",
+                "description": "Capture the currently visible Wayland window (or window behind overlay), terminal working directory/command, active primary selection, visible windows, and in-memory dark-mode OCR text. Automatically blocks password managers and private browser windows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -226,13 +236,30 @@ pub fn build_mcp_tools_list() -> Value {
                 "annotations": { "destructiveHint": false, "openWorldHint": false }
             },
             {
-                "name": "omafind_send_email_draft",
-                "title": "Send Email Draft (Human Confirmed)",
-                "description": "Initiate sending an existing draft_id. Opens the out-of-band human review gate and waits for explicit approval before dispatching over SMTP.",
+                "name": "omafind_create_whatsapp_draft",
+                "title": "Create WhatsApp Draft",
+                "description": "Create a local WhatsApp message draft for review without sending it. Requires [connectors.whatsapp] read_only = false and returns a draft_id for explicit human confirmation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "draft_id": { "type": "string", "description": "Draft ID returned by omafind_create_email_draft." }
+                        "jid": { "type": "string", "description": "Target WhatsApp JID (e.g. '15550109999@s.whatsapp.net' or '... @g.us') from omafind_search_messages." },
+                        "chat_name": { "type": "string", "description": "Optional human-readable contact or group display name." },
+                        "body": { "type": "string", "description": "Plain-text WhatsApp message body." },
+                        "reply_to_message_id": { "type": "string", "description": "Optional internal WhatsApp message id being replied to." }
+                    },
+                    "required": ["jid", "body"],
+                    "additionalProperties": false
+                },
+                "annotations": { "destructiveHint": false, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_send_email_draft",
+                "title": "Send Pending Draft (Human Confirmed)",
+                "description": "Initiate sending an existing pending draft_id (email over SMTP or WhatsApp over active session). Opens the out-of-band human review gate and waits for explicit approval before dispatching.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "draft_id": { "type": "string", "description": "Draft ID returned by omafind_create_email_draft or omafind_create_whatsapp_draft." }
                     },
                     "required": ["draft_id"],
                     "additionalProperties": false
@@ -441,6 +468,7 @@ async fn handle_mcp_tool_call(
                 .collect();
 
             let req = DaemonRequest::CreateDraft {
+                connector: "email".into(),
                 to: to.clone(),
                 cc: cc.clone(),
                 subject: input.subject.clone(),
@@ -461,6 +489,7 @@ async fn handle_mcp_tool_call(
                     let db = IndexDb::open(&db_path())?;
                     db.create_draft(
                         &DraftInput {
+                            connector: "email".into(),
                             to,
                             cc,
                             subject: input.subject,
@@ -480,6 +509,67 @@ async fn handle_mcp_tool_call(
                     "draft": draft,
                     "confirmation_required": true,
                     "next_step": "Show this exact draft to the user, or call omafind_send_email_draft(draft_id) once they confirm they want to review & send it."
+                })),
+                detail,
+            )
+        }
+        "omafind_create_whatsapp_draft" => {
+            if cfg.connectors.whatsapp.read_only {
+                return Err(
+                    "WhatsApp sending is disabled (`[connectors.whatsapp] read_only = true` in config.toml)."
+                        .into(),
+                );
+            }
+            let input: CreateWhatsappDraftArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let jid = input.jid.trim().to_string();
+            if jid.is_empty() || !jid.contains('@') {
+                return Err("Invalid WhatsApp 'jid' (expected '<id>@s.whatsapp.net', '<id>@g.us', or '<id>@lid')".into());
+            }
+            if input.body.trim().is_empty() {
+                return Err("WhatsApp draft body cannot be empty".into());
+            }
+            let chat_name = if input.chat_name.trim().is_empty() {
+                jid.clone()
+            } else {
+                input.chat_name.trim().to_string()
+            };
+            let req = DaemonRequest::CreateDraft {
+                connector: "whatsapp".into(),
+                to: vec![jid.clone()],
+                cc: Vec::new(),
+                subject: chat_name.clone(),
+                body: input.body.clone(),
+                attachments: Vec::new(),
+                reply_to_message_id: input.reply_to_message_id.clone(),
+            };
+            let draft = match send_ipc_request(&req).await {
+                Ok(DaemonResponse::DraftCreated { draft }) => draft,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    let db = IndexDb::open(&db_path())?;
+                    db.create_draft(
+                        &DraftInput {
+                            connector: "whatsapp".into(),
+                            to: vec![jid],
+                            cc: Vec::new(),
+                            subject: chat_name,
+                            body: input.body,
+                            attachments: Vec::new(),
+                            reply_to_message_id: input.reply_to_message_id,
+                        },
+                        DRAFT_TTL_SECS,
+                    )?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let detail = format!("draft_id={} jid={}", draft.draft_id, draft.to.join(","));
+            (
+                text_result(&json!({
+                    "draft": draft,
+                    "confirmation_required": true,
+                    "next_step": "Show this exact WhatsApp draft to the user, or call omafind_send_email_draft(draft_id) once they confirm they want to review & send it."
                 })),
                 detail,
             )
@@ -515,19 +605,70 @@ fn text_result<T: serde::Serialize>(val: &T) -> Value {
     })
 }
 
+/// Reads the next JSON-RPC payload from `stdin`, transparently supporting both MCP newline-delimited
+/// JSON-RPC 2.0 and LSP-style `Content-Length: <N>\r\n\r\n` framing.
+async fn read_next_mcp_frame<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(String, bool)>, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let len: usize = rest
+                .trim()
+                .parse()
+                .map_err(|e| format!("Invalid Content-Length header: {e}"))?;
+            if len > 8 * 1024 * 1024 {
+                return Err("MCP Content-Length frame exceeds 8 MiB limit".into());
+            }
+            // Consume remaining headers until the blank separator line.
+            loop {
+                line.clear();
+                let hn = reader.read_line(&mut line).await.map_err(|e| e.to_string())?;
+                if hn == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; len];
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("Unexpected EOF in Content-Length body: {e}"))?;
+            let body = String::from_utf8(buf)
+                .map_err(|e| format!("Invalid UTF-8 in MCP frame: {e}"))?;
+            return Ok(Some((body, true)));
+        }
+        return Ok(Some((trimmed.to_string(), false)));
+    }
+}
+
 /// Runs a concurrent stdio JSON-RPC 2.0 MCP server so long-running calls (e.g. 180s human draft
 /// confirmation or local Ollama distillation) never head-of-line block `ping` or other tools.
 pub async fn run_mcp_server() -> Result<(), String> {
     let cfg = Arc::new(load_or_init_config()?);
-    let stdin = BufReader::new(io::stdin());
-    let mut lines = stdin.lines();
+    let mut stdin = BufReader::new(io::stdin());
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
     let writer_handle = tokio::spawn(async move {
         let mut stdout = io::stdout();
-        while let Some(mut line) = rx.recv().await {
-            line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() {
+        while let Some((payload, use_content_length)) = rx.recv().await {
+            let wire = if use_content_length {
+                format!("Content-Length: {}\r\n\r\n{}", payload.len(), payload)
+            } else {
+                format!("{payload}\n")
+            };
+            if stdout.write_all(wire.as_bytes()).await.is_err() {
                 break;
             }
             if stdout.flush().await.is_err() {
@@ -536,12 +677,8 @@ pub async fn run_mcp_server() -> Result<(), String> {
         }
     });
 
-    while let Some(raw_line) = lines.next_line().await.map_err(|e| e.to_string())? {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let req: Value = match serde_json::from_str(trimmed) {
+    while let Some((raw_frame, use_cl)) = read_next_mcp_frame(&mut stdin).await? {
+        let req: Value = match serde_json::from_str(&raw_frame) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = json!({
@@ -549,10 +686,20 @@ pub async fn run_mcp_server() -> Result<(), String> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                let _ = tx.send(serde_json::to_string(&err_resp).unwrap_or_default());
+                let _ = tx.send((serde_json::to_string(&err_resp).unwrap_or_default(), use_cl));
                 continue;
             }
         };
+
+        if !req.is_object() {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: expected JSON-RPC object" }
+            });
+            let _ = tx.send((serde_json::to_string(&err_resp).unwrap_or_default(), use_cl));
+            continue;
+        }
 
         let Some(req_id) = req.get("id").cloned() else {
             continue;
@@ -615,7 +762,7 @@ pub async fn run_mcp_server() -> Result<(), String> {
                 }),
             };
             if let Ok(encoded) = serde_json::to_string(&response) {
-                let _ = tx_c.send(encoded);
+                let _ = tx_c.send((encoded, use_cl));
             }
         });
     }

@@ -13,6 +13,10 @@ impl IndexDb {
         let now = unix_secs();
         let expires_at = now + ttl_secs.max(60);
         let draft_id = format!("dr_{}", generate_random_hex(6));
+        let connector = match input.connector.trim().to_ascii_lowercase().as_str() {
+            "whatsapp" => "whatsapp".to_string(),
+            _ => "email".to_string(),
+        };
         let to_json = serde_json::to_string(&input.to).map_err(|e| e.to_string())?;
         let cc_json = serde_json::to_string(&input.cc).map_err(|e| e.to_string())?;
         let att_json = serde_json::to_string(&input.attachments).map_err(|e| e.to_string())?;
@@ -20,9 +24,10 @@ impl IndexDb {
         self.conn
             .execute(
                 "INSERT INTO drafts (draft_id, connector, to_json, cc_json, subject, body, attachments_json, reply_to_message_id, status, created_at, expires_at)
-                 VALUES (?1, 'email', ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10)",
                 params![
                     &draft_id,
+                    &connector,
                     &to_json,
                     &cc_json,
                     &input.subject,
@@ -37,7 +42,7 @@ impl IndexDb {
 
         Ok(DraftRecord {
             draft_id,
-            connector: "email".into(),
+            connector,
             to: input.to.clone(),
             cc: input.cc.clone(),
             subject: input.subject.clone(),
@@ -63,13 +68,21 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Pure read-only draft lookup (computes effective expiration without mutating WAL).
     pub fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, String> {
-        self.expire_stale_drafts()?;
+        let now = unix_secs();
         let sql = format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE draft_id = ?1");
-        self.conn
+        let mut record = self
+            .conn
             .query_row(&sql, params![draft_id], row_to_draft)
             .optional()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(ref mut r) = record {
+            if matches!(r.status.as_str(), "pending" | "awaiting_ui") && r.expires_at < now {
+                r.status = "expired".into();
+            }
+        }
+        Ok(record)
     }
 
     pub fn update_draft(
@@ -85,23 +98,31 @@ impl IndexDb {
         if to.is_empty() {
             return Err("Draft requires at least one recipient in 'To'.".to_string());
         }
+        let now = unix_secs();
+        let new_expires = now + DRAFT_TTL_SECS;
         let to_json = serde_json::to_string(to).map_err(|e| e.to_string())?;
         let cc_json = serde_json::to_string(cc).map_err(|e| e.to_string())?;
+        // Reset status to `'pending'` and clear any prior `'awaiting_ui'` challenge nonce when
+        // content is mutated so an unverified edit can never ride on a previously printed challenge.
         let changed = if let Some(atts) = attachments {
             let att_json = serde_json::to_string(atts).map_err(|e| e.to_string())?;
             self.conn
                 .execute(
-                    "UPDATE drafts SET to_json = ?1, cc_json = ?2, subject = ?3, body = ?4, attachments_json = ?5
-                     WHERE draft_id = ?6 AND status IN ('pending', 'awaiting_ui')",
-                    params![to_json, cc_json, subject, body, att_json, draft_id],
+                    "UPDATE drafts
+                     SET to_json = ?1, cc_json = ?2, subject = ?3, body = ?4, attachments_json = ?5,
+                         expires_at = ?6, status = 'pending', approval_nonce_hash = NULL
+                     WHERE draft_id = ?7 AND status IN ('pending', 'awaiting_ui')",
+                    params![to_json, cc_json, subject, body, att_json, new_expires, draft_id],
                 )
                 .map_err(|e| e.to_string())?
         } else {
             self.conn
                 .execute(
-                    "UPDATE drafts SET to_json = ?1, cc_json = ?2, subject = ?3, body = ?4
-                     WHERE draft_id = ?5 AND status IN ('pending', 'awaiting_ui')",
-                    params![to_json, cc_json, subject, body, draft_id],
+                    "UPDATE drafts
+                     SET to_json = ?1, cc_json = ?2, subject = ?3, body = ?4,
+                         expires_at = ?5, status = 'pending', approval_nonce_hash = NULL
+                     WHERE draft_id = ?6 AND status IN ('pending', 'awaiting_ui')",
+                    params![to_json, cc_json, subject, body, new_expires, draft_id],
                 )
                 .map_err(|e| e.to_string())?
         };
@@ -163,17 +184,89 @@ impl IndexDb {
 
     pub fn verify_draft_nonce(&self, draft_id: &str, raw_challenge: &str) -> Result<bool, String> {
         let expected_hash = sha256_hex(raw_challenge);
+        let now = unix_secs();
         let stored: Option<String> = self
             .conn
             .query_row(
-                "SELECT approval_nonce_hash FROM drafts WHERE draft_id = ?1",
-                params![draft_id],
+                "SELECT approval_nonce_hash FROM drafts
+                 WHERE draft_id = ?1 AND status = 'awaiting_ui' AND expires_at >= ?2",
+                params![draft_id, now],
                 |r| r.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?
             .flatten();
         Ok(stored.as_deref() == Some(expected_hash.as_str()))
+    }
+
+    /// Atomically verifies `status`, `expires_at`, and optional `challenge` nonce and transitions
+    /// the draft to `'sending'` so concurrent send requests can never dispatch the same draft twice.
+    pub fn claim_draft_for_send(
+        &mut self,
+        draft_id: &str,
+        challenge: Option<&str>,
+    ) -> Result<DraftRecord, String> {
+        self.expire_stale_drafts()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let now = unix_secs();
+        let sql = format!("SELECT {DRAFT_COLUMNS}, approval_nonce_hash FROM drafts WHERE draft_id = ?1");
+        let (draft, stored_nonce): (DraftRecord, Option<String>) = tx
+            .query_row(&sql, params![draft_id], |row| {
+                let mut d = row_to_draft(row)?;
+                if matches!(d.status.as_str(), "pending" | "awaiting_ui") && d.expires_at < now {
+                    d.status = "expired".into();
+                }
+                let nh: Option<String> = row.get(12)?;
+                Ok((d, nh))
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Draft '{draft_id}' not found"))?;
+
+        if draft.status == "sending" {
+            return Err(format!("Draft '{draft_id}' is already being sent."));
+        }
+        if draft.status != "awaiting_ui" && draft.status != "pending" {
+            return Err(format!(
+                "Draft '{}' cannot be sent (status: {}).",
+                draft_id, draft.status
+            ));
+        }
+        if draft.status == "awaiting_ui" {
+            let token = challenge
+                .ok_or_else(|| "Missing approval challenge token for awaiting_ui draft.".to_string())?;
+            let expected = sha256_hex(token);
+            if stored_nonce.as_deref() != Some(expected.as_str()) {
+                return Err("Invalid approval challenge token.".to_string());
+            }
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE drafts SET status = 'sending', approval_nonce_hash = NULL
+                 WHERE draft_id = ?1 AND status IN ('pending', 'awaiting_ui') AND expires_at >= ?2",
+                params![draft_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!("Draft '{draft_id}' could not be claimed for send."));
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(draft)
+    }
+
+    pub fn revert_draft_claim(&self, draft_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'pending', approval_nonce_hash = NULL
+                 WHERE draft_id = ?1 AND status = 'sending'",
+                params![draft_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn mark_draft_sent(&self, draft_id: &str, message_id: &str) -> Result<(), String> {

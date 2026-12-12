@@ -27,7 +27,14 @@ pub fn read_document_safe(
         ));
     }
 
-    let sensitivity = policy.sensitivity_for_path(&path);
+    if !policy.is_canon_within_roots(&path) && !allow_private {
+        return Err(format!(
+            "Access blocked: '{}' is outside configured omafind roots.",
+            path.display()
+        ));
+    }
+
+    let sensitivity = policy.sensitivity_for_canon(&path);
     if sensitivity == Sensitivity::PrivateLocal && !allow_private {
         return Err(format!(
             "Access blocked: '{}' is marked private_local (set allow_private or read locally).",

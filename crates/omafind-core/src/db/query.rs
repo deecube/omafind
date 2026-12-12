@@ -1,26 +1,38 @@
 //! Stopword-free FTS5 query tokenization, LIKE escaping, and query-centered snippet extraction.
 
-const SEARCH_STOPWORDS: &[&str] = &[
-    "do", "does", "did", "have", "has", "had", "are", "is", "was", "were", "be", "been", "being",
-    "there", "here", "any", "some", "the", "an", "and", "or", "but", "not", "no", "so", "if",
-    "in", "on", "at", "to", "of", "by", "as", "up", "it", "its", "we", "he", "she", "us", "out",
-    "off", "over", "under", "for", "with", "from", "about", "into", "onto", "between", "then",
-    "than", "just", "also", "only", "very", "much", "more", "most", "recent", "latest", "last",
-    "newest", "new", "my", "me", "your", "our", "their", "i", "find", "finding", "show", "list",
-    "search", "check", "checking", "get", "pull", "give", "look", "looking", "need", "want",
-    "what", "which", "when", "where", "who", "how", "why", "will", "should", "may", "might",
-    "must", "email", "emails", "mail", "inbox", "sent", "message", "messages", "whatsapp", "wa",
-    "chat", "chats", "file", "files", "document", "documents", "doc", "docs", "note", "notes",
-    "please", "tell", "telling", "can", "you", "could", "would", "this", "that", "these", "those",
-    "all", "everything", "anything", "compare", "vs", "versus", "difference", "discrepancy",
-    "machine", "laptop", "computer", "local", "device", "system", "disk", "drive", "folder",
-    "directory", "draft", "drafts", "reply", "respond", "response", "write", "compose", "send",
-    "say", "saying", "state", "stating", "ask", "asking", "summarize", "summary", "explain",
-    "analyze", "review", "help", "make", "create", "update", "follow", "followup", "forward",
-    "verify", "verifying", "verified", "online", "web", "internet", "google", "current",
-    "currently", "details", "detail", "info", "information", "regarding", "related", "mentioning",
-    "mentioned", "cross", "against", "based", "using",
+/// Single source of truth for common English stopwords, un-apostrophized contractions,
+/// query verbs, and channel/file nouns shared across FTS5 tokenization (`query.rs`),
+/// `EntityIndex` linking (`entity_index.rs`), and intent extraction (`search.rs`).
+pub const COMMON_ENGLISH_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "do", "does", "did", "have", "has", "had", "are", "is", "was", "were",
+    "be", "been", "being", "there", "here", "any", "some", "and", "or", "but", "not", "no", "so",
+    "if", "in", "on", "at", "to", "of", "by", "as", "up", "it", "its", "we", "he", "she", "us",
+    "they", "them", "him", "her", "his", "out", "off", "over", "under", "for", "with", "from",
+    "about", "into", "onto", "between", "then", "than", "just", "also", "only", "very", "much",
+    "more", "most", "recent", "latest", "last", "newest", "new", "my", "me", "your", "our",
+    "their", "i", "find", "finding", "show", "list", "search", "check", "checking", "get", "pull",
+    "give", "look", "looking", "need", "want", "read", "open", "what", "which", "when", "where",
+    "who", "how", "why", "whats", "whos", "wheres", "whens", "hows", "thats", "theres", "heres",
+    "dont", "doesnt", "didnt", "cant", "wont", "isnt", "arent", "wasnt", "werent", "shouldnt",
+    "couldnt", "wouldnt", "ive", "youre", "theyre", "will", "should", "may", "might", "must",
+    "email", "emails", "mail", "inbox", "sent", "message", "messages", "whatsapp", "wa", "chat",
+    "chats", "file", "files", "document", "documents", "doc", "docs", "note", "notes", "please",
+    "pls", "hey", "hi", "hello", "tell", "telling", "can", "you", "could", "would", "this",
+    "that", "these", "those", "all", "everything", "anything", "compare", "vs", "versus",
+    "difference", "discrepancy", "machine", "laptop", "computer", "local", "device", "system",
+    "disk", "drive", "folder", "directory", "draft", "drafts", "reply", "respond", "response",
+    "write", "compose", "send", "say", "saying", "state", "stating", "ask", "asking",
+    "summarize", "summary", "explain", "analyze", "review", "help", "make", "create", "update",
+    "updates", "follow", "followup", "forward", "verify", "verifying", "verified", "online",
+    "web", "internet", "google", "current", "currently", "details", "detail", "info",
+    "information", "regarding", "related", "mentioning", "mentioned", "cross", "against",
+    "based", "using",
 ];
+
+/// Returns `true` if `tok` (expected lowercase) is a common English filler/query stopword.
+pub fn is_common_english_stopword(tok: &str) -> bool {
+    COMMON_ENGLISH_STOPWORDS.contains(&tok)
+}
 
 /// Strips quoted user-supplied payload text (e.g. `saying "xyz"`) so literal reply text the user
 /// wants written does not pollute search terms when retrieving the target email or document.
@@ -54,7 +66,7 @@ pub fn extract_search_terms(raw_query: &str) -> Vec<String> {
         .filter(|t| t.len() >= 2)
     {
         let lower = raw.to_ascii_lowercase();
-        if SEARCH_STOPWORDS.contains(&lower.as_str()) {
+        if is_common_english_stopword(&lower) {
             continue;
         }
         if !terms.contains(&lower) {
@@ -80,7 +92,7 @@ pub fn extract_priority_terms(raw_query: &str) -> Vec<String> {
         .enumerate()
     {
         let lower = raw.to_ascii_lowercase();
-        if SEARCH_STOPWORDS.contains(&lower.as_str()) {
+        if is_common_english_stopword(&lower) {
             continue;
         }
         let has_alpha = raw.chars().any(|c| c.is_alphabetic());
@@ -101,7 +113,7 @@ pub fn extract_priority_terms(raw_query: &str) -> Vec<String> {
                 .filter(|s| s.len() >= 2)
             {
                 let sl = sub.to_ascii_lowercase();
-                if !SEARCH_STOPWORDS.contains(&sl.as_str())
+                if !is_common_english_stopword(&sl)
                     && !matches!(sl.as_str(), "md" | "pdf" | "txt" | "csv" | "json" | "rs" | "ts")
                     && !out.contains(&sl)
                 {

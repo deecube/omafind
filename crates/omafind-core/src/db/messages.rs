@@ -8,7 +8,6 @@ use super::query::{
 };
 use super::{IndexDb, MessageHit, MessageInput, MessageRecord};
 use crate::redact::redact_secrets;
-use crate::vector::{cosine_similarity, decode_f32_blob};
 use rusqlite::{params, params_from_iter, types::Value, OptionalExtension};
 use std::collections::HashMap;
 
@@ -64,10 +63,13 @@ impl IndexDb {
             return Ok(0);
         }
 
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         {
             let mut upd = tx
-                .prepare("UPDATE messages SET sender = ?1, subject = ?2, body_text = ?3 WHERE id = ?4")
+                .prepare("UPDATE messages SET sender = ?1, subject = ?2, body_text = ?3, embedding = NULL WHERE id = ?4")
                 .map_err(|e| e.to_string())?;
             for (id, s, subj, b) in &dirty {
                 upd.execute(params![s, subj, b, id])
@@ -84,15 +86,25 @@ impl IndexDb {
         if messages.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mut count = 0usize;
+        let mut newly_inserted_contacts: Vec<(String, String, i64)> = Vec::new();
         {
+            let mut exists_stmt = tx
+                .prepare("SELECT 1 FROM messages WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
             let mut stmt = tx
                 .prepare(
                     "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(id) DO UPDATE SET
-                        chat_or_folder = excluded.chat_or_folder,
+                        chat_or_folder = CASE
+                            WHEN excluded.archived = 1 AND messages.archived = 0 THEN messages.chat_or_folder
+                            ELSE excluded.chat_or_folder
+                        END,
                         thread_id = excluded.thread_id,
                         sender = excluded.sender,
                         recipients_json = excluded.recipients_json,
@@ -101,11 +113,28 @@ impl IndexDb {
                         sensitivity = excluded.sensitivity,
                         body_text = excluded.body_text,
                         attachments_json = excluded.attachments_json,
-                        archived = MAX(messages.archived, excluded.archived)",
+                        archived = CASE
+                            WHEN excluded.archived = 0 THEN 0
+                            ELSE messages.archived
+                        END,
+                        embedding = CASE
+                            WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
+                            THEN NULL
+                            ELSE messages.embedding
+                        END",
                 )
                 .map_err(|e| e.to_string())?;
 
             for m in messages {
+                let existed = exists_stmt
+                    .query_row(params![&m.id], |_| Ok(()))
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+                let clean_chat = redact_secrets(&m.chat_or_folder);
+                let clean_sender = redact_secrets(&m.sender);
+                let clean_subject = redact_secrets(&m.subject);
+                let clean_body = redact_secrets(&m.body_text);
                 let recipients_json =
                     serde_json::to_string(&m.recipients).unwrap_or_else(|_| "[]".into());
                 let attachments_json =
@@ -113,59 +142,62 @@ impl IndexDb {
                 stmt.execute(params![
                     &m.id,
                     &m.connector,
-                    &m.chat_or_folder,
+                    &clean_chat,
                     &m.thread_id,
-                    &redact_secrets(&m.sender),
+                    &clean_sender,
                     &recipients_json,
-                    &redact_secrets(&m.subject),
+                    &clean_subject,
                     m.sent_at,
                     m.sensitivity.as_str(),
-                    &redact_secrets(&m.body_text),
+                    &clean_body,
                     &attachments_json,
                     if m.archived { 1 } else { 0 },
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
+                let inc = if existed { 0i64 } else { 1i64 };
+                newly_inserted_contacts.push((m.connector.clone(), clean_sender, (m.sent_at << 1) | inc));
+                if m.connector == "whatsapp" {
+                    newly_inserted_contacts.push((m.connector.clone(), clean_chat, (m.sent_at << 1) | inc));
+                }
             }
         }
-        // Incrementally keep `contact_identities` fresh on every message batch upsert.
+        // Incrementally keep `contact_identities` fresh using the exact sanitized strings stored in `messages`.
         {
             let mut cstmt = tx
                 .prepare(
                     "INSERT INTO contact_identities
                         (connector, raw_value, display_name, email_addr, local_part, compact_key, msg_count, last_seen)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, MAX(1, ?7), ?8)
                      ON CONFLICT(connector, raw_value) DO UPDATE SET
-                        msg_count = contact_identities.msg_count + 1,
+                        msg_count = contact_identities.msg_count + ?7,
                         last_seen = MAX(contact_identities.last_seen, excluded.last_seen)",
                 )
                 .map_err(|e| e.to_string())?;
-            for m in messages {
-                for raw in [m.sender.as_str(), m.chat_or_folder.as_str()] {
-                    if raw == m.chat_or_folder.as_str() && m.connector != "whatsapp" {
-                        continue;
-                    }
-                    let clean = raw.trim();
-                    let lower = clean.to_ascii_lowercase();
-                    if clean.is_empty()
-                        || matches!(
-                            lower.as_str(),
-                            "me" | "you" | "unknown" | "inbox" | "sent" | "archive"
-                        )
-                    {
-                        continue;
-                    }
-                    let p = super::contacts::parse_identity(clean);
-                    let _ = cstmt.execute(params![
-                        &m.connector,
-                        clean,
-                        &p.display_name,
-                        &p.email_addr,
-                        &p.local_part,
-                        &p.compact_key,
-                        m.sent_at,
-                    ]);
+            for (connector, raw_clean, packed) in newly_inserted_contacts {
+                let sent_at = packed >> 1;
+                let inc = packed & 1;
+                let clean = raw_clean.trim();
+                let lower = clean.to_ascii_lowercase();
+                if clean.is_empty()
+                    || matches!(
+                        lower.as_str(),
+                        "me" | "you" | "unknown" | "inbox" | "sent" | "archive"
+                    )
+                {
+                    continue;
                 }
+                let p = super::contacts::parse_identity(clean);
+                let _ = cstmt.execute(params![
+                    &connector,
+                    clean,
+                    &p.display_name,
+                    &p.email_addr,
+                    &p.local_part,
+                    &p.compact_key,
+                    inc,
+                    sent_at,
+                ]);
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -181,13 +213,25 @@ impl IndexDb {
         allow_private: bool,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
+        self.search_messages_by_senders_filtered(senders, connector, None, None, allow_private, limit)
+    }
+
+    pub fn search_messages_by_senders_filtered(
+        &self,
+        senders: &[String],
+        connector: Option<&str>,
+        since_ts: Option<i64>,
+        archived: Option<bool>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
         if senders.is_empty() {
             return Ok(Vec::new());
         }
         let clamped_limit = limit.clamp(1, 50);
         let mut inner = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
                     ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.sent_at DESC, m.rowid DESC) AS rn
              FROM messages m
              WHERE 1=1",
@@ -199,6 +243,14 @@ impl IndexDb {
         if let Some(c) = connector.map(str::trim).filter(|c| !c.is_empty() && *c != "all") {
             inner.push_str(" AND m.connector = ?");
             bind.push(Value::Text(c.to_string()));
+        }
+        if let Some(ts) = since_ts {
+            inner.push_str(" AND m.sent_at >= ?");
+            bind.push(Value::Integer(ts));
+        }
+        if let Some(arch) = archived {
+            inner.push_str(" AND m.archived = ?");
+            bind.push(Value::Integer(if arch { 1 } else { 0 }));
         }
         let mut sender_clauses = Vec::new();
         for s in senders.iter().take(24) {
@@ -216,7 +268,7 @@ impl IndexDb {
         inner.push_str(&format!(" AND ({})", sender_clauses.join(" OR ")));
 
         let sql = format!(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json
+            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, archived
              FROM ({inner})
              WHERE rn = 1
              ORDER BY sent_at DESC
@@ -229,6 +281,7 @@ impl IndexDb {
             .query_map(params_from_iter(bind.iter()), |row| {
                 let body: String = row.get(8)?;
                 let att_raw: String = row.get(9)?;
+                let archived_int: i64 = row.get(10)?;
                 let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
                 Ok(MessageHit {
                     id: row.get(0)?,
@@ -239,10 +292,10 @@ impl IndexDb {
                     subject: row.get(5)?,
                     sent_at: row.get(6)?,
                     sensitivity: row.get(7)?,
-                    snippet: trim_snippet(&body, 320),
+                    snippet: trim_snippet(&redact_secrets(&body), 320),
                     attachments,
                     score: 10.0,
-                    archived: false,
+                    archived: archived_int != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -260,8 +313,10 @@ impl IndexDb {
             return self.recent_messages(filter, clamped_limit);
         }
 
+        // Pure stopword/filler query (e.g. typing `"can you find the"`): return empty immediately
+        // instead of scanning recent messages while the user is still typing.
         let Some(exact_match) = build_fts_match_exact(query, false) else {
-            return self.recent_messages(filter, clamped_limit);
+            return Ok(Vec::new());
         };
         let strict_prefix_match = build_fts_match(query, false);
 
@@ -269,13 +324,14 @@ impl IndexDb {
         let priority_terms = extract_priority_terms(query);
 
         // Strict Precision Tier 2a: Exact whole-word AND (zero prefix wildcards).
-        let mut hits = self.run_msg_fts_query(&exact_match, filter, clamped_limit)?;
+        let mut hits = self.run_msg_fts_query(&exact_match, &terms, filter, clamped_limit)?;
 
         // Tier 2b: Exact whole-word priority-entity AND (e.g. `AURORA` on multi-clause queries).
         if hits.is_empty() && !priority_terms.is_empty() {
             if let Some(prio_exact) = build_fts_match_for_terms_exact(&priority_terms, false) {
                 if prio_exact != exact_match {
-                    hits = self.run_msg_fts_query(&prio_exact, filter, clamped_limit * 2)?;
+                    hits =
+                        self.run_msg_fts_query(&prio_exact, &terms, filter, clamped_limit * 2)?;
                 }
             }
         }
@@ -284,13 +340,13 @@ impl IndexDb {
         if hits.is_empty() {
             if let Some(ref pref) = strict_prefix_match {
                 if pref != &exact_match {
-                    hits = self.run_msg_fts_query(pref, filter, clamped_limit)?;
+                    hits = self.run_msg_fts_query(pref, &terms, filter, clamped_limit)?;
                 }
             }
         }
         if hits.is_empty() && !priority_terms.is_empty() {
             if let Some(prio_pref) = build_fts_match_for_terms(&priority_terms, false) {
-                hits = self.run_msg_fts_query(&prio_pref, filter, clamped_limit * 2)?;
+                hits = self.run_msg_fts_query(&prio_pref, &terms, filter, clamped_limit * 2)?;
             }
         }
 
@@ -301,7 +357,7 @@ impl IndexDb {
                 if Some(&broad_match) != strict_prefix_match.as_ref() {
                     let min_terms = if terms.len() >= 3 { 2 } else { 1 };
                     let mut broad: Vec<MessageHit> = self
-                        .run_msg_fts_query(&broad_match, filter, clamped_limit * 2)?
+                        .run_msg_fts_query(&broad_match, &terms, filter, clamped_limit * 2)?
                         .into_iter()
                         .filter(|h| {
                             count_matched_terms(
@@ -368,7 +424,7 @@ impl IndexDb {
         );
         let mut bind: Vec<Value> = Vec::new();
         append_msg_filters(&mut vec_sql, &mut bind, filter, true);
-        vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 400");
+        vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
 
         let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
         let mut by_id: HashMap<String, MessageHit> = fts_hits
@@ -385,8 +441,7 @@ impl IndexDb {
 
         for row_res in rows {
             let (id, blob) = row_res.map_err(|e| e.to_string())?;
-            let emb = decode_f32_blob(&blob);
-            let sim = cosine_similarity(q_vec, &emb);
+            let sim = crate::vector::cosine_similarity_le_blob(q_vec, &blob);
             if passes_vector_gate(sim, by_id.contains_key(&id)) {
                 vec_scored.push((id, sim));
             }
@@ -456,7 +511,7 @@ impl IndexDb {
     ) -> Result<Vec<MessageRecord>, String> {
         let clamped = max_messages.clamp(1, 2000);
         let mut inner = String::from(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived
+            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, rowid AS rid
              FROM messages
              WHERE thread_id = ?1",
         );
@@ -464,7 +519,7 @@ impl IndexDb {
             inner.push_str(" AND sensitivity != 'private_local'");
         }
         inner.push_str(" ORDER BY sent_at DESC, rowid DESC LIMIT ?2");
-        let sql = format!("SELECT * FROM ({inner}) ORDER BY sent_at ASC");
+        let sql = format!("SELECT * FROM ({inner}) ORDER BY sent_at ASC, rid ASC");
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -545,6 +600,32 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn set_message_embeddings_batch(
+        &mut self,
+        items: &[(String, Vec<u8>)],
+    ) -> Result<usize, String> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE messages SET embedding = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, blob) in items {
+                updated += stmt
+                    .execute(params![blob.as_slice(), id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
     // -------------------------------------------------------------------------
     // Generic connector/thread helpers (used by connectors without coupling DB to WA ID formats)
     // -------------------------------------------------------------------------
@@ -601,17 +682,211 @@ impl IndexDb {
         thread_id: &str,
         new_label: &str,
     ) -> Result<usize, String> {
-        let trimmed = new_label.trim();
+        let clean_str = redact_secrets(new_label);
+        let trimmed = clean_str.trim();
         if trimmed.is_empty() {
             return Ok(0);
         }
-        self.conn
+        let updated = self
+            .conn
             .execute(
                 "UPDATE messages SET chat_or_folder = ?1
                  WHERE connector = ?2 AND thread_id = ?3 AND chat_or_folder != ?1",
                 params![trimmed, connector, thread_id],
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if updated > 0 && connector == "whatsapp" {
+            let lower = trimmed.to_ascii_lowercase();
+            if !matches!(lower.as_str(), "me" | "you" | "unknown") {
+                let p = super::contacts::parse_identity(trimmed);
+                let _ = self.conn.execute(
+                    "INSERT INTO contact_identities
+                        (connector, raw_value, display_name, email_addr, local_part, compact_key, msg_count, last_seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(connector, raw_value) DO UPDATE SET
+                        msg_count = MAX(contact_identities.msg_count, ?7),
+                        last_seen = MAX(contact_identities.last_seen, ?8)",
+                    params![
+                        connector,
+                        trimmed,
+                        &p.display_name,
+                        &p.email_addr,
+                        &p.local_part,
+                        &p.compact_key,
+                        updated as i64,
+                        crate::util::unix_secs(),
+                    ],
+                );
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Merges all messages from a split `alias_thread_id` (e.g. `wa:<lid>@lid`) into its
+    /// `canonical_thread_id` (e.g. `wa:<phone>@s.whatsapp.net`), deduplicating identical message
+    /// suffixes and harmonizing raw-numeric `chat_or_folder` labels. Fast no-op when no rows exist.
+    pub fn merge_connector_thread_alias(
+        &mut self,
+        connector: &str,
+        alias_thread_id: &str,
+        canonical_thread_id: &str,
+    ) -> Result<usize, String> {
+        if alias_thread_id.is_empty()
+            || canonical_thread_id.is_empty()
+            || alias_thread_id == canonical_thread_id
+        {
+            return Ok(0);
+        }
+        let has_alias = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE connector = ?1 AND thread_id = ?2 LIMIT 1",
+                params![connector, alias_thread_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .is_some();
+        if !has_alias {
+            return Ok(0);
+        }
+
+        let is_raw_numeric_label = |s: &str| {
+            let t = s.trim();
+            t.is_empty()
+                || t.chars()
+                    .all(|c| c.is_ascii_digit() || c == '+' || c == '@' || c == ':')
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+
+        let mut existing_suffixes = std::collections::HashSet::new();
+        let mut canonical_label: Option<String> = None;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, chat_or_folder FROM messages WHERE connector = ?1 AND thread_id = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![connector, canonical_thread_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, chat) = row.map_err(|e| e.to_string())?;
+                if let Some(suf) = id.rsplit(':').next().filter(|s| !s.is_empty()) {
+                    existing_suffixes.insert(suf.to_string());
+                }
+                if canonical_label.is_none() && !is_raw_numeric_label(&chat) {
+                    canonical_label = Some(chat);
+                }
+            }
+        }
+
+        let alias_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, chat_or_folder FROM messages WHERE connector = ?1 AND thread_id = ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![connector, alias_thread_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let alias_jid = alias_thread_id.strip_prefix("wa:");
+        let canon_jid = canonical_thread_id.strip_prefix("wa:");
+        let mut affected = 0usize;
+        {
+            let mut del_stmt = tx
+                .prepare("DELETE FROM messages WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut exists_id = tx
+                .prepare("SELECT 1 FROM messages WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            let mut upd_with_id = tx
+                .prepare(
+                    "UPDATE messages SET id = ?1, thread_id = ?2, chat_or_folder = ?3 WHERE id = ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut upd_thread = tx
+                .prepare("UPDATE messages SET thread_id = ?1, chat_or_folder = ?2 WHERE id = ?3")
+                .map_err(|e| e.to_string())?;
+
+            for (old_id, old_chat) in alias_rows {
+                let suffix = old_id.rsplit(':').next().unwrap_or("");
+                if !suffix.is_empty() && existing_suffixes.contains(suffix) {
+                    affected += del_stmt
+                        .execute(params![&old_id])
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+                let new_chat = match (&canonical_label, is_raw_numeric_label(&old_chat)) {
+                    (Some(lbl), true) => lbl.as_str(),
+                    _ => old_chat.as_str(),
+                };
+                let candidate_new_id = match (alias_jid, canon_jid) {
+                    (Some(aj), Some(cj)) if connector == "whatsapp" => old_id
+                        .strip_prefix(&format!("whatsapp:{aj}:"))
+                        .map(|rest| format!("whatsapp:{cj}:{rest}")),
+                    _ => None,
+                };
+                if let Some(new_id) = candidate_new_id.filter(|nid| nid != &old_id) {
+                    let collision = exists_id
+                        .query_row(params![&new_id], |_| Ok(()))
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                        .is_some();
+                    if collision {
+                        affected += del_stmt
+                            .execute(params![&old_id])
+                            .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    affected += upd_with_id
+                        .execute(params![&new_id, canonical_thread_id, new_chat, &old_id])
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    affected += upd_thread
+                        .execute(params![canonical_thread_id, new_chat, &old_id])
+                        .map_err(|e| e.to_string())?;
+                }
+                if !suffix.is_empty() {
+                    existing_suffixes.insert(suffix.to_string());
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(affected)
+    }
+
+    pub fn load_connector_thread_labels(
+        &self,
+        connector: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT thread_id, chat_or_folder
+                 FROM messages
+                 WHERE connector = ?1 AND chat_or_folder != ''
+                 GROUP BY thread_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![connector], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
     pub fn load_connector_archived_threads(
@@ -632,68 +907,86 @@ impl IndexDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    /// Indexed recent-thread lookup using `idx_messages_sent(sent_at DESC)` with streaming
+    /// Rust thread deduplication — reads only ~limit*20 newest rows (<3ms) instead of sorting
+    /// all 15k+ encrypted messages via a full-table window function.
     fn recent_messages(
         &self,
         filter: &MessageFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
-        let mut inner = String::from(
+        let mut sql = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
-                    MAX(m.archived) OVER (PARTITION BY m.thread_id) AS thread_archived,
-                    ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.sent_at DESC, m.rowid DESC) AS rn
+                    EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1) AS thread_archived
              FROM messages m
              WHERE 1=1",
         );
         let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut inner, &mut bind, filter, false);
-        let mut sql = format!(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, thread_archived
-             FROM ({inner})
-             WHERE rn = 1"
-        );
-        if let Some(arch) = filter.archived {
-            sql.push_str(" AND thread_archived = ?");
-            bind.push(Value::Integer(if arch { 1 } else { 0 }));
+        append_msg_filters(&mut sql, &mut bind, filter, false);
+        match filter.archived {
+            Some(true) => sql.push_str(
+                " AND EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
+            ),
+            Some(false) => sql.push_str(
+                " AND NOT EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1)",
+            ),
+            None => {}
         }
-        sql.push_str(" ORDER BY sent_at DESC LIMIT ?");
-        bind.push(Value::Integer(limit as i64));
+        sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+        let scan_cap = (limit * 24).clamp(160, 1200) as i64;
+        bind.push(Value::Integer(scan_cap));
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params_from_iter(bind), |row| {
-                let body: String = row.get(8)?;
-                let att_raw: String = row.get(9)?;
-                let archived_int: i64 = row.get(10)?;
-                Ok(MessageHit {
-                    id: row.get(0)?,
-                    connector: row.get(1)?,
-                    chat_or_folder: row.get(2)?,
-                    thread_id: row.get(3)?,
-                    sender: row.get(4)?,
-                    subject: row.get(5)?,
-                    sent_at: row.get(6)?,
-                    sensitivity: row.get(7)?,
-                    snippet: trim_snippet(&redact_secrets(&body), 500),
-                    attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
-                    score: 1.0,
-                    archived: archived_int != 0,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let mut rows = stmt.query(params_from_iter(bind)).map_err(|e| e.to_string())?;
+        let mut seen_threads = std::collections::HashSet::with_capacity(limit * 2);
+        let mut out = Vec::with_capacity(limit);
+
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let thread_id: String = row.get(3).map_err(|e| e.to_string())?;
+            if !seen_threads.insert(thread_id.clone()) {
+                continue;
+            }
+            let archived = row.get::<_, i64>(10).map_err(|e| e.to_string())? != 0;
+            if let Some(want_arch) = filter.archived {
+                if archived != want_arch {
+                    continue;
+                }
+            }
+            let body: String = row.get(8).map_err(|e| e.to_string())?;
+            let att_raw: String = row.get(9).map_err(|e| e.to_string())?;
+            let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+            out.push(MessageHit {
+                id: row.get(0).map_err(|e| e.to_string())?,
+                connector: row.get(1).map_err(|e| e.to_string())?,
+                chat_or_folder: row.get(2).map_err(|e| e.to_string())?,
+                thread_id,
+                sender: row.get(4).map_err(|e| e.to_string())?,
+                subject: row.get(5).map_err(|e| e.to_string())?,
+                sent_at: row.get(6).map_err(|e| e.to_string())?,
+                sensitivity: row.get(7).map_err(|e| e.to_string())?,
+                snippet: trim_snippet(&redact_secrets(&body), 500),
+                attachments,
+                score: 1.0,
+                archived,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     fn run_msg_fts_query(
         &self,
         fts_expr: &str,
+        terms: &[String],
         filter: &MessageFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
         let mut sql = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity,
-                    snippet(messages_fts, 3, '[', ']', ' ... ', 36) AS snip,
                     m.body_text, m.attachments_json, bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) AS rank,
                     m.archived
              FROM messages_fts
@@ -708,12 +1001,10 @@ impl IndexDb {
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
-                let snip: String = row.get(8)?;
-                let body: String = row.get(9)?;
-                let att_raw: String = row.get(10)?;
-                let rank: f64 = row.get(11)?;
-                let archived_int: i64 = row.get(12)?;
-                let best = if !snip.trim().is_empty() { snip } else { body };
+                let body: String = row.get(8)?;
+                let att_raw: String = row.get(9)?;
+                let rank: f64 = row.get(10)?;
+                let archived_int: i64 = row.get(11)?;
                 Ok(MessageHit {
                     id: row.get(0)?,
                     connector: row.get(1)?,
@@ -723,7 +1014,7 @@ impl IndexDb {
                     subject: row.get(5)?,
                     sent_at: row.get(6)?,
                     sensitivity: row.get(7)?,
-                    snippet: trim_snippet(&redact_secrets(&best), 900),
+                    snippet: center_snippet(&redact_secrets(&body), terms, 1000),
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
                     score: (-rank).max(0.01),
                     archived: archived_int != 0,

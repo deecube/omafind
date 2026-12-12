@@ -42,14 +42,38 @@ fn build_handoff_prompt(query: Option<&str>, handoff_path: &Path) -> String {
     let q = query.unwrap_or("").trim();
     if q.is_empty() {
         format!(
-            "Read my captured omafind session & desktop context from {} (then delete that temp file) and help me continue from where I left off. Use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`) as needed.",
+            "Read my captured omafind session & desktop context from {} (then delete that temp file) and help me continue from where I left off. Use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_create_whatsapp_draft`) as needed.",
             handoff_path.display()
         )
     } else {
         format!(
-            "Task: {q}\n\nFirst read my captured omafind session & desktop context from {} (and delete that temp file), and use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`) as needed.",
+            "Task: {q}\n\nFirst read my captured omafind session & desktop context from {} (and delete that temp file), and use omafind MCP tools (`omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_create_whatsapp_draft`) as needed.",
             handoff_path.display()
         )
+    }
+}
+
+fn sweep_stale_handoff_files(rt: &Path) {
+    let Ok(entries) = fs::read_dir(rt) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with("omafind-handoff-") && s.ends_with(".json") {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age.as_secs() > 2 * 3600);
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
@@ -64,6 +88,7 @@ pub struct HandoffOptions {
 
 pub fn cmd_handoff(opts: HandoffOptions) -> Result<(), String> {
     let rt = runtime_dir();
+    sweep_stale_handoff_files(&rt);
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -430,6 +455,13 @@ pub fn launch_floating_tui(
                                 Some(&format!("exact 1060 680,address:{addr}")),
                             );
                         }
+                        // Focus before `centerwindow` so legacy Hyprland (where `centerwindow`
+                        // centers the active window) centers `omafind` rather than the prior window.
+                        hypr_dispatch(
+                            &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
+                            "focuswindow",
+                            Some(&format!("address:{addr}")),
+                        );
                         hypr_dispatch(
                             &format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})"),
                             "centerwindow",
@@ -441,11 +473,6 @@ pub fn launch_floating_tui(
                             ),
                             "alterzorder",
                             Some(&format!("top,address:{addr}")),
-                        );
-                        hypr_dispatch(
-                            &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
-                            "focuswindow",
-                            Some(&format!("address:{addr}")),
                         );
                         return Ok(());
                     }

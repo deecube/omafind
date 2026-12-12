@@ -1,90 +1,60 @@
 # omafind Implementation & Robustness Plan
 
-**Status:** Phases 1–4 Complete (`v0.3.0`–`v0.6.0` shipped & deployed); Phase 5 (`v0.7.0`) Planned  
-**Target Version:** `v0.7.0` (Next) · [TECHNICAL_ARCHITECTURE.md](./TECHNICAL_ARCHITECTURE.md)
+**Status:** Phases 1–6 Complete · Phase 7 (Optional Polishing & Remaining Connectors) Open  
+**Architecture:** [TECHNICAL_ARCHITECTURE.md](./TECHNICAL_ARCHITECTURE.md) · [README.md](../README.md)
 
 ---
 
-## 1. Diagnosed Root Causes (Current `v0.2.0`)
+## 1. Historical Context: Original `v0.2.0` Root Causes (Resolved)
 
-1. **Shortcut Collision (`SUPER + CTRL + A` → Audio Settings):**
-   * `/usr/share/omarchy/default/hypr/bindings/utilities.lua#L113` already binds `SUPER + CTRL + A` to `Audio` (`{ panel = "omarchy.audio" }`).
-   * Because `omafind` used `o.bind` instead of a conflict-free chord, Hyprland kept both bindings and fired the Omarchy Audio panel.
-   * Additionally, `/usr/share/omarchy/default/hypr/envs.lua` does not guarantee `~/.local/bin` is on Hyprland's keybind dispatcher `PATH`, so bindings must invoke the explicit `~/.local/bin/omafind` path.
-
-2. **Incomplete / Mis-targeted Screen Context (`omafind context`):**
-   * **Hidden-workspace bug:** When `--behind-vicinae` inspects `hyprctl clients -j`, closed special workspaces (such as `special:qconsole`) still report `mapped: true`, causing capture to target a hidden window instead of the visible window on the active monitor.
-   * **Dark-theme OCR loss:** Feeding dark-mode Hyprland screenshots (e.g., Tokyo Night `#a9b1d6` on `#1a1b26`) directly from `grim` into `tesseract` with `--psm 6` misses most low-contrast UI text, headings, and sparse elements.
-   * **Missing high-signal non-OCR context:** Current capture omits other visible windows on the active workspace, separates/loses either clipboard or primary selection when both exist, lacks terminal `cwd`/foreground command inspection, and does not pull active browser tab title/URL via Vicinae's `BrowserExtension` API.
+The initial implementation fixed three foundational desktop integration gaps on Omarchy Linux:
+1. **Shortcut Collision (`SUPER + CTRL + A` → Audio Settings):** Rebound to conflict-free `SUPER + ALT + A` invoking `~/.local/bin/omafind ask-screen` explicitly so Hyprland never misses `~/.local/bin` on dispatcher `PATH`.
+2. **Mis-targeted Hidden Workspaces:** Workspace filtering inspects `hyprctl monitors -j` and `hyprctl clients -j` for active + open special workspaces so closed special workspaces never hijack screen capture.
+3. **Dark-Theme OCR & Non-OCR Context:** Replaced external dark-theme loss with 4-layer native Wayland offscreen capture + exact `tmux`/open-doc/selection extraction + auto-inverted in-memory PGM (`P5`) `tesseract` OCR.
 
 ---
 
-## 2. Phase 1 — Robust `Ask Screen` & Rich Context (`v0.3.0`)
+## 2. Completed Phases (`v0.3.0` – Present Pure-Rust Stack)
 
-### 2.1 Conflict-Free Keybinding & Dispatcher Path
-- [x] Replace `SUPER + CTRL + A` with **`SUPER + ALT + A`** (verified unbound across `/usr/share/omarchy/default/hypr/bindings/`).
-- [x] Invoke `os.getenv("HOME") .. "/.local/bin/omafind ask-screen"` directly in `~/.config/hypr/bindings.lua` so Hyprland never fails on `PATH`.
-- [x] Clean up any stale `SUPER + CTRL + A` entry during `omafind install` and reload + verify `hyprctl configerrors`.
+### Phase 1 (`v0.3.0`) — Robust `Ask Screen` & Rich Context
+- [x] Conflict-free `SUPER + ALT + A` binding & `~/.config/hypr/hyprland.lua` floating HUD rules.
+- [x] Multi-window visibility filtering, simultaneous clipboard + selection capture, terminal `cwd`/process inspection, sensitive-window blocking (`1password`, `bitwarden`, `keepassxc`, `seahorse`, `incognito`, `private browsing`), and credential redaction (`redact_secrets`).
 
-### 2.2 Accurate Visible-Window & Workspace Discovery (`bin/omafind`)
-- [x] Query `hyprctl monitors -j`, `hyprctl activewindow -j`, and `hyprctl clients -j`.
-- [x] Resolve visible workspace IDs on the focused monitor (`specialWorkspace.id` if open, plus `activeWorkspace.id`) so `--behind-vicinae` never selects a hidden special-workspace window.
-- [x] Collect metadata for **all visible windows** on the active monitor (`visibleWindows`), not just one window.
-- [x] Capture **both** primary selection (`wl-paste -p`) and clipboard (`wl-paste`) separately when they differ.
-- [x] **Terminal enrichment:** When the active window is a terminal (`foot`, `alacritty`, `kitty`, `ghostty`, `org.omarchy.agent`) with a PID, inspect `/proc/<pid>` to include the foreground child process name and working directory (`cwd`).
+### Phase 2 (`v0.4.0`) — `omafind-d` Rust Knowledge Daemon & MCP Bridge
+- [x] Rust Cargo workspace + `systemd --user` `omafind-d.service` indexing Markdown/PDF/text/code into `0600` SQLite WAL FTS5 via `inotify` + `pdftotext`.
+- [x] `0600` `SO_PEERCRED` Unix socket RPC (`<25ms` retrieval) + `omafind mcp` stdio JSON-RPC server + `omafind mcp-setup`.
 
-### 2.3 High-Recall In-Memory OCR Pipeline (`grim` + `magick` + `tesseract`)
-- [x] Pipe `grim -g "<x,y wxh>" -` through ImageMagick (`magick`) in memory (zero temp screenshots on disk):
-  * Detect mean luma; if dark background (`mean < 0.5`), `-negate` to dark-on-white.
-  * Apply `-colorspace Gray -resize 150% -normalize` and pass to `tesseract stdin stdout --oem 1 --psm 3`.
-  * Fall back gracefully to direct `grim | tesseract` if `magick` is unavailable.
-- [x] Validate geometry bounds against the focused monitor so scaled (`1.6x`) or edge-snapped windows never fail `grim -g`.
+### Phase 3 (`v0.5.0`) — IMAP/SMTP Email & Out-of-Band Confirmation Gate
+- [x] `SecretVault` (`org.freedesktop.secrets`), incremental IMAP `BODY.PEEK[]` IDLE/poll sync, HTML sanitization, and `lettre` TLS/STARTTLS SMTP dispatch.
+- [x] Email MCP tools (`omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`), attachments validation (`validate_attachment_paths`), `$EDITOR` draft editing, and cryptographic `approval_nonce_hash` confirmation gate + `audit.log`.
 
-### 2.4 Browser Tab Enrichment (`extension/src/context.ts`)
-- [x] Query `BrowserExtension.getTabs()` (when available/active and not blocked by privacy rules) to attach the active browser tab's `title` and `url`.
+### Phase 4 (`v0.6.0`) — Sensitivity Router, `EntityIndex` & Linked-Device Sync
+- [x] Zero-LLM `<25ms` fast-path (`try_zero_llm_lookup`), deterministic web de-identification (`handle_deidentify_for_web`), `omafind_query_private` MCP local distillation, and fail-closed `PrivateLocal` Ollama isolation (`thinking = false` default, static KV-prefix pinning).
+- [x] Calibrated hybrid `nomic-embed-text` dense vector + stopword-free prefix FTS5 RRF ranking, `EntityIndex` fuzzy contact/group resolution (`/contacts`), and `whatsapp-rust` `0.7` Multi-Device QR sync (`omafind auth add-whatsapp`).
 
-### 2.5 Security & Privacy Guardrails
-- [x] Check sensitive-window deny-list (`1password`, `bitwarden`, `keepassxc`, `polkit`, `pinentry`, `seahorse`, `private browsing`, `incognito`, `inprivate`) against the target window **before** running `wl-paste`, `grim`, or `BrowserExtension`.
-- [x] Redact credential/token patterns (`tvly-`, `gsk_`, `sk-`, `gho_`, `ghp_`, `AIza`, `AKIA`, `Bearer `) across `bin/omafind` and `extension/src/api.ts`.
-- [x] Keep zero screenshot files on disk; store runtime handoff JSON under `$XDG_RUNTIME_DIR` with `0600` (`umask 077`) and unlink immediately on read.
+### Phase 5 — Pure-Rust `omafind-tui` HUD & SQLCipher Encryption
+- [x] Replaced the external Vicinae/TypeScript UI entirely with native Ratatui **`omafind-tui`**: live Omarchy `colors.toml` palette theming, serene Landing (`JUMP` + `RECENT`), unified `/` command drawer, `/search` (`Ctrl+F`) with `All | Docs | Images | Mail | WA | Drafts` scopes, `/history` session browser, `/contacts`, `/drafts`, `/stats` (`Ctrl+O`) observability, actionable numbered sources, clipboard copy, and `/clear` navigation.
+- [x] Upgraded `index.db` and `whatsapp.db` to AES-256 **SQLCipher** (`bundled-sqlcipher`) with keys managed in Linux Secret Service (`SecretVault`) and automatic plaintext migration.
+- [x] Replaced external `grim | magick` screen capture with native **4-layer Wayland capture**: `hyprland_toplevel_export_manager_v1` offscreen SHM buffer + exact `tmux` / `/proc` open-doc extraction + in-process grayscale/inverted PGM `tesseract` + `/screen region` (`slurp`).
+- [x] Indexed local images (`png`, `jpg`, `jpeg`, `webp`, `gif`, `bmp`) with bounded `tesseract` OCR + `/images` / `/img` TUI preview (Sixel/halfblock).
 
-### 2.6 `Ask Screen` UI & `omafind doctor` Polish
-- [x] Display structured context summary in `Ask Screen` preview (`Window`, `Terminal CWD`, `Active Tab`, `Visible Windows`, `Selection`, `Clipboard`, `OCR` char/line count).
-- [x] Update `omafind doctor` to check `magick` (OCR preprocessing) and inspect `settings.json` for configured AI providers (`antigravity` / `groqApiKey`) instead of false-warning when `vicinae ai models` prints empty.
+### Phase 6 — Blind Cloud Planner, WhatsApp Command Centre & Composable Protocols
+- [x] **Zero-PII Blind Cloud DAG Planner (`planner.rs` + `agy_planner.rs`):** Locally pseudonymizes entities/paths/emails/phones/quoted text (`pseudonymize_for_cloud_planner`) before `agy` (`gemini-4-neon-low`/`high` with `claude-opus-5-5-low` quota fallback and local Ollama timeout fallback), live-visualized plan steps, and persisted trace history.
+- [x] **Two-Way WhatsApp & Workstation Command Centre (`command_centre/`):** Opt-in `read_only = false` WhatsApp drafts (`omafind_create_whatsapp_draft`) plus authenticated `Me (Self)` remote commands (`/ask`, `/agy`, `/sh`, `/run`, `/save`, `/tray`, `/drafts`, `/jobs`, `/kill`, `/new`, `/status`, `/help`), 6-char `/ok <CODE>` confirmation challenges, swipe-reply session continuation, WhatsApp Markdown formatting, and real-time `/audit` + `omafind audit -f` monitor.
+- [x] **Composable TOML Protocols (`protocols.rs` + `protocol_executor.rs`):** Declarative recipe DAGs (`save_media`, `get_latest_thread`, `search_messages`, `search_docs`, `template`, `llm_draft`, `create_email_draft`, `create_whatsapp_draft`, `approve_draft`, `run_action`, `agy`, nested `protocol`), durable `protocol_runs` pause/resume across `/ok`, `$to`/`$attachments`-locked swipe-reply local `qwen` revision, and `/protocols` / `/p edit` `$EDITOR` management.
 
 ---
 
-## 3. Future Phases (Tracked Roadmap)
+## 3. Phase 7 — Remaining Open Tracked Gaps
 
-### Phase 2 (`v0.4.0`) — `omafind-d` Rust Knowledge Daemon & MCP Bridge (Shipped)
-- [x] Rust Cargo workspace (`omafind-core`, `omafind-daemon`, `omafind-cli` → `omafind-engine`) + `systemd --user` `omafind-d.service` indexing Markdown/PDF/text/code into `0600` SQLite WAL FTS5 via `inotify`.
-- [x] Expose `0600` same-UID Unix socket RPC (`<25ms` retrieval) and `omafind mcp` stdio server (`omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document`) + `omafind mcp-setup`.
-- [x] Vicinae **`Search Personal Context`** command & **`Continue in agy` (`Ctrl + Shift + G`)** handoff.
-
-### Phase 3 (`v0.5.0`) — Standard IMAP/SMTP Email & Out-of-Band Send Gate (Shipped)
-- [x] Linux Secret Service (`org.freedesktop.secrets`) vault (`omafind auth add-email` / `status` / `remove-email`), incremental IMAP `BODY.PEEK[]` sync (`messages_fts`), HTML sanitizer, and `lettre` TLS/STARTTLS SMTP dispatch.
-- [x] MCP tools (`omafind_search_messages`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`), `audit.log`, and Vicinae **`Review Drafts`** view with cryptographic out-of-band confirmation nonce.
-
-### Phase 4 (`v0.6.0`) — Unified HUD UX, Graceful Ollama Router, CPU Optimizations & WhatsApp Connector (Shipped)
-- [x] **Direct `SUPER + SPACE` Unified HUD:** Rebound `SUPER + SPACE` → `omafind hud` (toggling `@deecube/ai-web-search:ask` directly with live `Pending Drafts`, `Documents`, `Emails`, `WhatsApp`, `Recent Chats` + Ollama pre-warm) and moved native Vicinae App Launcher to `SUPER + ALT + Q` (hydrating `unifiedQuery` on fallback).
-- [x] **Sensitivity Privacy Router + Split-Synthesis:** Local `/api/chat` NDJSON streaming (`qwen2.5:3b`, `keep_alive: "15m"`, `num_ctx: 2048`, `STATIC_SYSTEM_PROMPT` KV-prefix reuse), `< 20ms` zero-LLM lookup fast-path, `0.22ms` deterministic `fast_deidentify_query`, `omafind_query_private` MCP distillation, and calm offline Choice Cards.
-- [x] **Calibrated Hybrid Recall & WhatsApp:** Async `nomic-embed-text` batch embedder, stopword-free prefix FTS5 (`"term"*`), calibrated cosine gates (`>= 0.62` / `>= 0.44`), centered snippets, HTML filler stripping, and opt-in read-only WhatsApp Multi-Device connector (`omafind auth add-whatsapp`).
-
-### Phase 5 (`v0.7.0`, In Progress) — Spatial HUD, Live Type-Ahead Artifacts, Attachments & Multi-Account Mail
-- [x] Streamline HUD question display, add interactive `EditDraftForm` (`To`, `Cc`, `Subject`, `Body`), in-place AI draft revision (`Ctrl+E`), hardened `<omafind_draft>` parsing, and programmatic zero-send E2E tests.
-- [x] Adopt Omarchy-inspired idle drill-down navigation (`Menu`: `Email Drafts`, `Ask Screen`, `Personal Context`, `Chat History`), full-width answer layout with compact italicized prompt captions, and menu-driven **Observability Inspector (`Actions → Advanced` / `Ctrl+Shift+O`)**.
-- [x] Merge `documents_fts` filename matches with `chunks_fts` body hits (`q4_vendor_proposal.pdf` + `cloud_pricing_2026.csv`), add adaptive `10s`/`60s` background embedder polling, `omafind reindex --messages` (`messages_cleaned: 192`), and `Open App Launcher` (`Ctrl + L`).
-- [x] **Generous Vicinae HUD Window Sizing:** Configured display-scaled `launcher_window.size` (`1106 × 691` on `2048×1280` Retina; `1040 × 660` default in `settings.omarchy.json` + dynamic calculation in `bin/omafind`) replacing Vicinae's cramped `770 × 480` default.
-- [x] **Live Type-Ahead Local Recall Across Files, Messages & Artifacts (`ask.tsx` + `omafind-core`):** Idle remains serene (`Menu` + top 3 `Recent`), while typing `>= 2` chars streams 100% local `unified_query` matches across `Documents`, `Emails & WhatsApp`, `Drafts`, and `artifacts_fts`/vector-indexed Past Chats & Created Artifacts beneath `Ask AI` (automatically backfilled from `chats.json` and synced on save/delete).
-- [ ] **Strict Boundary Enforcement (`Vicinae Core` vs `omafind`):** Keep OS apps, clipboard history, calculator, snippets, and quick filename picks inside Vicinae (`SUPER + ALT + Q` + `Ctrl + L`), while reviewing whether `Personal Context` and `ask.tsx` scoped search filters can be simplified further.
-- [x] **End-to-End Email Draft Attachments:** Extended `UpdateDraft` (`db.rs`, `ipc.rs`, `omafind-daemon`) with `validate_attachment_paths`, added `Form.FilePicker` attachments to `EditDraftForm` (`components.tsx`), and exposed document paths + `"attachments"` schema hints in `buildUserContextPrompt` (`api.ts`). *(Optional `~/Downloads` root + `.docx` extraction in `extract.rs` remains open.)*
-- [ ] Run interactive `omafind auth add-whatsapp` QR pairing + Chromium/incognito `Ask Screen` (`SUPER + ALT + A`) checks and add clickable desktop draft notifications + optional XOAUTH2 / multi-account `[connectors.email]`.
+- [ ] **Structured Active Browser Tab / URL Context (`Flow 4`):** Browser extension tab extraction (`BrowserExtension.getTabs()`) was removed alongside Vicinae; open browser pages currently use window title, selection, and offscreen OCR/region capture unless a native browser companion or CDP integration is added.
+- [ ] **`.docx` Extraction & Optional `~/Downloads` Default:** Add Office Open XML (`.docx`) text extraction in `crates/omafind-core/src/extract.rs` (and optionally expose `~/Downloads` root setup prompts).
+- [ ] **Multi-Account Email & XOAUTH2 (`[connectors.email]`):** Extend `EmailConnectorConfig` from a single account table to multi-account IMAP/SMTP + XOAUTH2 token refresh.
 
 ---
 
-## 4. Verification Criteria (`v0.3.0` – `v0.7.0`)
-- [x] `omarchy menu keybindings --print` shows `SUPER ALT + A → Ask Screen (omafind)` with **zero** duplicate `SUPER CTRL + A` entry.
-- [ ] Interactive UI check (`v0.7.0`): Larger Vicinae window renders cleanly without text clipping; typing `>= 2` chars streams local files/emails/artifacts beneath `Ask AI`; `Actions → Advanced → Observability Inspector` opens telemetry on demand; Chromium/incognito `Ask Screen` works cleanly.
-- [x] `omafind context --json` & `--behind-vicinae --json` verified against dark terminal (`foot`); programmatic E2E draft creation/revision/edit/discard suite passed with zero emails sent.
-- [x] `npm run lint`, `npx tsc --noEmit`, `npm run build`, `cargo test --workspace --locked`, and `omafind doctor` all pass cleanly.
-- [x] Tagged `v0.3.0`–`v0.6.0` on `deecube/omafind` and synced `extension/` to `deecube/extensions` (`feat/ai-web-search`).
+## 4. Verification Baseline
+
+- [x] `cargo test --workspace --locked` and `cargo clippy --workspace --all-targets -- -D warnings` enforced on workspace changes.
+- [x] `omafind doctor` and `omafind eval` validate live `omafind-d`, Ollama, SQLCipher vault, MCP wiring, and search precision/latency.
+- [x] Automated unit & E2E suites cover `command_centre`, `protocol_executor`, `agy_planner`, `pseudonymize_for_cloud_planner`, TUI rendering/navigation, and zero-send draft gates.

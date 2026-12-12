@@ -42,10 +42,56 @@ pub(crate) fn html_to_text(html: &str) -> String {
             break;
         }
         if ch == '<' {
+            // HTML comments `<!-- ... -->`
+            if html[idx..].starts_with("<!--") {
+                let after_open = idx + 4;
+                let skip_until = html[after_open..]
+                    .find("-->")
+                    .map(|rel| after_open + rel + 3)
+                    .unwrap_or(html.len());
+                while let Some(&(j, _)) = chars.peek() {
+                    if j >= skip_until {
+                        break;
+                    }
+                    chars.next();
+                }
+                continue;
+            }
+
+            // Inside `<script>` / `<style>` / `<head>`, scan directly for the matching closing tag
+            // so `<` operators inside JS (`if (a < b)`) never swallow `</script>`.
+            if let Some(skip_name) = skip_tag_depth {
+                let rest = &html[idx..];
+                if rest.len() > 2 + skip_name.len()
+                    && rest.as_bytes()[1] == b'/'
+                    && rest[2..2 + skip_name.len()].eq_ignore_ascii_case(skip_name)
+                {
+                    let after_name = idx + 2 + skip_name.len();
+                    if let Some(gt_rel) = html[after_name..].find('>') {
+                        let end_pos = after_name + gt_rel + 1;
+                        while let Some(&(j, _)) = chars.peek() {
+                            if j >= end_pos {
+                                break;
+                            }
+                            chars.next();
+                        }
+                        skip_tag_depth = None;
+                    }
+                }
+                continue;
+            }
+
             let mut inner_end = idx + 1;
             let mut closed = false;
+            let mut in_quote: Option<char> = None;
             for (j, c) in chars.by_ref() {
-                if c == '>' {
+                if let Some(q) = in_quote {
+                    if c == q {
+                        in_quote = None;
+                    }
+                } else if c == '"' || c == '\'' {
+                    in_quote = Some(c);
+                } else if c == '>' {
                     inner_end = j;
                     closed = true;
                     break;
@@ -65,13 +111,6 @@ pub(crate) fn html_to_text(html: &str) -> String {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let is_closing = tag_trimmed.starts_with('/');
-
-            if let Some(skip_name) = skip_tag_depth {
-                if is_closing && tag_name == skip_name {
-                    skip_tag_depth = None;
-                }
-                continue;
-            }
 
             if !is_closing
                 && matches!(tag_name.as_str(), "script" | "style" | "head" | "noscript")

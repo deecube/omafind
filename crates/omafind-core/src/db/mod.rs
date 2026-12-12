@@ -1,23 +1,29 @@
 //! Encrypted SQLite WAL + FTS5 + dense vector knowledge store.
 
 mod artifacts;
+mod audit;
 mod contacts;
 mod documents;
 mod drafts;
 mod entity_index;
 mod hybrid;
 mod messages;
+mod protocols;
 mod query;
 mod schema;
 pub mod sqlcipher;
 mod state;
 
-pub use contacts::ContactSummary;
+pub use audit::{
+    RemoteAgySessionRecord, RemoteAuditRecord, RemoteAuditUpdate, REMOTE_AGY_RESET_KV_KEY,
+};
+pub use state::REMOTE_ASK_RESET_KV_KEY;
+pub use contacts::{is_automated_email_address, ContactSummary};
 pub use documents::DocumentUpsert;
 pub use drafts::DRAFT_TTL_SECS;
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
 pub use messages::MessageFilter;
-pub use query::{extract_priority_terms, extract_search_terms};
+pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
 pub use sqlcipher::{
     is_encrypted_sqlite, is_plaintext_sqlite, migrate_sqlite_to_sqlcipher_if_plaintext,
     open_encrypted_connection, open_readonly_encrypted_connection, sqlcipher_key_pragma,
@@ -119,8 +125,14 @@ pub struct MessageHit {
     pub archived: bool,
 }
 
+fn default_draft_connector() -> String {
+    "email".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftInput {
+    #[serde(default = "default_draft_connector")]
+    pub connector: String,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub subject: String,
@@ -143,6 +155,20 @@ pub struct DraftRecord {
     pub created_at: i64,
     pub expires_at: i64,
     pub sent_message_id: Option<String>,
+}
+
+impl DraftRecord {
+    /// Human-readable title for UI lists and headers (falls back to recipient/JID when subject is empty).
+    pub fn display_title(&self) -> String {
+        let subj = self.subject.trim();
+        if !subj.is_empty() {
+            subj.to_string()
+        } else if !self.to.is_empty() {
+            self.to.join(", ")
+        } else {
+            self.draft_id.clone()
+        }
+    }
 }
 
 pub struct IndexDb {
@@ -224,9 +250,15 @@ impl IndexDb {
             message_count,
             email_count,
             whatsapp_count,
-            pending_drafts_count: count_query(
-                "SELECT COUNT(*) FROM drafts WHERE status IN ('pending', 'awaiting_ui')",
-            )?,
+            pending_drafts_count: self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM drafts WHERE status IN ('pending', 'awaiting_ui') AND expires_at >= ?1",
+                    rusqlite::params![crate::util::unix_secs()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|c| c as usize)
+                .map_err(|e| e.to_string())?,
             artifact_count: count_query("SELECT COUNT(*) FROM artifacts")?,
             db_size_bytes,
         })
@@ -358,6 +390,7 @@ mod tests {
         let draft = db
             .create_draft(
                 &DraftInput {
+                    connector: "email".into(),
                     to: vec!["finance@example.com".into()],
                     cc: vec![],
                     subject: "CloudOne Rate Update".into(),
@@ -668,5 +701,31 @@ mod tests {
             )
             .unwrap();
         assert!(active_only.is_empty());
+    }
+
+    #[test]
+    fn whatsapp_draft_roundtrips_with_connector() {
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("index.db");
+        let db = IndexDb::open_with_key(&db_file, Some(TEST_KEY_A)).unwrap();
+        let draft = db
+            .create_draft(
+                &DraftInput {
+                    connector: "whatsapp".into(),
+                    to: vec!["100000000000001@lid".into()],
+                    cc: vec![],
+                    subject: "Alex Rivera".into(),
+                    body: "Reached safely, talk soon!".into(),
+                    attachments: vec![],
+                    reply_to_message_id: Some("wa:100000000000001@lid:msg1".into()),
+                },
+                3600,
+            )
+            .unwrap();
+        assert_eq!(draft.connector, "whatsapp");
+        let loaded = db.get_draft(&draft.draft_id).unwrap().unwrap();
+        assert_eq!(loaded.connector, "whatsapp");
+        assert_eq!(loaded.to, vec!["100000000000001@lid".to_string()]);
+        assert_eq!(loaded.subject, "Alex Rivera");
     }
 }

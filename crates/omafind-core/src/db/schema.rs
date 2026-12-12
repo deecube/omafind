@@ -61,7 +61,7 @@ CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
     INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
 END;
 
-CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents BEGIN
+CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE OF title, path ON documents BEGIN
     INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
     INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
 END;
@@ -105,7 +105,7 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
     VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF subject, sender, chat_or_folder, body_text ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
     VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
     INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
@@ -165,7 +165,7 @@ CREATE TRIGGER IF NOT EXISTS artifacts_ad AFTER DELETE ON artifacts BEGIN
     VALUES ('delete', old.rowid, old.title, old.body_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS artifacts_au AFTER UPDATE ON artifacts BEGIN
+CREATE TRIGGER IF NOT EXISTS artifacts_au AFTER UPDATE OF title, body_text ON artifacts BEGIN
     INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
     VALUES ('delete', old.rowid, old.title, old.body_text);
     INSERT INTO artifacts_fts(rowid, title, body_text)
@@ -202,6 +202,63 @@ CREATE TABLE IF NOT EXISTS contact_identities (
 CREATE INDEX IF NOT EXISTS idx_contacts_last_seen ON contact_identities(last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_contacts_compact ON contact_identities(compact_key);
 CREATE INDEX IF NOT EXISTS idx_contacts_local_part ON contact_identities(local_part);
+
+CREATE TABLE IF NOT EXISTS remote_audit_log (
+    id TEXT PRIMARY KEY,
+    wa_message_id TEXT NOT NULL,
+    verb TEXT NOT NULL,
+    command_text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    challenge_code TEXT,
+    confirm_msg_id TEXT,
+    job_id TEXT,
+    conversation_id TEXT,
+    trace_json TEXT NOT NULL DEFAULT '[]',
+    response_text TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    elapsed_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_audit_updated ON remote_audit_log(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS remote_agy_sessions (
+    conversation_id TEXT PRIMARY KEY,
+    cwd TEXT NOT NULL,
+    title TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'edit',
+    status TEXT NOT NULL DEFAULT 'idle',
+    turn_count INTEGER NOT NULL DEFAULT 1,
+    last_job_id TEXT,
+    last_audit_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_agy_sessions_updated ON remote_agy_sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_remote_agy_sessions_cwd ON remote_agy_sessions(cwd, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS protocol_runs (
+    run_id TEXT PRIMARY KEY,
+    protocol_name TEXT NOT NULL,
+    trigger_text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_step_idx INTEGER NOT NULL DEFAULT 0,
+    step_outputs_json TEXT NOT NULL DEFAULT '{}',
+    trace_json TEXT NOT NULL DEFAULT '[]',
+    draft_id TEXT,
+    challenge_code TEXT,
+    wa_chat_jid TEXT,
+    wa_review_msg_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_protocol_runs_updated ON protocol_runs(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_protocol_runs_draft ON protocol_runs(draft_id);
+CREATE INDEX IF NOT EXISTS idx_protocol_runs_review_msg ON protocol_runs(wa_review_msg_id);
 ";
 
 fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
@@ -212,12 +269,57 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, S
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
+    // Migrate legacy unfiltered UPDATE triggers to column-scoped triggers so embedding/archive
+    // writes never delete & re-tokenize FTS5 rows unnecessarily.
+    let needs_trigger_upgrade: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name IN ('messages_au', 'artifacts_au', 'documents_au')
+               AND sql NOT LIKE '%AFTER UPDATE OF%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+    if needs_trigger_upgrade {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS documents_au;
+             CREATE TRIGGER documents_au AFTER UPDATE OF title, path ON documents BEGIN
+                 INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
+                 INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
+             END;
+             DROP TRIGGER IF EXISTS messages_au;
+             CREATE TRIGGER messages_au AFTER UPDATE OF subject, sender, chat_or_folder, body_text ON messages BEGIN
+                 INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+                 VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+                 INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+                 VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+             END;
+             DROP TRIGGER IF EXISTS artifacts_au;
+             CREATE TRIGGER artifacts_au AFTER UPDATE OF title, body_text ON artifacts BEGIN
+                 INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
+                 VALUES ('delete', old.rowid, old.title, old.body_text);
+                 INSERT INTO artifacts_fts(rowid, title, body_text)
+                 VALUES (new.rowid, new.title, new.body_text);
+             END;",
+        )
+        .map_err(|e| format!("Failed upgrading FTS5 update triggers: {e}"))?;
+    }
+
     conn.execute_batch(BASE_SCHEMA)
         .map_err(|e| format!("Failed initializing schema: {e}"))?;
 
     if !table_has_column(conn, "drafts", "reply_to_message_id")? {
         conn.execute("ALTER TABLE drafts ADD COLUMN reply_to_message_id TEXT", [])
             .map_err(|e| format!("Failed migrating drafts schema: {e}"))?;
+    }
+
+    if !table_has_column(conn, "remote_audit_log", "conversation_id")? {
+        conn.execute(
+            "ALTER TABLE remote_audit_log ADD COLUMN conversation_id TEXT",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating remote_audit_log.conversation_id: {e}"))?;
     }
 
     if !table_has_column(conn, "messages", "archived")? {
@@ -237,15 +339,71 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         );
     }
 
+    // Migrate legacy unfiltered UPDATE triggers to column-scoped triggers so embedding/archive
+    // writes never delete & re-tokenize FTS5 rows unnecessarily.
+    let needs_trigger_upgrade: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'trigger' AND name IN ('messages_au', 'artifacts_au', 'documents_au')
+               AND sql NOT LIKE '%AFTER UPDATE OF%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+    if needs_trigger_upgrade {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS documents_au;
+             CREATE TRIGGER documents_au AFTER UPDATE OF title, path ON documents BEGIN
+                 INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
+                 INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
+             END;
+             DROP TRIGGER IF EXISTS messages_au;
+             CREATE TRIGGER messages_au AFTER UPDATE OF subject, sender, chat_or_folder, body_text ON messages BEGIN
+                 INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
+                 VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
+                 INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
+                 VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
+             END;
+             DROP TRIGGER IF EXISTS artifacts_au;
+             CREATE TRIGGER artifacts_au AFTER UPDATE OF title, body_text ON artifacts BEGIN
+                 INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
+                 VALUES ('delete', old.rowid, old.title, old.body_text);
+                 INSERT INTO artifacts_fts(rowid, title, body_text)
+                 VALUES (new.rowid, new.title, new.body_text);
+             END;",
+        )
+        .map_err(|e| format!("Failed upgrading FTS5 update triggers: {e}"))?;
+    }
+
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+        "CREATE INDEX IF NOT EXISTS idx_documents_mtime ON documents(mtime_ns DESC);
+         CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+         CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(doc_id, chunk_index);
          CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_connector ON messages(connector);
          CREATE INDEX IF NOT EXISTS idx_messages_sender_lower ON messages(LOWER(sender));
          CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));
+         CREATE INDEX IF NOT EXISTS idx_messages_thread_archived ON messages(thread_id, archived);
          CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;",
     )
     .map_err(|e| format!("Failed creating performance indexes: {e}"))?;
+
+    // Purge any legacy indexed compiler/runtime `.log` files so build logs never outrank authored docs.
+    let _ = conn.execute("DELETE FROM documents WHERE LOWER(path) LIKE '%.log'", []);
+
+    // Purge any historical WhatsApp Command Centre control-plane RPC envelopes (`/...`, `◆ omafind`
+    // replies, and quoted `◆ omafind` swipe-replies) from `Me (Self)` while preserving real self-notes.
+    let _ = conn.execute(
+        "DELETE FROM messages
+         WHERE connector = 'whatsapp'
+           AND chat_or_folder = 'Me (Self)'
+           AND (
+               (LTRIM(body_text) LIKE '/%' AND LTRIM(body_text) NOT LIKE '//%')
+               OR body_text LIKE '%◆ omafind%'
+           )",
+        [],
+    );
 
     Ok(())
 }

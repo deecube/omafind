@@ -2,8 +2,11 @@
 
 use crate::db::{
     ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord,
+    RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
+use crate::planner::ExecutionPlan;
+use crate::protocols::{ProtocolRunRecord, ProtocolSpec};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -15,6 +18,10 @@ pub use crate::policy::validate_attachment_paths;
 pub use crate::reader::read_document_safe;
 
 const MAX_IPC_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn default_email_connector() -> String {
+    "email".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -38,6 +45,29 @@ pub enum DaemonRequest {
     DeidentifyForWeb {
         query: String,
         snippets: Vec<String>,
+    },
+    /// Runs the zero-PII blind cloud planner (`agy` / Gemini 4 Neon) with automatic local Ollama fallback.
+    /// Pseudonymization and re-hydration happen strictly on-device inside `omafind-d`.
+    PlanQuery {
+        query: String,
+        #[serde(default)]
+        working_memory_contacts: Vec<String>,
+        #[serde(default)]
+        working_memory_docs: Vec<String>,
+        #[serde(default)]
+        allow_web: bool,
+        #[serde(default)]
+        can_send_whatsapp: bool,
+        #[serde(default)]
+        force_local: bool,
+        #[serde(default)]
+        deep_plan: bool,
+    },
+    /// Cheap (<1ms, no network) prediction of which cloud planner model the next `PlanQuery`
+    /// will use — lets UIs label the live Plan card truthfully before the DAG arrives.
+    PlannerRoute {
+        #[serde(default)]
+        deep_plan: bool,
     },
     SearchDocuments {
         query: String,
@@ -79,6 +109,8 @@ pub enum DaemonRequest {
         timeout_ms: Option<u64>,
     },
     CreateDraft {
+        #[serde(default = "default_email_connector")]
+        connector: String,
         to: Vec<String>,
         cc: Vec<String>,
         subject: String,
@@ -134,6 +166,26 @@ pub enum DaemonRequest {
         draft_id: String,
         approve: bool,
         challenge: Option<String>,
+    },
+    /// Lists structured WhatsApp Command Centre triggers, confirmations, traces, and responses.
+    ListRemoteAudit {
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        status: Option<String>,
+    },
+    /// Lists installed TOML protocol recipes alongside recent persisted protocol runs.
+    ListProtocols {
+        #[serde(default)]
+        runs_limit: Option<usize>,
+    },
+    /// Executes (or dry-runs) a named protocol recipe from Desktop TUI or CLI.
+    RunProtocol {
+        name: String,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
     },
 }
 
@@ -208,6 +260,10 @@ pub enum DaemonResponse {
         email_address: Option<String>,
         whatsapp_enabled: bool,
         ollama: OllamaHealth,
+        #[serde(default)]
+        has_cloud_key: bool,
+        #[serde(default)]
+        has_tavily_key: bool,
     },
     OllamaStatus(OllamaHealth),
     Reindexed(ReindexSummary),
@@ -216,6 +272,20 @@ pub enum DaemonResponse {
     DistilledAnswer(DistilledAnswerPayload),
     DeidentifiedQuery {
         public_query: String,
+    },
+    PlannedExecution {
+        plan: ExecutionPlan,
+        /// Exact pseudonymized placeholder prompt sent to cloud (or `"local"` on local fallback).
+        sanitized_prompt: String,
+    },
+    PlannerRoute {
+        /// Planner model slug expected to handle the next plan (e.g. `claude-opus-5-5-low`).
+        model: String,
+        /// Primary model being bypassed (set when routing to the fallback model).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_kind: Option<String>,
     },
     SearchResults {
         hits: Vec<DocumentHit>,
@@ -249,6 +319,16 @@ pub enum DaemonResponse {
     ChatThreadsList {
         threads_json: Vec<String>,
     },
+    RemoteAuditList {
+        entries: Vec<RemoteAuditRecord>,
+    },
+    ProtocolsList {
+        protocols: Vec<ProtocolSpec>,
+        runs: Vec<ProtocolRunRecord>,
+    },
+    ProtocolRunOutcome {
+        run: ProtocolRunRecord,
+    },
     PendingApprovals {
         entries: Vec<PendingApprovalEntry>,
     },
@@ -256,6 +336,33 @@ pub enum DaemonResponse {
     Error {
         message: String,
     },
+}
+
+impl DaemonRequest {
+    /// True only for side-effect-free read queries that are safe to retry on transient socket errors.
+    pub fn is_idempotent_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping
+                | Self::Status
+                | Self::WaitForUpdate { .. }
+                | Self::UnifiedQuery { .. }
+                | Self::SearchDocuments { .. }
+                | Self::ReadDocument { .. }
+                | Self::SearchMessages { .. }
+                | Self::ListContacts { .. }
+                | Self::GetThread { .. }
+                | Self::DistillPrivate { .. }
+                | Self::DeidentifyForWeb { .. }
+                | Self::PlanQuery { .. }
+                | Self::PlannerRoute { .. }
+                | Self::ListDrafts { .. }
+                | Self::ListPendingApprovals
+                | Self::ListChatThreads { .. }
+                | Self::ListRemoteAudit { .. }
+                | Self::ListProtocols { .. }
+        )
+    }
 }
 
 /// Verifies via kernel `SO_PEERCRED` that the connecting Unix-socket client runs
@@ -274,6 +381,7 @@ fn default_timeout_for(req: &DaemonRequest) -> Duration {
         DaemonRequest::WaitForUpdate { timeout_ms, .. } => {
             Duration::from_millis(timeout_ms.unwrap_or(25_000).min(65_000) + 5_000)
         }
+        DaemonRequest::PlanQuery { .. } => Duration::from_secs(75),
         DaemonRequest::Reindex { .. }
         | DaemonRequest::SyncEmail
         | DaemonRequest::DistillPrivate { .. } => Duration::from_secs(120),
@@ -311,6 +419,9 @@ pub async fn send_ipc_request_with_timeout(
         .map_err(|e| format!("IPC read failed: {e}"))?;
     if n == 0 {
         return Err("Daemon closed IPC connection".into());
+    }
+    if !resp_line.ends_with('\n') && resp_line.len() as u64 >= MAX_IPC_RESPONSE_BYTES {
+        return Err("IPC response exceeded maximum frame size (16 MiB)".into());
     }
     serde_json::from_str(&resp_line).map_err(|e| format!("Invalid IPC response: {e}"))
 }

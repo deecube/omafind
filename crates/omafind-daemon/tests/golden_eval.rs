@@ -326,3 +326,408 @@ async fn golden_eval_general_knowledge_and_multiturn_coreference() {
     assert_eq!(turn2.messages[0].connector, "email");
     assert!(turn2.messages[0].sender.contains("Alex Rivera"));
 }
+
+#[tokio::test]
+async fn golden_eval_recency_distractor_and_contraction_immunity() {
+    let (_dir, state) = build_golden_fixture();
+    {
+        let mut db = state.db.lock().unwrap();
+        db.upsert_messages_batch(&[
+            // 4 newer high-DF "Bank" distractors (newest at 1_800_000_999)
+            MessageInput {
+                id: "em_bank_1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:bank_1".into(),
+                sender: "ICICI Bank <alerts@icicibank.example>".into(),
+                recipients: vec![],
+                subject: "Loan Against Shares, just for you!".into(),
+                sent_at: 1_800_000_999,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Instant credit line contact information inside.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_bank_2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:bank_2".into(),
+                sender: "HDFC Bank <alerts@hdfcbank.example>".into(),
+                recipients: vec![],
+                subject: "Monthly Statement".into(),
+                sent_at: 1_800_000_800,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Statement available.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_bank_3".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:bank_3".into(),
+                sender: "Axis Bank <alerts@axisbank.example>".into(),
+                recipients: vec![],
+                subject: "Card Update".into(),
+                sent_at: 1_800_000_700,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Card update.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_bank_4".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:bank_4".into(),
+                sender: "State Bank <alerts@sbi.example>".into(),
+                recipients: vec![],
+                subject: "UPI Alert".into(),
+                sent_at: 1_800_000_600,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "UPI alert.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            // Older target sender (`kiran papv3`), MUST win rank #1 despite newer bank distractors!
+            MessageInput {
+                id: "em_kiran_1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:kiran_infusion".into(),
+                sender: "kiran papv3 <kiranpapv3@msdpap.example>".into(),
+                recipients: vec![],
+                subject: "Re: Infusion confirmation form".into(),
+                sent_at: 1_796_810_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Thank you for submitting the form. Call Helpline 1800-555-0144.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_kiran_2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:kiran_rx".into(),
+                sender: "kiran papv3 <kiranpapv3@msdpap.example>".into(),
+                recipients: vec![],
+                subject: "Re: Prescription".into(),
+                sent_at: 1_796_700_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Received prescription for cycle 4.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "em_kiran_3".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:kiran_keytruda".into(),
+                sender: "kiran papv3 <kiranpapv3@msdpap.example>".into(),
+                recipients: vec![],
+                subject: "Re: Keytruda Patient Assistance Program Enrollment".into(),
+                sent_at: 1_796_600_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Approved under KIRAN Keytruda PAP for patient Alex Jordan Rivera.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+    }
+    state.notify_update("add_kiran_and_banks");
+
+    for q in [
+        "Whats the latest email from KIRAN and Whats their contact information?",
+        "whats the latest kiran email?",
+        "check my latest Kiran email and verify the current patient assistance program contact",
+    ] {
+        let res = handle_unified_query(Arc::clone(&state), q.into(), 8)
+            .await
+            .unwrap();
+        assert!(!res.messages.is_empty(), "No messages returned for '{q}'");
+        assert!(
+            res.messages[0].sender.to_ascii_lowercase().contains("kiran"),
+            "Distractor hijacked rank #1 for '{q}': got {:?}",
+            res.messages[0].sender
+        );
+        assert!(
+            !res.messages
+                .iter()
+                .any(|m| m.sender.to_ascii_lowercase().contains("icici")),
+            "ICICI Bank distractor leaked into results for '{q}'"
+        );
+    }
+
+    // Generic workflow subjects (`Re: Infusion confirmation form`, `Re: Prescription`) must be
+    // cleaned while preserving the org brand & product (`Keytruda`) from the 3rd email!
+    let verify_q = "check my latest Kiran email and verify the current patient assistance program contact";
+    let res = handle_unified_query(Arc::clone(&state), verify_q.into(), 8)
+        .await
+        .unwrap();
+    let clues = build_web_deidentify_clues(&res.docs, &res.messages);
+    let public_q = handle_deidentify_for_web(&state, verify_q, &clues)
+        .await
+        .unwrap();
+    let pl = public_q.to_ascii_lowercase();
+    assert!(pl.contains("kiran"), "Missing brand kiran in: {public_q}");
+    assert!(
+        pl.contains("keytruda"),
+        "Missing product keytruda from deeper thread clue in: {public_q}"
+    );
+    assert!(
+        !pl.contains("infusion") && !pl.contains("prescription"),
+        "Workflow subject noise leaked into web query: {public_q}"
+    );
+    assert!(
+        !pl.contains("alex"),
+        "Personal PII name leaked into web query: {public_q}"
+    );
+}
+
+#[tokio::test]
+async fn golden_eval_self_chat_recall_via_myself_alias() {
+    let (_dir, state) = build_golden_fixture();
+    {
+        let mut db = state.db.lock().unwrap();
+        db.upsert_messages_batch(&[MessageInput {
+            id: "wa_self_1".into(),
+            connector: "whatsapp".into(),
+            chat_or_folder: "Me (Self)".into(),
+            thread_id: "wa:self".into(),
+            sender: "Me (Self)".into(),
+            recipients: vec![],
+            subject: "".into(),
+            sent_at: 1_796_900_000,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Remember to benchmark Qwen 3B context cache".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .unwrap();
+    }
+    state.notify_update("add_self_chat");
+
+    for q in [
+        "what message did I send to myself earlier?",
+        "latest whatsapp to myself",
+    ] {
+        let res = handle_unified_query(Arc::clone(&state), q.into(), 8)
+            .await
+            .unwrap();
+        assert!(!res.messages.is_empty(), "Self-chat missed for '{q}'");
+        assert_eq!(res.messages[0].chat_or_folder, "Me (Self)");
+        assert!(res.messages[0].snippet.contains("benchmark Qwen 3B"));
+    }
+}
+
+#[tokio::test]
+async fn golden_eval_remote_audit_log_lifecycle_and_secret_redaction() {
+    use omafind_core::db::{RemoteAuditRecord, RemoteAuditUpdate};
+
+    let (_dir, state) = build_golden_fixture();
+    {
+        let db = state.db.lock().unwrap();
+        let rec = RemoteAuditRecord {
+            id: "aud-eval-1".into(),
+            wa_message_id: "wa-msg-99".into(),
+            verb: "/sh".into(),
+            command_text: "/sh export TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwx && uptime".into(),
+            status: "awaiting_confirm".into(),
+            challenge_code: Some("7X4M".into()),
+            confirm_msg_id: None,
+            job_id: None,
+            conversation_id: None,
+            trace_steps: vec!["Awaiting /ok 7X4M".into()],
+            response_text: "Reply /ok 7X4M to run.".into(),
+            created_at: 1_796_950_000,
+            updated_at: 1_796_950_000,
+            elapsed_ms: None,
+        };
+        db.upsert_remote_audit(&rec).unwrap();
+        db.update_remote_audit_state(
+            "aud-eval-1",
+            &RemoteAuditUpdate {
+                status: "completed",
+                trace_note: Some("Job j-42 exited 0"),
+                confirm_msg_id: Some("wa-confirm-100"),
+                job_id: Some("j-42"),
+                response_text: Some(
+                    "up 3 days, load average: 0.12 (key sk-ant-api03-secretvalue1234567890)",
+                ),
+                elapsed_ms: Some(850),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    let reader = state.db_reader.lock().unwrap();
+    let entries = reader.list_remote_audit(10, Some("completed")).unwrap();
+    assert_eq!(entries.len(), 1);
+    let e = &entries[0];
+    assert_eq!(e.verb, "/sh");
+    assert_eq!(e.challenge_code.as_deref(), Some("7X4M"));
+    assert_eq!(e.confirm_msg_id.as_deref(), Some("wa-confirm-100"));
+    assert_eq!(e.job_id.as_deref(), Some("j-42"));
+    assert_eq!(e.trace_steps.len(), 2);
+    assert_eq!(e.elapsed_ms, Some(850));
+    assert!(
+        !e.command_text.contains("ghp_123456"),
+        "GitHub token was not redacted in audit log!"
+    );
+    assert!(
+        !e.response_text.contains("sk-ant-api03-secretvalue"),
+        "API key was not redacted in audit response!"
+    );
+}
+
+#[tokio::test]
+async fn golden_eval_paper_excludes_build_logs_strips_fts_brackets_and_pins_followup() {
+    let (dir, state) = build_golden_fixture();
+    let paper_dir = dir.path().join("Projects/demo-app/docs/paper");
+    let distractor_dir = dir.path().join("Projects/epistemic-os");
+    fs::create_dir_all(&paper_dir).unwrap();
+
+    // 1. Write a noisy LaTeX `.log` build artifact alongside the authored `.tex` paper and distractors.
+    fs::write(
+        paper_dir.join("lattice_architecture_paper.log"),
+        "This is pdfTeX, Version 3.141592653\n\
+         (./lattice_architecture_paper.tex lattice architecture paper Overfull \\hbox)\n"
+            .repeat(40),
+    )
+    .unwrap();
+    let tex_path = paper_dir.join("lattice_architecture_paper.tex");
+    let middle_filler = "Section 2 details transaction cost economics and governed Alloy semantic compilation across multi-engine deployments.\n".repeat(26);
+    fs::write(
+        &tex_path,
+        format!(
+            "\\title{{Composable, Semantic-Driven BI with Lattice}}\n\
+             \\author{{Debdeep Dey \\and Rajkiran Kokatnur}}\n\
+             \\begin{{abstract}}\n\
+             Enterprise business intelligence in regulated banks faces an economic and architectural impasse. \
+             Firms invest heavily in governed semantic modeling with FINOS Legend and Alloy lakehouse storage. \
+             Generative AI has broken that equilibrium by collapsing upfront dashboard build costs toward zero. \
+             Analysts now prompt language models to build standalone views in minutes while the firm absorbs governance risk. \
+             This paper presents the economic case, design philosophy, and technical architecture of Lattice.\n\
+             \\end{{abstract}}\n\n\
+             {middle_filler}\n\
+             \\section{{Product and Technical Philosophy}}\n\
+             Engineering discussions often reduce the UNIX philosophy to three slogans: do one thing well, use pipes, stay minimal. \
+             The underlying systems canon—spanning McIlroy, Pike, Gancarz, and Raymond—shapes Lattice's day-to-day product mechanics in five concrete ways.\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("Projects/demo-app/PRODUCT_DESIGN_PHILOSOPHY.md"),
+        "# Lattice + ENTITLE // IAM — Product & Systems Design Philosophy\n\
+         Most engineering write-ups reduce UNIX to modularity + pipes + minimalism.\n",
+    )
+    .unwrap();
+    fs::write(
+        distractor_dir.join("Generate table of contents.md"),
+        "# Generate table of contents\nExtract the actual text contents from chapters and sections.\n",
+    )
+    .unwrap();
+
+    full_scan(&state).unwrap();
+
+    // Turn 1: `"can you get me the top 5 sentences from the lattice architecture paper?"`
+    let q1 = "can you get me the top 5 sentences from the lattice architecture paper?";
+    assert!(
+        try_zero_llm_lookup(q1, &[], &[], false).is_none(),
+        "Sentence extraction must NEVER short-circuit to zero-LLM file listing!"
+    );
+    let res1 = handle_unified_query(Arc::clone(&state), q1.into(), 8)
+        .await
+        .unwrap();
+    assert!(!res1.docs.is_empty());
+    assert!(
+        res1.docs
+            .iter()
+            .all(|d| !d.path.ends_with(".log")),
+        "Compiler/runtime `.log` files must never pollute document search results: {:?}",
+        res1.docs.iter().map(|d| &d.path).collect::<Vec<_>>()
+    );
+    let top_doc = &res1.docs[0];
+    assert!(
+        top_doc.path.ends_with("lattice_architecture_paper.tex"),
+        "Expected authored lattice_architecture_paper at #1, got {}",
+        top_doc.path
+    );
+    assert!(
+        !top_doc.snippet.contains("[Lattice]") && !top_doc.snippet.contains("[paper]"),
+        "FTS highlight brackets leaked into snippet: {}",
+        top_doc.snippet
+    );
+    assert!(
+        top_doc
+            .snippet
+            .contains("Enterprise business intelligence in regulated banks faces an economic"),
+        "Full centered chunk prose (not a 36-token truncation) must be preserved in snippet: {}",
+        top_doc.snippet
+    );
+
+    // Turn 2A: Swipe-reply `"I want the text from the actual contents of the paper"`
+    let mut mem = ConversationMemory::default();
+    mem.record_entities(&res1.docs, &res1.messages, None);
+    mem.record_turn(q1, "Initial summary");
+
+    let q2a = "I want the text from the actual contents of the paper";
+    let followup_a = mem.resolve_followup(q2a, true);
+    assert_eq!(
+        followup_a.pinned_doc_path.as_deref(),
+        Some(top_doc.path.as_str()),
+        "Turn 2A `'the paper'` must pin Turn 1's active paper instead of running a noisy global search!"
+    );
+
+    // Turn 2B: Exact WhatsApp swipe-reply `"Can you get me the section where the product philosophy is mentioned?"`
+    // Must pin `lattice_architecture_paper.tex` (NOT `PRODUCT_DESIGN_PHILOSOPHY.md`), never trigger
+    // unrequested web search, and rank the dedicated `\section{Product and Technical Philosophy}` chunk #1!
+    let q2b = "Can you get me the section where the product philosophy is mentioned?";
+    let decision_b = omafind_core::dialogue::resolve_structural_fallback(q2b, &mem, true);
+    assert_eq!(
+        decision_b.pinned_doc_path.as_deref(),
+        Some(top_doc.path.as_str())
+    );
+    assert_eq!(decision_b.search_keywords, "product philosophy");
+    assert!(!decision_b.needs_web);
+    assert_eq!(
+        omafind_core::ai::classify_privacy_route(q2b, Sensitivity::PrivateLocal, true, true),
+        omafind_core::ai::PrivacyRoute::LocalOllama,
+        "Local section inquiry must NEVER trigger unrequested HybridSplit Tavily web search!"
+    );
+
+    let fake_vec = vec![0.25_f32; 8];
+    let section_hits = state
+        .db_reader
+        .lock()
+        .unwrap()
+        .search_documents_hybrid(
+            &decision_b.search_keywords,
+            Some(&fake_vec),
+            decision_b.pinned_doc_path.as_deref(),
+            None,
+            true,
+            4,
+        )
+        .unwrap();
+    assert!(
+        !section_hits.is_empty(),
+        "In-document chunk search returned 0 sections"
+    );
+    assert!(
+        section_hits[0].start_line > 1,
+        "Expected interior section chunk (> L1), got L{}",
+        section_hits[0].start_line
+    );
+    assert!(
+        section_hits[0]
+            .snippet
+            .contains("Product and Technical Philosophy")
+            && section_hits[0].snippet.contains("five concrete ways"),
+        "Expected dedicated Product and Technical Philosophy section at #1, got: {}",
+        section_hits[0].snippet
+    );
+}

@@ -23,7 +23,9 @@ jobs:
           cp -a README.md LICENSE PKGBUILD Cargo.toml Cargo.lock crates docs bin install.sh uninstall.sh integration stage/
           cp -f target/release/omafind-cli stage/bin/omafind-cli
           cp -f target/release/omafind-d stage/bin/omafind-d
+          chmod +x stage/bin/omafind stage/bin/omafind-cli stage/bin/omafind-d stage/install.sh stage/uninstall.sh
           tar -C stage -czf "artifacts/omafind-${GITHUB_REF_NAME}.tar.gz" .
+          (cd artifacts && sha256sum "omafind-${GITHUB_REF_NAME}.tar.gz" > SHA256SUMS)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

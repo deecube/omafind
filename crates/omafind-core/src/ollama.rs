@@ -1,8 +1,11 @@
 //! Local Ollama HTTP client (`/api/tags`, `/api/embed`, `/api/chat` sync & streaming).
 
+use crate::util::LineByteBuffer;
 use crate::vector::normalize_l2;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -82,8 +85,17 @@ struct ChatResponse {
 }
 
 #[derive(Deserialize)]
+struct ShowResponse {
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct ChatMsg {
     content: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    thinking: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OllamaToolCall>,
 }
@@ -106,19 +118,79 @@ struct OllamaToolFn {
 pub struct OllamaClient {
     base_url: String,
     http: Client,
+    thinking: bool,
+}
+
+fn shared_thinking_cache() -> &'static RwLock<HashMap<(String, String), bool>> {
+    static CACHE: OnceLock<RwLock<HashMap<(String, String), bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn shared_ollama_http() -> Result<Client, String> {
+    static POOL: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = POOL.get() {
+        return Ok(c.clone());
+    }
+    let built = Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(240))
+        .build()
+        .map_err(|e| format!("Failed creating Ollama HTTP client: {e}"))?;
+    let _ = POOL.set(built.clone());
+    Ok(built)
 }
 
 impl OllamaClient {
     pub fn new(base_url: &str) -> Result<Self, String> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(240))
-            .build()
-            .map_err(|e| format!("Failed creating Ollama HTTP client: {e}"))?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            http,
+            http: shared_ollama_http()?,
+            thinking: false,
         })
+    }
+
+    /// Configures whether thinking-capable models should emit reasoning chains on streaming chat.
+    /// Defaults to `false` (fast, direct answers on CPU-bound hardware). Structured JSON and
+    /// tool-routing steps always suppress thinking regardless of this setting.
+    pub fn with_thinking(mut self, enabled: bool) -> Self {
+        self.thinking = enabled;
+        self
+    }
+
+    /// Queries `/api/show` (cached per `(base_url, model)`) to determine whether `model`
+    /// advertises Ollama's native `"thinking"` capability. Only caches successful HTTP 200
+    /// responses so transient offline states never poison the cache.
+    pub async fn supports_thinking(&self, model: &str) -> bool {
+        let key = (self.base_url.clone(), model.to_string());
+        if let Ok(guard) = shared_thinking_cache().read() {
+            if let Some(&cached) = guard.get(&key) {
+                return cached;
+            }
+        }
+        let Ok(resp) = self
+            .http
+            .post(format!("{}/api/show", self.base_url))
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(parsed) = resp.json::<ShowResponse>().await else {
+            return false;
+        };
+        let has_thinking = parsed
+            .capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("thinking"));
+        if let Ok(mut guard) = shared_thinking_cache().write() {
+            guard.insert(key, has_thinking);
+        }
+        has_thinking
     }
 
     pub async fn health_check(
@@ -216,7 +288,7 @@ impl OllamaClient {
         let _ = self
             .http
             .post(format!("{}/api/chat", self.base_url))
-            .timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
             .json(&serde_json::json!({
                 "model": model,
                 "messages": [],
@@ -283,25 +355,44 @@ impl OllamaClient {
         user: &str,
         schema: &serde_json::Value,
     ) -> Result<String, String> {
+        self.chat_json_schema_with_opts(model, system, user, schema, 1536, 120)
+            .await
+    }
+
+    /// Schema-constrained JSON `/api/chat` call with explicit context window and output token budget.
+    pub async fn chat_json_schema_with_opts(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        schema: &serde_json::Value,
+        num_ctx: usize,
+        num_predict: usize,
+    ) -> Result<String, String> {
+        let timeout_secs = if num_predict > 200 { 45 } else { 20 };
+        let mut payload = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "keep_alive": "15m",
+            "format": schema,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": num_ctx,
+                "num_predict": num_predict
+            },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        });
+        if self.supports_thinking(model).await {
+            payload["think"] = serde_json::Value::Bool(false);
+        }
         let res = self
             .http
             .post(format!("{}/api/chat", self.base_url))
-            .timeout(Duration::from_secs(20))
-            .json(&serde_json::json!({
-                "model": model,
-                "stream": false,
-                "keep_alive": "15m",
-                "format": schema,
-                "options": {
-                    "temperature": 0.0,
-                    "num_ctx": 1536,
-                    "num_predict": 120
-                },
-                "messages": [
-                    { "role": "system", "content": system },
-                    { "role": "user", "content": user }
-                ]
-            }))
+            .timeout(Duration::from_secs(timeout_secs))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| format!("Ollama schema chat error: {e}"))?;
@@ -319,29 +410,33 @@ impl OllamaClient {
         parsed
             .message
             .and_then(|m| m.content)
-            .map(|s| s.trim().to_string())
+            .map(|s| strip_think_blocks(&s))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Ollama returned an empty schema response".to_string())
     }
 
     pub async fn chat_once(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        let mut payload = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "keep_alive": "15m",
+            "options": {
+                "temperature": 0.2,
+                "num_ctx": 3072,
+                "num_predict": 384
+            },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        });
+        if self.supports_thinking(model).await {
+            payload["think"] = serde_json::Value::Bool(false);
+        }
         let res = self
             .http
             .post(format!("{}/api/chat", self.base_url))
-            .json(&serde_json::json!({
-                "model": model,
-                "stream": false,
-                "keep_alive": "15m",
-                "options": {
-                    "temperature": 0.2,
-                    "num_ctx": 3072,
-                    "num_predict": 384
-                },
-                "messages": [
-                    { "role": "system", "content": system },
-                    { "role": "user", "content": user }
-                ]
-            }))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| format!("Ollama chat error: {e}"))?;
@@ -359,7 +454,7 @@ impl OllamaClient {
         parsed
             .message
             .and_then(|m| m.content)
-            .map(|s| s.trim().to_string())
+            .map(|s| strip_think_blocks(&s))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Ollama returned an empty response".to_string())
     }
@@ -386,6 +481,9 @@ impl OllamaClient {
         if !tools.is_empty() {
             payload["tools"] = serde_json::Value::Array(tools.to_vec());
         }
+        if self.supports_thinking(model).await {
+            payload["think"] = serde_json::Value::Bool(false);
+        }
 
         let res = self
             .http
@@ -408,7 +506,7 @@ impl OllamaClient {
         let Some(msg) = parsed.message else {
             return Err("Ollama returned an empty message".into());
         };
-        let content = msg.content.unwrap_or_default();
+        let content = strip_think_blocks(&msg.content.unwrap_or_default());
         if !msg.tool_calls.is_empty() {
             let calls = msg
                 .tool_calls
@@ -433,7 +531,7 @@ impl OllamaClient {
                 calls,
             });
         }
-        Ok(ToolChatStep::FinalAnswer(content.trim().to_string()))
+        Ok(ToolChatStep::FinalAnswer(content))
     }
 
     /// Streams NDJSON tokens from `/api/chat` using arbitrary JSON message objects
@@ -447,20 +545,27 @@ impl OllamaClient {
     where
         F: FnMut(&str),
     {
+        let model_thinks = self.supports_thinking(model).await;
+        let enable_think = model_thinks && self.thinking;
+        let num_predict = if enable_think { 2048 } else { 512 };
+        let mut payload = serde_json::json!({
+            "model": model,
+            "stream": true,
+            "keep_alive": "15m",
+            "options": {
+                "temperature": 0.2,
+                "num_ctx": 3072,
+                "num_predict": num_predict
+            },
+            "messages": messages,
+        });
+        if model_thinks {
+            payload["think"] = serde_json::Value::Bool(enable_think);
+        }
         let mut res = self
             .http
             .post(format!("{}/api/chat", self.base_url))
-            .json(&serde_json::json!({
-                "model": model,
-                "stream": true,
-                "keep_alive": "15m",
-                "options": {
-                    "temperature": 0.2,
-                    "num_ctx": 3072,
-                    "num_predict": 512
-                },
-                "messages": messages,
-            }))
+            .json(&payload)
             .send()
             .await
             .map_err(|e| format!("Ollama chat stream error: {e}"))?;
@@ -471,32 +576,65 @@ impl OllamaClient {
             return Err(format!("Ollama chat failed ({code}): {body}"));
         }
 
-        let mut buf = String::new();
+        let mut framer = LineByteBuffer::new();
+        let mut filter = ThinkTagFilter::default();
         let mut full = String::new();
+        let mut finished = false;
         while let Some(bytes) = res
             .chunk()
             .await
             .map_err(|e| format!("Ollama stream read error: {e}"))?
         {
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
-                if line.is_empty() {
-                    continue;
+            framer.push_chunk(&bytes, |raw_line| {
+                if finished {
+                    return;
                 }
-                if let Ok(frame) = serde_json::from_str::<ChatResponse>(&line) {
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    return;
+                }
+                if let Ok(frame) = serde_json::from_str::<ChatResponse>(line) {
                     if let Some(tok) = frame.message.and_then(|m| m.content) {
                         if !tok.is_empty() {
-                            on_chunk(&tok);
-                            full.push_str(&tok);
+                            let clean = filter.push(&tok);
+                            if !clean.is_empty() {
+                                on_chunk(&clean);
+                                full.push_str(&clean);
+                            }
                         }
                     }
                     if frame.done {
-                        return Ok(full);
+                        finished = true;
+                    }
+                }
+            });
+            if finished {
+                let tail = filter.finish();
+                if !tail.is_empty() {
+                    on_chunk(&tail);
+                    full.push_str(&tail);
+                }
+                return Ok(full);
+            }
+        }
+        framer.finish(|raw_line| {
+            let line = raw_line.trim();
+            if let Ok(frame) = serde_json::from_str::<ChatResponse>(line) {
+                if let Some(tok) = frame.message.and_then(|m| m.content) {
+                    if !tok.is_empty() {
+                        let clean = filter.push(&tok);
+                        if !clean.is_empty() {
+                            on_chunk(&clean);
+                            full.push_str(&clean);
+                        }
                     }
                 }
             }
+        });
+        let tail = filter.finish();
+        if !tail.is_empty() {
+            on_chunk(&tail);
+            full.push_str(&tail);
         }
         Ok(full)
     }
@@ -518,6 +656,113 @@ impl OllamaClient {
             .collect();
         self.chat_stream_raw(model, &raw, on_chunk).await
     }
+}
+
+/// Strips any leaked `<think>...</think>` blocks defensively from non-streaming output.
+fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            rest = &after_open[end + "</think>".len()..];
+        } else {
+            // Unclosed thinking block — drop the incomplete scratchpad.
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Zero-overhead streaming filter that suppresses leaked `<think>...</think>` tags if a model
+/// ever emits them inside `message.content`, while passing ordinary tokens through immediately.
+#[derive(Default)]
+struct ThinkTagFilter {
+    in_think: bool,
+    pending: String,
+    trimmed_leading: bool,
+}
+
+impl ThinkTagFilter {
+    fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+        loop {
+            if self.in_think {
+                if let Some(end) = self.pending.find("</think>") {
+                    self.pending.drain(..end + "</think>".len());
+                    self.in_think = false;
+                    self.trimmed_leading = false;
+                    continue;
+                }
+                // Keep only the last 7 bytes in case `</think>` spans two chunks.
+                if self.pending.len() > 7 {
+                    let keep_from = floor_char_boundary(&self.pending, self.pending.len() - 7);
+                    self.pending.drain(..keep_from);
+                }
+                break;
+            } else {
+                if let Some(start) = self.pending.find("<think>") {
+                    out.push_str(&self.pending[..start]);
+                    self.pending.drain(..start + "<think>".len());
+                    self.in_think = true;
+                    continue;
+                }
+                // Hold back only a trailing partial prefix of `<think>`.
+                let hold = trailing_tag_prefix_len(&self.pending, "<think>");
+                let emit_len = self.pending.len() - hold;
+                if emit_len > 0 {
+                    out.push_str(&self.pending[..emit_len]);
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            }
+        }
+        if !self.trimmed_leading && !out.is_empty() {
+            let trimmed = out.trim_start_matches(['\n', '\r']);
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            self.trimmed_leading = true;
+            return trimmed.to_string();
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.in_think {
+            self.pending.clear();
+            return String::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        if !self.trimmed_leading {
+            tail.trim_start_matches(['\n', '\r']).to_string()
+        } else {
+            tail
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let max_check = (tag.len() - 1).min(s.len());
+    for len in (1..=max_check).rev() {
+        let start = s.len() - len;
+        if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
+            return len;
+        }
+    }
+    0
 }
 
 fn model_present(available: &[String], target: &str) -> bool {
@@ -543,5 +788,35 @@ mod tests {
         assert!(model_present(&models, "qwen2.5:latest"));
         assert!(!model_present(&models, "qwen2.5:7b"));
         assert!(!model_present(&models, "qwen2.5:3b"));
+    }
+
+    #[test]
+    fn strip_think_blocks_removes_closed_and_unclosed_blocks() {
+        assert_eq!(
+            strip_think_blocks("<think>hidden plan</think>\n\nFinal answer."),
+            "Final answer."
+        );
+        assert_eq!(
+            strip_think_blocks("Prefix <think>a</think> middle <think>b"),
+            "Prefix  middle"
+        );
+        assert_eq!(strip_think_blocks("Plain answer"), "Plain answer");
+    }
+
+    #[test]
+    fn streaming_think_filter_handles_split_tags_and_passthrough() {
+        let mut f = ThinkTagFilter::default();
+        let chunks = ["<th", "ink>reasoning ", "steps</th", "ink>\n\nHello ", "world!"];
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&f.push(c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Hello world!");
+
+        let mut plain = ThinkTagFilter::default();
+        assert_eq!(plain.push("Normal "), "Normal ");
+        assert_eq!(plain.push("stream"), "stream");
+        assert_eq!(plain.finish(), "");
     }
 }

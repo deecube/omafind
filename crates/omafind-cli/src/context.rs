@@ -486,17 +486,13 @@ fn is_readable_doc_path(path: &Path, home: &Path) -> bool {
         return false;
     }
     let path_str = path.to_string_lossy();
-    if path_str.contains("/.cache/")
+    !(path_str.contains("/.cache/")
         || path_str.contains("/.local/share/")
         || path_str.contains("/.local/state/")
         || path_str.contains("/.mozilla/")
         || path_str.contains("/.config/google-chrome/")
         || path_str.contains("/.config/chromium/")
-        || path_str.contains("/.config/BraveSoftware/")
-    {
-        return false;
-    }
-    true
+        || path_str.contains("/.config/BraveSoftware/"))
 }
 
 /// Layer 2 exact document inspection: checks `/proc/<pid>/fd` (for PDF viewers like `zathura`,
@@ -726,13 +722,22 @@ fn capture_window_ocr(
     run_tuned_tesseract(&png_bytes).map(|t| (t, "grim_ocr"))
 }
 
+fn client_is_omafind_overlay(c: &Value) -> bool {
+    let cls = c
+        .get("class")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let init_cls = c
+        .get("initialClass")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    is_overlay_class(&cls) || is_overlay_class(&init_cls)
+}
+
 fn find_omafind_overlay(clients: &[Value], visible_ws_ids: &HashSet<i64>) -> Option<(String, i64)> {
     clients.iter().find_map(|c| {
-        let c_cls = c
-            .get("class")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
         let ws_id = c
             .pointer("/workspace/id")
             .and_then(Value::as_i64)
@@ -741,7 +746,7 @@ fn find_omafind_overlay(clients: &[Value], visible_ws_ids: &HashSet<i64>) -> Opt
         let hidden = c.get("hidden").and_then(Value::as_bool).unwrap_or(false);
         if mapped
             && !hidden
-            && c_cls.contains("omafind")
+            && client_is_omafind_overlay(c)
             && ws_id > 0
             && (visible_ws_ids.is_empty() || visible_ws_ids.contains(&ws_id))
         {
@@ -753,6 +758,9 @@ fn find_omafind_overlay(clients: &[Value], visible_ws_ids: &HashSet<i64>) -> Opt
     })
 }
 
+/// Captures only the active primary selection (`wl-paste -p`), intentionally never reading the
+/// general system clipboard (`wl-paste`) so previously copied passwords or secrets are never
+/// silently attached to `/screen`, `ask --screen`, or MCP screen context payloads.
 fn read_selection_and_clipboard() -> (Option<String>, Option<String>) {
     let selection = {
         let s = run_text_cmd_timeout(
@@ -769,27 +777,7 @@ fn read_selection_and_clipboard() -> (Option<String>, Option<String>) {
         }
     };
 
-    let clipboard = {
-        let c = run_text_cmd_timeout(
-            "wl-paste",
-            &["--type", "text/plain", "--no-newline"],
-            Duration::from_millis(600),
-        )
-        .trim()
-        .to_string();
-        if c.is_empty() {
-            None
-        } else {
-            let clean: String = redact_secrets(&c).chars().take(2000).collect();
-            if selection.as_deref() == Some(clean.as_str()) {
-                None
-            } else {
-                Some(clean)
-            }
-        }
-    };
-
-    (selection, clipboard)
+    (selection, None)
 }
 
 /// Layer 4: Interactive region drag-select (`slurp` + `grim` -> tuned `tesseract`).
@@ -1007,18 +995,13 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
         .filter(|c| {
             let mapped = c.get("mapped").and_then(Value::as_bool).unwrap_or(false);
             let hidden = c.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-            let cls_lower = c
-                .get("class")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
             let ws_name = c
                 .pointer("/workspace/name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
             mapped
                 && !hidden
-                && !is_overlay_class(&cls_lower)
+                && !client_is_omafind_overlay(c)
                 && (visible_ws_names.is_empty() || visible_ws_names.contains(ws_name))
         })
         .collect();
@@ -1044,14 +1027,7 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
         active_win
             .as_ref()
             .filter(|w| w.get("address").and_then(Value::as_str).is_some())
-            .filter(|w| {
-                let cls = w
-                    .get("class")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                !is_overlay_class(&cls)
-            })
+            .filter(|w| !client_is_omafind_overlay(w))
             .or_else(|| visible_clients.first().copied())
     } else {
         visible_clients.first().copied()

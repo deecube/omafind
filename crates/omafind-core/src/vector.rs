@@ -29,6 +29,20 @@ pub fn decode_f32_blob(blob: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Zero-allocation cosine similarity directly over a little-endian `f32` SQLite `BLOB`.
+/// Assumes both `a` and the stored blob are L2-normalized.
+pub fn cosine_similarity_le_blob(a: &[f32], blob: &[u8]) -> f32 {
+    if a.is_empty() || blob.len() != a.len() * 4 {
+        return 0.0;
+    }
+    let chunks = blob.as_chunks::<4>().0;
+    let mut sum = 0.0f32;
+    for (&x, &raw) in a.iter().zip(chunks.iter()) {
+        sum += x * f32::from_le_bytes(raw);
+    }
+    sum
+}
+
 /// Assumes L2-normalized vectors for fast dot-product cosine similarity.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
@@ -71,6 +85,7 @@ mod tests {
         let decoded = decode_f32_blob(&blob);
         assert_eq!(decoded.len(), 3);
         assert!((cosine_similarity(&decoded, &v2) - 1.0).abs() < 1e-5);
+        assert!((cosine_similarity_le_blob(&v2, &blob) - 1.0).abs() < 1e-5);
     }
 
     #[test]

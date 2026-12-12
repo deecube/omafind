@@ -83,11 +83,12 @@ fn extract_thread_id(
         }
     }
     if let Some(msg_id) = msg.message_id() {
-        let norm = normalize_subject_for_thread(subject);
-        if norm.is_empty() {
-            return msg_id.trim().to_string();
+        let trimmed = msg_id.trim();
+        if !trimmed.is_empty() {
+            // Root emails use their own RFC 5322 Message-ID so future replies referencing
+            // `References: <root_id>` / `In-Reply-To: <root_id>` join the exact same thread!
+            return trimmed.to_string();
         }
-        return format!("subj:{norm}");
     }
     let norm = normalize_subject_for_thread(subject);
     if !norm.is_empty() {
@@ -124,8 +125,12 @@ pub(crate) fn parse_raw_email(
         .unwrap_or_else(unix_secs);
     let thread_id = extract_thread_id(&parsed, &subject, folder, uid);
 
-    let body_text = if let Some(txt) = parsed.body_text(0) {
-        normalize_whitespace(txt.as_ref())
+    let body_text = if let Some(txt) = parsed
+        .body_text(0)
+        .map(|c| normalize_whitespace(c.as_ref()))
+        .filter(|s| !s.trim().is_empty())
+    {
+        txt
     } else if let Some(html) = parsed.body_html(0) {
         html_to_text(html.as_ref())
     } else {

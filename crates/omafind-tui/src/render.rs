@@ -2,8 +2,11 @@
 //! palette (`ThemePalette`), open-sided hairline chrome, auto-expanding Live Recall Drawer,
 //! and structured inline Email Draft Cards.
 
+use omafind_core::sources::{SourceKind, SourceRef};
+use crate::clipboard::{is_cell_selected, ScreenSnapshot};
 use crate::state::{
     AppState, ChatTurn, LayoutRegions, PreviewContent, ResultItem, ScopeTab, UiMode,
+    CONTACTS_FILTER_TABS,
 };
 use crate::theme::ThemePalette;
 use omafind_core::util::format_unix_local;
@@ -11,28 +14,67 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap,
 };
 use ratatui::Frame;
 
 pub fn draw_ui(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
-    app.last_layout = LayoutRegions::default();
+    app.last_layout = LayoutRegions {
+        full_screen: area,
+        ..LayoutRegions::default()
+    };
     match app.mode {
         UiMode::Chat => draw_chat_layout(frame, app, area),
         UiMode::Search => draw_search_layout(frame, app, area),
         UiMode::History => draw_history_layout(frame, app, area),
+        UiMode::Audit => draw_audit_layout(frame, app, area),
+        UiMode::Contacts => draw_contacts_layout(frame, app, area),
+        UiMode::Protocols => draw_protocols_layout(frame, app, area),
     }
 
     if app.show_observability {
         draw_observability_modal(frame, app, area);
+    }
+
+    // Snapshot clean frame characters BEFORE applying selection highlight so drag/double-click
+    // copy always extracts exact unstyled text from any split pane, chat turn, or modal.
+    app.last_frame_snapshot = ScreenSnapshot::from_buffer(frame.buffer_mut());
+    if let Some(sel) = app.selection.filter(|s| s.has_span) {
+        apply_selection_highlight(frame.buffer_mut(), sel, &app.theme);
+    }
+}
+
+fn apply_selection_highlight(
+    buf: &mut ratatui::buffer::Buffer,
+    sel: crate::state::TextSelection,
+    t: &ThemePalette,
+) {
+    let max_x = sel
+        .bounds
+        .x
+        .saturating_add(sel.bounds.width)
+        .min(buf.area.x.saturating_add(buf.area.width));
+    let max_y = sel
+        .bounds
+        .y
+        .saturating_add(sel.bounds.height)
+        .min(buf.area.y.saturating_add(buf.area.height));
+    for y in sel.bounds.y..max_y {
+        for x in sel.bounds.x..max_x {
+            if is_cell_selected(x, y, sel.anchor, sel.cursor, sel.bounds) {
+                let cell = &mut buf[(x, y)];
+                cell.set_bg(t.accent);
+                cell.set_fg(t.bg);
+            }
+        }
     }
 }
 
 fn draw_chat_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let slash_matches = app.matching_slash_commands();
     let slash_height = if !slash_matches.is_empty() {
-        (slash_matches.len().min(7) + 2) as u16
+        (slash_matches.len().min(8) + 2) as u16
     } else {
         0
     };
@@ -80,6 +122,7 @@ fn draw_chat_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     } else if recall_peek {
         draw_live_recall_peek(frame, app, outer[4]);
     }
+    app.last_layout.prompt = outer[5];
     draw_prompt_bar(frame, app, outer[5]);
     draw_footer(frame, app, outer[6]);
 }
@@ -100,6 +143,7 @@ fn draw_search_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
 
     draw_top_bar(frame, app, outer[1]);
     draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
     draw_prompt_bar(frame, app, outer[3]);
     draw_main_split(frame, app, outer[4]);
     draw_footer(frame, app, outer[5]);
@@ -121,8 +165,75 @@ fn draw_history_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
 
     draw_top_bar(frame, app, outer[1]);
     draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
     draw_prompt_bar(frame, app, outer[3]);
     draw_history_split(frame, app, outer[4]);
+    draw_footer(frame, app, outer[5]);
+}
+
+fn draw_audit_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Top breathing space
+            Constraint::Length(1), // Top header bar with status filter pills
+            Constraint::Length(1), // Inset hairline
+            Constraint::Length(3), // Filter bar
+            Constraint::Min(6),    // Split: WhatsApp triggers | execution trace & response
+            Constraint::Length(1), // Footer
+            Constraint::Length(1), // Bottom breathing space
+        ])
+        .split(area);
+
+    draw_top_bar(frame, app, outer[1]);
+    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
+    draw_prompt_bar(frame, app, outer[3]);
+    draw_audit_split(frame, app, outer[4]);
+    draw_footer(frame, app, outer[5]);
+}
+
+fn draw_contacts_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Top breathing space
+            Constraint::Length(1), // Top header bar with channel filter pills
+            Constraint::Length(1), // Inset hairline
+            Constraint::Length(3), // Filter bar
+            Constraint::Min(6),    // Split: contacts list | contact card & recent messages
+            Constraint::Length(1), // Footer
+            Constraint::Length(1), // Bottom breathing space
+        ])
+        .split(area);
+
+    draw_top_bar(frame, app, outer[1]);
+    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
+    draw_prompt_bar(frame, app, outer[3]);
+    draw_contacts_split(frame, app, outer[4]);
+    draw_footer(frame, app, outer[5]);
+}
+
+fn draw_protocols_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Top breathing space
+            Constraint::Length(1), // Top header bar
+            Constraint::Length(1), // Inset hairline
+            Constraint::Length(3), // Filter / new-protocol bar
+            Constraint::Min(6),    // Split: recipes list | steps + TOML inspector
+            Constraint::Length(1), // Footer
+            Constraint::Length(1), // Bottom breathing space
+        ])
+        .split(area);
+
+    draw_top_bar(frame, app, outer[1]);
+    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
+    draw_prompt_bar(frame, app, outer[3]);
+    draw_protocols_split(frame, app, outer[4]);
     draw_footer(frame, app, outer[5]);
 }
 
@@ -150,17 +261,25 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             "✦ omafind",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  ·  ", Style::default().fg(t.border_muted)),
     ];
 
     match app.mode {
         UiMode::Chat => {
-            left_spans.push(Span::styled(
-                "Chat",
-                Style::default()
-                    .fg(t.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            if !app.turns.is_empty() {
+                left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+                left_spans.push(Span::styled(
+                    "Chat",
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if app.chat_origin == Some(UiMode::History) {
+                    left_spans.push(Span::styled(
+                        " (history)",
+                        Style::default().fg(t.fg_dim),
+                    ));
+                }
+            }
             if let Some(contact) = app.memory.active_contacts.first() {
                 left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
                 left_spans.push(Span::styled(
@@ -189,6 +308,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             }
         }
         UiMode::Search => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
             for tab in ScopeTab::ALL {
                 let active = tab == app.scope;
                 let style = if active {
@@ -204,6 +324,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             }
         }
         UiMode::History => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
             left_spans.push(Span::styled(
                 "Previous Chats",
                 Style::default()
@@ -214,6 +335,75 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
             left_spans.push(Span::styled(
                 format!("{count} saved"),
+                Style::default().fg(t.fg_dim),
+            ));
+        }
+        UiMode::Audit => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "WA Audit",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ", Style::default().fg(t.border_muted)));
+            let tabs: &[(&str, usize)] = &[
+                ("All", 0),
+                ("Running", 1),
+                ("Confirm", 2),
+                ("Done", 3),
+                ("Failed", 4),
+                ("Other", 5),
+            ];
+            for &(lbl, idx) in tabs {
+                let active = app.audit_status_filter_idx == idx;
+                let style = if active {
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(t.bg_selection)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.fg_dim)
+                };
+                left_spans.push(Span::styled(format!(" {lbl} "), style));
+                left_spans.push(Span::raw(" "));
+            }
+        }
+        UiMode::Contacts => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "Contacts",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ", Style::default().fg(t.border_muted)));
+            for (idx, lbl) in CONTACTS_FILTER_TABS.iter().enumerate() {
+                let active = app.contacts_filter_idx == idx;
+                let style = if active {
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(t.bg_selection)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.fg_dim)
+                };
+                left_spans.push(Span::styled(format!(" {lbl} "), style));
+                left_spans.push(Span::raw(" "));
+            }
+        }
+        UiMode::Protocols => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "Protocols",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            let n = app.protocols_list.len();
+            left_spans.push(Span::styled(
+                format!("{n} recipe{}", if n == 1 { "" } else { "s" }),
                 Style::default().fg(t.fg_dim),
             ));
         }
@@ -230,46 +420,86 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ));
     }
 
-    let (dot, right_text, right_color) = if !app.status.loaded {
-        ("◌ ", "connecting...".to_string(), t.fg_dim)
+    let mut right_spans: Vec<Span<'_>> = Vec::new();
+    let chip_bg = t.bg_surface;
+    if !app.status.loaded {
+        right_spans.push(Span::styled(
+            " ◌ connecting… ",
+            Style::default().fg(t.fg_dim).bg(chip_bg),
+        ));
     } else if !app.status.running {
-        ("○ ", "daemon offline".to_string(), t.red)
+        right_spans.push(Span::styled(
+            " ○ daemon offline ",
+            Style::default()
+                .fg(t.red)
+                .bg(chip_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else if let Some(ref o) = app.status.ollama {
-        let web_tag = if app.status.has_tavily_key {
-            " + web"
-        } else {
-            ""
-        };
         if app.status.has_cloud_key {
-            (
-                "● ",
-                format!("hybrid · {}{web_tag}", app.status.ai_provider_label),
-                t.green,
-            )
+            right_spans.push(Span::styled(" ● ", Style::default().fg(t.green).bg(chip_bg)));
+            right_spans.push(Span::styled(
+                "hybrid ",
+                Style::default().fg(t.fg_dim).bg(chip_bg),
+            ));
+            right_spans.push(Span::styled(
+                format!("{} ", app.status.ai_provider_label),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .bg(chip_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
         } else if o.reachable {
-            ("● ", format!("local · {}{web_tag}", o.chat_model), t.green)
+            right_spans.push(Span::styled(" ● ", Style::default().fg(t.green).bg(chip_bg)));
+            right_spans.push(Span::styled(
+                "local ",
+                Style::default().fg(t.fg_dim).bg(chip_bg),
+            ));
+            right_spans.push(Span::styled(
+                format!("{} ", o.chat_model),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .bg(chip_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
         } else {
-            ("● ", "daemon · ollama offline".to_string(), t.yellow)
+            right_spans.push(Span::styled(
+                " ● ",
+                Style::default().fg(t.yellow).bg(chip_bg),
+            ));
+            right_spans.push(Span::styled(
+                "ollama offline ",
+                Style::default().fg(t.yellow).bg(chip_bg),
+            ));
+        }
+        if app.status.has_tavily_key {
+            right_spans.push(Span::raw(" "));
+            right_spans.push(Span::styled(
+                " ◈ web ",
+                Style::default()
+                    .fg(t.cyan)
+                    .bg(chip_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
     } else {
-        ("● ", "daemon online".to_string(), t.green)
-    };
+        right_spans.push(Span::styled(" ● ", Style::default().fg(t.green).bg(chip_bg)));
+        right_spans.push(Span::styled(
+            "online ",
+            Style::default().fg(t.fg_bright).bg(chip_bg),
+        ));
+    }
+    right_spans.push(Span::raw("   "));
 
-    let right_w = (right_text.chars().count() + 6) as u16;
+    let right_line = Line::from(right_spans);
+    let right_w = (right_line.width() as u16).min(area.width.saturating_sub(16));
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length(right_w)])
+        .constraints([Constraint::Min(16), Constraint::Length(right_w)])
         .split(area);
 
     frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(dot, Style::default().fg(right_color)),
-            Span::styled(format!("{right_text}   "), Style::default().fg(t.fg_dim)),
-        ]))
-        .right_aligned(),
-        cols[1],
-    );
+    frame.render_widget(Paragraph::new(right_line).right_aligned(), cols[1]);
 }
 
 fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
@@ -278,11 +508,20 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     // lines of long paragraphs) aligns cleanly to the exact same left & right typographic grid.
     let pad_x: u16 = 3;
     let inner_width = area.width.saturating_sub(pad_x * 2).max(1) as usize;
-    let mut lines: Vec<Line<'_>> = Vec::new();
+    let use_sixel =
+        app.image_picker.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks;
+    let font_size = app.image_picker.font_size();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut abs_image_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
+    // `(absolute line index, turn index, source index)` for every rendered Sources row.
+    let mut abs_source_rows: Vec<(usize, usize, usize)> = Vec::new();
 
     if app.turns.is_empty() {
-        lines.extend(build_welcome_lines(app));
+        lines.extend(build_welcome_lines(app, inner_width));
     } else {
+        let show_tools = app.show_tool_details;
+        let show_sources = app.show_sources;
+        let source_focus = app.source_focus;
         for (idx, turn) in app.turns.iter().enumerate() {
             if idx > 0 {
                 lines.push(Line::raw(""));
@@ -292,38 +531,164 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 ));
                 lines.push(Line::raw(""));
             }
-            append_turn_lines(
-                &mut lines,
-                turn,
-                &t,
-                inner_width,
-                app.show_tool_details,
-            );
+            let turn_start_line = lines.len();
+            let focused_src = source_focus.filter(|(ti, _)| *ti == idx).map(|(_, si)| si);
+            if !turn.streaming {
+                let cached = turn.rendered_cache.borrow();
+                if let Some(ref c) = *cached {
+                    if c.width == inner_width
+                        && c.show_tools == show_tools
+                        && c.show_sources == show_sources
+                        && c.use_sixel == use_sixel
+                        && c.focused_src == focused_src
+                    {
+                        lines.extend(c.lines.iter().cloned());
+                        for slot in &c.image_slots {
+                            let mut abs = slot.clone();
+                            abs.rel_line_idx += turn_start_line;
+                            abs_image_slots.push(abs);
+                        }
+                        for &(rel, si) in &c.source_rows {
+                            abs_source_rows.push((turn_start_line + rel, idx, si));
+                        }
+                        continue;
+                    }
+                }
+                drop(cached);
+                let mut turn_lines: Vec<Line<'static>> = Vec::new();
+                let mut turn_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
+                let mut turn_src_rows: Vec<(usize, usize)> = Vec::new();
+                append_turn_lines(
+                    &mut turn_lines,
+                    &mut turn_slots,
+                    turn,
+                    &t,
+                    inner_width,
+                    show_tools,
+                    show_sources,
+                    use_sixel,
+                    font_size,
+                    focused_src,
+                    &mut turn_src_rows,
+                );
+                lines.extend(turn_lines.iter().cloned());
+                for slot in &turn_slots {
+                    let mut abs = slot.clone();
+                    abs.rel_line_idx += turn_start_line;
+                    abs_image_slots.push(abs);
+                }
+                for &(rel, si) in &turn_src_rows {
+                    abs_source_rows.push((turn_start_line + rel, idx, si));
+                }
+                *turn.rendered_cache.borrow_mut() = Some(crate::state::RenderedTurnCache {
+                    width: inner_width,
+                    show_tools,
+                    show_sources,
+                    use_sixel,
+                    focused_src,
+                    lines: turn_lines,
+                    image_slots: turn_slots,
+                    source_rows: turn_src_rows,
+                });
+            } else {
+                let mut turn_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
+                let mut turn_src_rows: Vec<(usize, usize)> = Vec::new();
+                append_turn_lines(
+                    &mut lines,
+                    &mut turn_slots,
+                    turn,
+                    &t,
+                    inner_width,
+                    show_tools,
+                    show_sources,
+                    use_sixel,
+                    font_size,
+                    focused_src,
+                    &mut turn_src_rows,
+                );
+                for slot in turn_slots {
+                    let mut abs = slot;
+                    abs.rel_line_idx += turn_start_line;
+                    abs_image_slots.push(abs);
+                }
+                // Streaming turns append directly into `lines` (indices already absolute).
+                for (rel, si) in turn_src_rows {
+                    abs_source_rows.push((rel, idx, si));
+                }
+            }
         }
         lines.push(Line::raw(""));
     }
 
-    let wrapped_total: usize = lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_width)
-            }
-        })
-        .sum();
+    let line_visual_rows = |l: &Line<'_>| -> usize {
+        let w = l.width();
+        if w == 0 {
+            1
+        } else {
+            w.div_ceil(inner_width)
+        }
+    };
+    let wrapped_total: usize = lines.iter().map(line_visual_rows).sum();
     let visible_height = area.height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total.saturating_sub(visible_height) as u16;
+    let max_scroll = wrapped_total
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
     app.chat_max_scroll = max_scroll;
-    let scroll_y = if app.chat_auto_scroll {
+    let scroll_y = if app.turns.is_empty() {
+        // Keep the Landing screen anchored at the top (`INDEX -> RECENT -> JUMP`) rather
+        // than auto-scrolling `INDEX` out of view on compact terminals.
+        app.chat_scroll = 0;
+        0
+    } else if app.chat_auto_scroll {
         app.chat_scroll = max_scroll;
         max_scroll
     } else {
         app.chat_scroll = app.chat_scroll.min(max_scroll);
         app.chat_scroll
     };
+
+    // Map Sources rows to wrapped Y offsets, keep the focused row in view, and publish screen
+    // click targets for the mouse handler.
+    let src_wrapped_ys: Vec<(usize, usize, usize)> = abs_source_rows
+        .iter()
+        .map(|&(abs, ti, si)| {
+            let prefix_end = abs.min(lines.len());
+            (lines[..prefix_end].iter().map(line_visual_rows).sum(), ti, si)
+        })
+        .collect();
+    let mut scroll_y = scroll_y;
+    if app.source_scroll_pending {
+        app.source_scroll_pending = false;
+        if let Some((fti, fsi)) = app.source_focus {
+            if let Some(&(y, _, _)) = src_wrapped_ys.iter().find(|&&(_, ti, si)| ti == fti && si == fsi) {
+                let top = scroll_y as usize;
+                if y < top || y >= top + visible_height {
+                    let target = y.saturating_sub(visible_height / 2).min(max_scroll as usize) as u16;
+                    app.chat_auto_scroll = target >= max_scroll;
+                    app.chat_scroll = target;
+                    scroll_y = target;
+                }
+            }
+        }
+    }
+    let content_top = area.y.saturating_add(1);
+    app.source_hitboxes = src_wrapped_ys
+        .iter()
+        .filter_map(|&(y, ti, si)| {
+            let top = scroll_y as usize;
+            (y >= top && y < top + visible_height)
+                .then(|| (content_top.saturating_add((y - top) as u16), ti, si))
+        })
+        .collect();
+
+    // Pre-compute visual Y coordinates for any native Sixel image slots before moving `lines`.
+    let slot_wrapped_ys: Vec<usize> = abs_image_slots
+        .iter()
+        .map(|slot| {
+            let prefix_end = slot.rel_line_idx.min(lines.len());
+            lines[..prefix_end].iter().map(line_visual_rows).sum()
+        })
+        .collect();
 
     let block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
     let para = Paragraph::new(lines)
@@ -332,82 +697,565 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
     frame.render_widget(para, area);
+
+    // Overlay crisp composited native Sixel/Kitty gallery strips into visible slots (with
+    // multiple-of-6 proportional vertical crop when partially scrolled so nothing clips or bleeds).
+    let mut frame_sixel_sig: u64 = 0;
+    if use_sixel && !abs_image_slots.is_empty() {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let view_top = scroll_y as usize;
+        let view_bot = view_top + visible_height;
+        let inner_x = area.x.saturating_add(pad_x);
+        let inner_y = area.y.saturating_add(1);
+
+        if app.chat_image_protocols.len() > 24 {
+            app.chat_image_protocols.clear();
+        }
+
+        for (slot, slot_top) in abs_image_slots.into_iter().zip(slot_wrapped_ys) {
+            let slot_bot = slot_top + slot.slot_rows as usize;
+            let vis_top = slot_top.max(view_top);
+            let vis_bot = slot_bot.min(view_bot);
+            if vis_bot <= vis_top {
+                continue;
+            }
+            let vis_rows = (vis_bot - vis_top) as u16;
+            let screen_y = inner_y.saturating_add((vis_top - view_top) as u16);
+            let screen_x = inner_x.saturating_add(slot.col_offset);
+            let max_w = area
+                .x
+                .saturating_add(area.width)
+                .saturating_sub(pad_x)
+                .saturating_sub(screen_x);
+            let draw_w = slot.slot_cols.min(max_w);
+            if draw_w < 4 || vis_rows < 2 {
+                continue;
+            }
+            let target_rect = Rect {
+                x: screen_x,
+                y: screen_y,
+                width: draw_w,
+                height: vis_rows,
+            };
+
+            let fully_visible = vis_top == slot_top && vis_bot == slot_bot;
+            let (iw, ih) = image::GenericImageView::dimensions(slot.image.as_ref());
+            let (proto_key, crop_opt) = if fully_visible {
+                (slot.cache_key.clone(), None)
+            } else {
+                let top_frac = (vis_top - slot_top) as f64 / (slot.slot_rows as f64).max(1.0);
+                let bot_frac = (vis_bot - slot_top) as f64 / (slot.slot_rows as f64).max(1.0);
+                let crop_y = ((ih as f64) * top_frac).round() as u32;
+                let raw_ch = ((ih as f64) * (bot_frac - top_frac)).round() as u32;
+                let crop_h = ((raw_ch / 6) * 6)
+                    .max(6)
+                    .min(ih.saturating_sub(crop_y).max(1));
+                if iw < 4 || crop_h < 6 {
+                    continue;
+                }
+                (
+                    format!("{}#c:{}:{}", slot.cache_key, crop_y, crop_h),
+                    Some((crop_y, crop_h)),
+                )
+            };
+
+            proto_key.hash(&mut hasher);
+            screen_x.hash(&mut hasher);
+            screen_y.hash(&mut hasher);
+            draw_w.hash(&mut hasher);
+            vis_rows.hash(&mut hasher);
+
+            let proto = app
+                .chat_image_protocols
+                .entry(proto_key)
+                .or_insert_with(|| {
+                    if let Some((cy, ch)) = crop_opt {
+                        let cropped = slot.image.crop_imm(0, cy, iw, ch);
+                        app.image_picker.new_resize_protocol(cropped)
+                    } else {
+                        app.image_picker.new_resize_protocol((*slot.image).clone())
+                    }
+                });
+            let widget = ratatui_image::StatefulImage::default().resize(
+                ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle)),
+            );
+            frame.render_stateful_widget(widget, target_rect, proto);
+        }
+        frame_sixel_sig = hasher.finish();
+    }
+    if frame_sixel_sig != app.last_sixel_signature {
+        if app.last_sixel_signature != 0 {
+            app.sixel_dirty = true;
+        }
+        app.last_sixel_signature = frame_sixel_sig;
+    }
 }
 
-fn build_welcome_lines(app: &AppState) -> Vec<Line<'static>> {
-    let t = &app.theme;
-    let mut out = vec![
-        Line::raw(""),
-        Line::from(vec![Span::styled(
-            "Local-first personal knowledge & AI workspace",
-            Style::default()
-                .fg(t.fg_bright)
-                .add_modifier(Modifier::BOLD),
-        )]),
-        Line::raw(""),
-    ];
+fn format_comma_usize(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
+fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+    let t = &app.theme;
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let usable_w = width.clamp(36, 104);
+
+    // 1. Live Workspace Pulse (real index state — zero marketing slogans).
     if let Some(ref s) = app.status.stats {
-        out.push(Line::from(vec![
+        out.push(Line::raw(""));
+        out.push(Line::from(vec![Span::styled(
+            "INDEX",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        )]));
+
+        let mut pulse = vec![
             Span::styled("▎ ", Style::default().fg(t.accent)),
             Span::styled(
-                format!("{} docs", s.document_count),
-                Style::default().fg(t.fg),
+                format_comma_usize(s.document_count),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled(" docs", Style::default().fg(t.fg_dim)),
+            Span::styled("   ·   ", Style::default().fg(t.border_muted)),
             Span::styled(
-                format!("{} emails", s.email_count),
-                Style::default().fg(t.fg),
+                format_comma_usize(s.email_count),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled(" mail", Style::default().fg(t.fg_dim)),
+            Span::styled("   ·   ", Style::default().fg(t.border_muted)),
             Span::styled(
-                format!("{} WhatsApp", s.whatsapp_count),
-                Style::default().fg(t.fg),
+                format_comma_usize(s.whatsapp_count),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
-            Span::styled(
-                format!("{} drafts", s.pending_drafts_count),
-                Style::default().fg(if s.pending_drafts_count > 0 {
-                    t.yellow
-                } else {
-                    t.fg_dim
-                }),
-            ),
-        ]));
+            Span::styled(" WhatsApp", Style::default().fg(t.fg_dim)),
+        ];
+        if s.pending_drafts_count > 0 {
+            pulse.push(Span::styled("   ·   ", Style::default().fg(t.border_muted)));
+            pulse.push(Span::styled(
+                format!(
+                    " {} pending draft{} (/drafts) ",
+                    s.pending_drafts_count,
+                    if s.pending_drafts_count == 1 { "" } else { "s" }
+                ),
+                Style::default()
+                    .fg(t.yellow)
+                    .bg(t.bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        out.push(Line::from(pulse));
+
+        let mut sub_parts: Vec<String> = Vec::new();
         if !app.status.roots.is_empty() {
+            sub_parts.push(app.status.roots.join(" · "));
+        }
+        let mut live_conns = Vec::new();
+        if app.status.email_enabled {
+            live_conns.push("IMAP");
+        }
+        if app.status.whatsapp_enabled {
+            live_conns.push("WA live");
+        }
+        if !live_conns.is_empty() {
+            sub_parts.push(live_conns.join(" + "));
+        }
+        if !sub_parts.is_empty() {
             out.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(app.status.roots.join("  ·  "), Style::default().fg(t.fg_dim)),
+                Span::styled(
+                    truncate_line(&sub_parts.join("   ·   "), usable_w.saturating_sub(2)),
+                    Style::default().fg(t.fg_dim),
+                ),
             ]));
         }
+    } else if !app.status.loaded {
+        // Reserve identical vertical space so slow-daemon status arrival never shifts RECENT/JUMP.
         out.push(Line::raw(""));
+        out.push(Line::from(vec![Span::styled(
+            "INDEX",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        out.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(t.border_muted)),
+            Span::styled("connecting to workspace index…", Style::default().fg(t.fg_dim)),
+        ]));
+        out.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(t.border_muted)),
+            Span::styled("loading local sources & connectors", Style::default().fg(t.border_muted)),
+        ]));
+    } else {
         out.push(Line::raw(""));
+        out.push(Line::from(vec![Span::styled(
+            "INDEX",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        out.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(t.red)),
+            Span::styled(
+                "omafind-d is offline — local index unavailable",
+                Style::default().fg(t.fg_dim),
+            ),
+        ]));
+        out.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(t.border_muted)),
+            Span::styled("press Ctrl+O for diagnostics", Style::default().fg(t.border_muted)),
+        ]));
     }
 
-    let cmds = [
-        ("Ask anything", "Instant zero-LLM lookup or privacy-routed AI  ·  Tab inspects live hits"),
-        ("/history [q]", "Browse, filter, resume, or delete previous chats"),
-        ("/screen [q]", "Zero-flash behind-window, exact doc/tmux, or region capture"),
-        ("/contacts", "Unified cross-channel contacts & aliases (Email + WhatsApp)"),
-        ("/drafts", "Review, edit in $EDITOR, or confirm SMTP send"),
-        ("/agy [task]", "Hand off session & screen context to Antigravity CLI (Ctrl+G)"),
-    ];
-    for (cmd, desc) in cmds {
+    // 2. Actionable Recent Conversations (instant resume via Alt+1..4).
+    if !app.history_threads.is_empty() {
+        out.push(Line::raw(""));
+        out.push(Line::raw(""));
+        let hdr_right = "Alt+1–4 resume  ·  /history";
+        let hdr_gap = usable_w.saturating_sub(6 + hdr_right.chars().count()).max(2);
         out.push(Line::from(vec![
-            Span::styled(format!("{cmd:<15}"), Style::default().fg(t.accent)),
-            Span::styled(desc, Style::default().fg(t.fg_dim)),
+            Span::styled(
+                "RECENT",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" ".repeat(hdr_gap)),
+            Span::styled(hdr_right, Style::default().fg(t.border_muted)),
         ]));
+
+        for (idx, th) in app.history_threads.iter().take(4).enumerate() {
+            let (badge, badge_col, clean_title) = session_channel_and_title(th, t);
+            let turn_n = th.turns.len();
+            let ts = format_compact_date(th.updated_at / 1000, false);
+            let meta = format!(
+                "{turn_n} turn{} · {ts}",
+                if turn_n == 1 { "" } else { "s" }
+            );
+            let meta_w = meta.chars().count();
+            // Prefix: `▎ ` (2) + `1 ` (2) + `ASK  ` (5) = 9 cols.
+            let title_budget = usable_w.saturating_sub(9 + meta_w + 3).max(16);
+            let title_trunc = truncate_line(&clean_title, title_budget);
+            let title_w = Span::raw(&title_trunc).width();
+            let gap = usable_w.saturating_sub(9 + title_w + meta_w).max(2);
+
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    format!("{} ", idx + 1),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{badge} "),
+                    Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(title_trunc, Style::default().fg(t.fg)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(meta, Style::default().fg(t.fg_dim)),
+            ]));
+        }
+    } else if app.status.loaded {
+        let ollama_ready = app
+            .status
+            .ollama
+            .as_ref()
+            .is_some_and(|o| o.reachable && o.has_chat_model && o.has_embed_model);
+        let any_connector = app.status.email_enabled || app.status.whatsapp_enabled;
+        let has_docs = app
+            .status
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.document_count > 0);
+        if !ollama_ready || (!any_connector && !has_docs) {
+            out.push(Line::raw(""));
+            out.push(Line::raw(""));
+            out.push(Line::from(vec![Span::styled(
+                "GETTING STARTED",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+
+            let ai_badge = if ollama_ready {
+                ("ok  ", t.green, "Local Ollama chat + embed models ready")
+            } else {
+                ("todo", t.yellow, "Local AI: run `omafind setup` (Ollama + embed model)")
+            };
+            let conn_badge = if any_connector {
+                ("ok  ", t.green, "Email / WhatsApp connector active")
+            } else {
+                ("opt ", t.cyan, "Connect Mail / WhatsApp: `omafind auth add-email` or `add-whatsapp`")
+            };
+            for (tag, col, label) in [
+                ai_badge,
+                conn_badge,
+                ("tip ", t.accent, "Run `omafind setup` in a terminal for the full guided wizard"),
+            ] {
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                    Span::styled(
+                        format!("{tag:<4} "),
+                        Style::default().fg(col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(truncate_line(label, usable_w.saturating_sub(7)), Style::default().fg(t.fg_dim)),
+                ]));
+            }
+        }
+    }
+
+    // 3. Compact 2-Column Quick Jump Grid (high-signal entry points, zero prose walls).
+    out.push(Line::raw(""));
+    out.push(Line::raw(""));
+    out.push(Line::from(vec![Span::styled(
+        "JUMP",
+        Style::default()
+            .fg(t.fg_dim)
+            .add_modifier(Modifier::BOLD),
+    )]));
+
+    let grid = [
+        (("/images", "Local images & Sixel"), ("/protocols", "Composable TOML recipes")),
+        (("/screen", "Capture active window"), ("/audit", "WhatsApp Command Centre")),
+        (("/drafts", "Review & send drafts"), ("/agy", "Antigravity handoff (Ctrl+G)")),
+    ];
+    // Reserve max command width + 3 spaces so long commands like `/protocols` never crowd descriptions.
+    let cmd_col_w = grid
+        .iter()
+        .flat_map(|((l, _), (r, _))| [l.chars().count(), r.chars().count()])
+        .max()
+        .unwrap_or(10)
+        + 3;
+    let two_col = usable_w >= 68;
+    let col_w = (usable_w.saturating_sub(5) / 2).max(cmd_col_w + 14);
+    for ((l_cmd, l_desc), (r_cmd, r_desc)) in grid {
+        if two_col {
+            let l_desc_trunc =
+                truncate_line(l_desc, col_w.saturating_sub(cmd_col_w + 3).max(10));
+            let l_used = cmd_col_w + Span::raw(&l_desc_trunc).width();
+            let l_pad = col_w.saturating_sub(l_used).max(3);
+            let r_budget = usable_w
+                .saturating_sub(2 + col_w + 3 + cmd_col_w)
+                .max(10);
+            let r_desc_trunc = truncate_line(r_desc, r_budget);
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    format!("{l_cmd:<cmd_col_w$}"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(l_desc_trunc, Style::default().fg(t.fg_dim)),
+                Span::raw(" ".repeat(l_pad)),
+                Span::styled("│  ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    format!("{r_cmd:<cmd_col_w$}"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(r_desc_trunc, Style::default().fg(t.fg_dim)),
+            ]));
+        } else {
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    format!("{l_cmd:<cmd_col_w$}"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(l_desc, Style::default().fg(t.fg_dim)),
+            ]));
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(
+                    format!("{r_cmd:<cmd_col_w$}"),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(r_desc, Style::default().fg(t.fg_dim)),
+            ]));
+        }
     }
 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn append_turn_image_cards(
+    out: &mut Vec<Line<'static>>,
+    slots: &mut Vec<crate::state::ChatImageSlot>,
+    images: &[crate::state::ChatTurnImage],
+    t: &ThemePalette,
+    width: usize,
+    use_sixel: bool,
+    font_size: (u16, u16),
+) {
+    let loaded_imgs: Vec<&crate::state::ChatTurnImage> =
+        images.iter().filter(|img| img.loaded.is_some()).collect();
+    let any_loaded = !loaded_imgs.is_empty();
+
+    // Single composited native Sixel / Kitty horizontal contact sheet (up to 4 crisp images in
+    // one uniform row, exact multiple-of-6 pixel height, 1px borders, aligned captions below).
+    if use_sixel && any_loaded {
+        let loaded_refs: Vec<&crate::img_render::LoadedImage> = loaded_imgs
+            .iter()
+            .filter_map(|i| i.loaded.as_ref())
+            .take(4)
+            .collect();
+        let gallery_max_cols = width.saturating_sub(2).max(16);
+        if let Some(gallery) =
+            crate::img_render::compose_gallery_strip(&loaded_refs, gallery_max_cols, 10, font_size, t)
+        {
+            let rel_line_idx = out.len();
+            let cache_key = format!(
+                "strip:{}:{}x{}:{}",
+                width,
+                gallery.image.width(),
+                gallery.image.height(),
+                loaded_imgs
+                    .iter()
+                    .take(4)
+                    .map(|i| i.source.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            );
+            for _ in 0..gallery.rows {
+                out.push(Line::from(vec![Span::styled(
+                    "▎ ",
+                    Style::default().fg(t.magenta),
+                )]));
+            }
+            // One clean breathing row below the Sixel band so captions never touch pixel bottom.
+            out.push(Line::from(vec![Span::styled(
+                "▎ ",
+                Style::default().fg(t.border_muted),
+            )]));
+
+            // Pixel-aligned caption row directly underneath each tile's exact column start.
+            let mut caption_spans: Vec<Span<'static>> = vec![Span::styled(
+                "▎ ",
+                Style::default().fg(t.border_muted),
+            )];
+            let mut cursor_col: usize = 0;
+            for (idx, &(start_col, tile_w)) in gallery.tile_col_ranges.iter().enumerate() {
+                let target_col = start_col as usize;
+                if target_col > cursor_col {
+                    caption_spans.push(Span::raw(" ".repeat(target_col - cursor_col)));
+                    cursor_col = target_col;
+                }
+                let raw_cap = loaded_imgs
+                    .get(idx)
+                    .map(|i| i.caption.as_str())
+                    .unwrap_or("image");
+                let cap_budget = (tile_w as usize).saturating_sub(4).max(6);
+                let label = format!("{}· {}", idx + 1, truncate_line(raw_cap, cap_budget));
+                let lw = Span::raw(&label).width();
+                caption_spans.push(Span::styled(label, Style::default().fg(t.fg_dim)));
+                cursor_col += lw;
+            }
+            out.push(Line::from(caption_spans));
+
+            slots.push(crate::state::ChatImageSlot {
+                cache_key,
+                image: gallery.image,
+                rel_line_idx,
+                col_offset: 2,
+                slot_cols: gallery.cols,
+                slot_rows: gallery.rows,
+            });
+
+            let pending_n = images
+                .iter()
+                .filter(|img| img.loaded.is_none() && img.error.is_none())
+                .count();
+            if pending_n > 0 {
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                    Span::styled(
+                        format!("Loading {pending_n} more image(s)…"),
+                        Style::default().fg(t.fg_dim),
+                    ),
+                ]));
+            }
+            out.push(Line::raw(""));
+            return;
+        }
+    }
+
+    // Half-block fallback (headless tests & non-Sixel terminals) + initial loading state.
+    let mut rendered_any = false;
+    for img in images {
+        if img.loaded.is_none() && img.error.is_some() && img.is_remote && any_loaded {
+            continue;
+        }
+        if rendered_any {
+            out.push(Line::raw(""));
+        }
+        if let Some(ref loaded) = img.loaded {
+            let detail = format!(
+                "{}x{} · {} · {}",
+                loaded.orig_width,
+                loaded.orig_height,
+                loaded.format_label,
+                crate::img_render::format_human_bytes(loaded.size_bytes)
+            );
+            let card_lines = crate::img_render::render_inline_halfblock_card(
+                &loaded.image,
+                &img.caption,
+                &detail,
+                width,
+                11,
+                t,
+            );
+            out.extend(card_lines);
+            rendered_any = true;
+        } else if let Some(ref err) = img.error {
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled("IMG ", Style::default().fg(t.magenta)),
+                Span::styled(img.caption.clone(), Style::default().fg(t.fg_dim)),
+                Span::styled(format!(" · {err}"), Style::default().fg(t.red)),
+            ]));
+            rendered_any = true;
+        } else {
+            let kind = if img.is_remote { "fetching…" } else { "loading…" };
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.magenta)),
+                Span::styled("IMG ", Style::default().fg(t.magenta)),
+                Span::styled(img.caption.clone(), Style::default().fg(t.fg)),
+                Span::styled(format!(" · {kind}"), Style::default().fg(t.fg_dim)),
+            ]));
+            rendered_any = true;
+        }
+    }
+    if rendered_any {
+        out.push(Line::raw(""));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_turn_lines(
-    out: &mut Vec<Line<'_>>,
+    out: &mut Vec<Line<'static>>,
+    slots: &mut Vec<crate::state::ChatImageSlot>,
     turn: &ChatTurn,
     t: &ThemePalette,
     width: usize,
     show_tool_details: bool,
+    show_sources: bool,
+    use_sixel: bool,
+    font_size: (u16, u16),
+    focused_src: Option<usize>,
+    source_rows: &mut Vec<(usize, usize)>,
 ) {
     if turn.is_system_note {
         out.push(Line::from(vec![Span::styled(
@@ -417,6 +1265,7 @@ fn append_turn_lines(
                 .add_modifier(Modifier::BOLD),
         )]));
         out.push(Line::raw(""));
+        append_turn_image_cards(out, slots, &turn.images, t, width, use_sixel, font_size);
         render_markdown_lines(out, &turn.answer, t, width);
         return;
     }
@@ -445,8 +1294,20 @@ fn append_turn_lines(
     }
 
     // Live step visualization while running, or expanded on demand (`Ctrl+T`).
-    let has_running_step = turn.tool_steps.iter().any(|s| s.summary.is_none());
-    let show_steps = !turn.tool_steps.is_empty() && (turn.streaming || show_tool_details);
+    // When a structured Plan Card is present (`turn.plan.is_some()`), it owns all step
+    // visualization and `Ctrl+T` inspection so raw `tool_steps` never duplicate above it!
+    let plan_has_running = turn.plan.as_ref().is_some_and(|p| {
+        p.compiling
+            || p.steps
+                .iter()
+                .any(|s| s.status == omafind_core::agent::PlanStepStatus::Running)
+            || p.synth_status == omafind_core::agent::PlanStepStatus::Running
+    });
+    let has_running_step =
+        turn.tool_steps.iter().any(|s| s.summary.is_none()) || plan_has_running;
+    let show_steps = turn.plan.is_none()
+        && !turn.tool_steps.is_empty()
+        && (turn.streaming || show_tool_details);
     if show_steps {
         out.push(Line::raw(""));
         for step in &turn.tool_steps {
@@ -493,7 +1354,19 @@ fn append_turn_lines(
         }
     }
 
+    // Live architectural DAG Execution Plan visualizer (expanded while running or on Ctrl+T;
+    // collapses cleanly to a single crisp summary bar once completed).
+    if let Some(ref plan) = turn.plan {
+        render_plan_progress_card(out, plan, turn.streaming, show_tool_details, turn.started_at, t, width);
+    }
+
     out.push(Line::raw(""));
+
+    // Render crisp inline image gallery ABOVE the assistant's text caption so visual answers
+    // lead cleanly rather than appearing buried inside the sources section.
+    if !turn.images.is_empty() {
+        append_turn_image_cards(out, slots, &turn.images, t, width, use_sixel, font_size);
+    }
 
     if let Some(ref err) = turn.error {
         for l in err.lines() {
@@ -523,15 +1396,31 @@ fn append_turn_lines(
         render_markdown_lines(out, &turn.answer, t, width);
     }
 
-    // Structured inline Email Draft Card.
+    // Structured inline Draft Card (Email or WhatsApp).
     if let Some(ref draft) = turn.created_draft {
+        let is_wa = draft.connector == "whatsapp";
+        let is_editable = matches!(draft.status.as_str(), "pending" | "awaiting_ui");
+        let rail_col = if draft.status == "discarded" {
+            t.border_muted
+        } else if is_wa {
+            t.green
+        } else {
+            t.yellow
+        };
+        let title = match (is_wa, draft.status.as_str()) {
+            (true, "sent") => "WhatsApp Message Sent",
+            (false, "sent") => "Email Sent",
+            (_, "discarded") => "Draft Discarded",
+            (true, _) => "WhatsApp Draft Ready",
+            (false, _) => "Email Draft Ready",
+        };
         out.push(Line::raw(""));
         out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.yellow)),
+            Span::styled("▎ ", Style::default().fg(rail_col)),
             Span::styled(
-                "Email Draft Ready",
+                title,
                 Style::default()
-                    .fg(t.yellow)
+                    .fg(rail_col)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -539,21 +1428,43 @@ fn append_turn_lines(
                 Style::default().fg(t.fg_dim),
             ),
         ]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.yellow)),
-            Span::styled("To       ", Style::default().fg(t.fg_dim)),
-            Span::styled(draft.to.join(", "), Style::default().fg(t.fg_bright)),
-        ]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.yellow)),
-            Span::styled("Subject  ", Style::default().fg(t.fg_dim)),
-            Span::styled(
-                draft.subject.clone(),
-                Style::default()
-                    .fg(t.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        if is_wa {
+            let chat_name = draft.display_title();
+            let jid = draft.to.join(", ");
+            let mut chat_spans = vec![
+                Span::styled("▎ ", Style::default().fg(rail_col)),
+                Span::styled("Chat     ", Style::default().fg(t.fg_dim)),
+                Span::styled(
+                    chat_name.clone(),
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if !jid.is_empty() && jid != chat_name {
+                chat_spans.push(Span::styled(
+                    format!("  ({jid})"),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            out.push(Line::from(chat_spans));
+        } else {
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(rail_col)),
+                Span::styled("To       ", Style::default().fg(t.fg_dim)),
+                Span::styled(draft.to.join(", "), Style::default().fg(t.fg_bright)),
+            ]));
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(rail_col)),
+                Span::styled("Subject  ", Style::default().fg(t.fg_dim)),
+                Span::styled(
+                    draft.display_title(),
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
         out.push(Line::from(vec![Span::styled(
             "▎ ",
             Style::default().fg(t.border_muted),
@@ -564,94 +1475,132 @@ fn append_turn_lines(
                 Span::styled(line.to_string(), Style::default().fg(t.fg)),
             ]));
         }
-        out.push(Line::from(vec![Span::styled(
-            "▎ ",
-            Style::default().fg(t.border_muted),
-        )]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.yellow)),
-            Span::styled(
-                "Ctrl+E edit in $EDITOR  ·  /drafts review & send",
-                Style::default().fg(t.accent),
-            ),
-        ]));
+        if is_editable {
+            out.push(Line::from(vec![Span::styled(
+                "▎ ",
+                Style::default().fg(t.border_muted),
+            )]));
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(rail_col)),
+                Span::styled(
+                    "Ctrl+E edit in $EDITOR  ·  /drafts review & send",
+                    Style::default().fg(t.accent),
+                ),
+            ]));
+        }
     }
 
-    // Clean, single-line, zero-redundancy Sources rail.
-    let is_zero_llm = turn.route_label.contains("zero-llm");
-    let show_local_sources = !is_zero_llm && !turn.local_sources.is_empty();
-    let show_web_sources = !turn.web_sources.is_empty();
-    if (!turn.streaming || !turn.answer.is_empty()) && (show_local_sources || show_web_sources) {
-        let max_row_w = width.saturating_sub(10).max(24);
+    // Actionable Sources drawer (collapsed by default; `Ctrl+S` opens & focuses it).
+    // Deliberately quieter than the answer text: dim titles, muted metadata, and an accent only
+    // on the keyboard-focused row, which also shows what `Enter` will do.
+    let entries = turn.source_entries();
+    let total_sources = entries.len();
+    if show_sources && (!turn.streaming || !turn.answer.is_empty()) && total_sources > 0 {
+        let local_n = entries.iter().filter(|e| e.kind != SourceKind::Web).count();
+        let web_n = total_sources - local_n;
+        let mut hdr_parts = Vec::new();
+        if local_n > 0 {
+            hdr_parts.push(format!("{local_n} local"));
+        }
+        if web_n > 0 {
+            hdr_parts.push(format!("{web_n} web"));
+        }
         out.push(Line::raw(""));
-        if show_local_sources {
-            for src in turn.local_sources.iter().take(4) {
-                if let Some((tag, col, primary, secondary)) = format_local_source_row(src, t) {
-                    let sec_w = if secondary.is_empty() {
-                        0
-                    } else {
-                        secondary.chars().count() + 3
-                    };
-                    let pri = truncate_line(&primary, max_row_w.saturating_sub(sec_w).max(16));
-                    let mut spans = vec![
-                        Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                        Span::styled(format!("{tag:<5} "), Style::default().fg(col)),
-                        Span::styled(pri, Style::default().fg(t.fg)),
-                    ];
-                    if !secondary.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" · {}", truncate_line(&secondary, 28)),
-                            Style::default().fg(t.fg_dim),
-                        ));
-                    }
-                    out.push(Line::from(spans));
+        let hint = if focused_src.is_some() {
+            "   ↑↓ select · Enter open · o external · y copy · Esc done"
+        } else {
+            "   Ctrl+S select"
+        };
+        out.push(Line::from(vec![
+            Span::styled("SOURCES  ", Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD)),
+            Span::styled(hdr_parts.join(" · "), Style::default().fg(t.border_muted)),
+            Span::styled(hint, Style::default().fg(t.border_muted)),
+        ]));
+        for (idx, src) in entries.iter().enumerate() {
+            let focused = focused_src == Some(idx);
+            let cited = turn.answer_cites(&src.cite);
+            let row_bg = if focused { Some(t.bg_selection) } else { None };
+            let style = |fg: ratatui::style::Color| {
+                let st = Style::default().fg(fg);
+                match row_bg {
+                    Some(bg) => st.bg(bg),
+                    None => st,
+                }
+            };
+            let action = source_action_hint(src);
+            let action_w = if focused { action.chars().count() + 3 } else { 0 };
+            let sub_w = if src.subtitle.is_empty() {
+                0
+            } else {
+                src.subtitle.chars().count().min(28) + 3
+            };
+            // `› M1  MAIL  ` prefix is 12 cells wide.
+            let title_w = width.saturating_sub(12 + sub_w + action_w).max(12);
+            let title_fg = if focused {
+                t.fg_bright
+            } else if cited {
+                t.fg_dim
+            } else {
+                t.border_muted
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if focused { "› " } else { "  " },
+                    style(t.accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<4}", src.cite),
+                    style(if focused || cited { t.fg_dim } else { t.border_muted }),
+                ),
+                Span::styled(format!("{:<6}", src.kind.tag()), style(t.border_muted)),
+                Span::styled(truncate_line(&src.title, title_w), style(title_fg)),
+            ];
+            if !src.subtitle.is_empty() {
+                spans.push(Span::styled(
+                    format!(" · {}", truncate_line(&src.subtitle, 28)),
+                    style(t.border_muted),
+                ));
+            }
+            if focused {
+                spans.push(Span::styled(format!("   {action}"), style(t.accent)));
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                if used < width {
+                    spans.push(Span::styled(" ".repeat(width - used), style(t.fg_dim)));
                 }
             }
-        }
-        if show_web_sources {
-            for (i, s) in turn.web_sources.iter().take(4).enumerate() {
-                let domain = extract_domain(&s.url);
-                let dom_w = if domain.is_empty() {
-                    0
-                } else {
-                    domain.chars().count() + 3
-                };
-                let title = truncate_line(
-                    s.title.trim(),
-                    max_row_w.saturating_sub(dom_w + 4).max(16),
-                );
-                let mut spans = vec![
-                    Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                    Span::styled(format!("WEB{}  ", i + 1), Style::default().fg(t.accent)),
-                    Span::styled(title, Style::default().fg(t.fg)),
-                ];
-                if !domain.is_empty() {
-                    spans.push(Span::styled(
-                        format!(" · {domain}"),
-                        Style::default().fg(t.fg_dim),
-                    ));
-                }
-                out.push(Line::from(spans));
-            }
+            source_rows.push((out.len(), idx));
+            out.push(Line::from(spans));
         }
     }
 
-    // Quiet single-line metadata footer below the answer.
+    // Quiet single-line metadata footer below the answer: step count, elapsed time, and the
+    // collapsed `▸ N sources` pill. (Route/model labels live in the top-right chips & Plan card.)
     if !turn.streaming || !turn.answer.is_empty() {
-        let mut meta = vec![
-            Span::styled("✦ ", Style::default().fg(t.border_muted)),
-            Span::styled(turn.route_label.clone(), Style::default().fg(t.fg_dim)),
-        ];
-        if !turn.model_label.is_empty() && !is_zero_llm {
-            meta.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
-            meta.push(Span::styled(
-                turn.model_label.clone(),
-                Style::default().fg(t.fg_dim),
-            ));
+        let mut meta = vec![Span::styled("✦", Style::default().fg(t.border_muted))];
+        // Privacy route tag only (`local` / `hybrid` / `cloud` / `web`), without engine details.
+        let route_tag = turn
+            .route_label
+            .split(" · ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !route_tag.is_empty() {
+            let col = match route_tag.as_str() {
+                "local" => t.green,
+                "hybrid" => t.cyan,
+                _ => t.yellow,
+            };
+            meta.push(Span::raw(" "));
+            meta.push(Span::styled(route_tag, Style::default().fg(col)));
         }
-        if !turn.tool_steps.is_empty() && !turn.streaming {
+        let sep = |meta: &mut Vec<Span<'_>>| {
+            let s = if meta.len() == 1 { " " } else { " · " };
+            meta.push(Span::styled(s, Style::default().fg(t.border_muted)));
+        };
+        if turn.plan.is_none() && !turn.tool_steps.is_empty() && !turn.streaming {
             let n = turn.tool_steps.len();
-            meta.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+            sep(&mut meta);
             meta.push(Span::styled(
                 format!("{n} step{}", if n == 1 { "" } else { "s" }),
                 Style::default().fg(t.fg_dim),
@@ -659,20 +1608,35 @@ fn append_turn_lines(
         }
         if let Some(ms) = turn.elapsed_ms {
             let label = if ms >= 1000 {
-                format!(" · {:.1}s", ms as f64 / 1000.0)
+                format!("{:.1}s", ms as f64 / 1000.0)
             } else {
-                format!(" · {ms}ms")
+                format!("{ms}ms")
             };
+            sep(&mut meta);
             meta.push(Span::styled(label, Style::default().fg(t.fg_dim)));
-        } else if turn.streaming {
-            meta.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+        } else if turn.streaming && turn.plan.is_none() {
+            sep(&mut meta);
             meta.extend(flat_braille_lattice_spans(turn.started_at, 2, t));
             meta.push(Span::styled(
                 format!(" {}", format_elapsed_live(turn.started_at)),
                 Style::default().fg(t.fg_dim),
             ));
         }
-        if !turn.streaming && !turn.tool_steps.is_empty() {
+        if total_sources > 0 {
+            meta.push(Span::raw("  "));
+            let arrow = if show_sources { "▾" } else { "▸" };
+            let src_label = format!(
+                " {arrow} {total_sources} source{} · Ctrl+S ",
+                if total_sources == 1 { "" } else { "s" }
+            );
+            meta.push(Span::styled(
+                src_label,
+                Style::default()
+                    .fg(if show_sources { t.accent } else { t.fg_dim })
+                    .bg(t.bg_surface),
+            ));
+        }
+        if !turn.streaming && turn.plan.is_none() && !turn.tool_steps.is_empty() {
             let hint = if show_tool_details {
                 "  ·  Ctrl+T hide trace"
             } else {
@@ -685,9 +1649,361 @@ fn append_turn_lines(
     }
 }
 
+/// Appends a compact orange `↻ fallback` chip when the secondary cloud planner produced this
+/// plan, e.g. `Plan · opus-low  ·  ↻ fallback` (the reason stays in the audit log).
+fn push_plan_fallback_chip(
+    spans: &mut Vec<Span<'_>>,
+    plan: &omafind_core::agent::PlanSnapshot,
+    t: &ThemePalette,
+) {
+    if plan.fallback_note.as_deref().is_none_or(str::is_empty) {
+        return;
+    }
+    spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+    spans.push(Span::styled(
+        "↻ fallback",
+        Style::default().fg(t.orange).add_modifier(Modifier::BOLD),
+    ));
+}
+
+fn render_plan_progress_card(
+    out: &mut Vec<Line<'_>>,
+    plan: &omafind_core::agent::PlanSnapshot,
+    streaming: bool,
+    expanded: bool,
+    started_at: Option<std::time::Instant>,
+    t: &ThemePalette,
+    width: usize,
+) {
+    use omafind_core::agent::PlanStepStatus;
+
+    // Stale provisional card (planning started but no DAG ever arrived, e.g. older saved chats):
+    // render nothing rather than a misleading `Plan · <model>` header with no steps.
+    if !plan.compiling && plan.steps.is_empty() && plan.intent_label.is_empty() {
+        return;
+    }
+
+    out.push(Line::raw(""));
+
+    // Phase 0 (`t = 0ms`): Live zero-PII compilation card rendered immediately before DAG arrives.
+    if plan.compiling {
+        let mut header = vec![
+            Span::styled("▎ ", Style::default().fg(t.accent)),
+            Span::styled(
+                format!("Plan · {}", plan.planner_label),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        push_plan_fallback_chip(&mut header, plan, t);
+        if plan.zero_pii {
+            header.push(Span::styled("  ·  zero-PII", Style::default().fg(t.green)));
+        }
+        header.push(Span::raw("   "));
+        header.push(Span::styled("━", Style::default().fg(t.accent)));
+        header.push(Span::styled("───────", Style::default().fg(t.border_muted)));
+        header.push(Span::styled("  compiling", Style::default().fg(t.fg_dim)));
+        out.push(Line::from(header));
+
+        let mut row = vec![Span::styled("▎  └─ ", Style::default().fg(t.border_muted))];
+        row.extend(flat_braille_lattice_spans(started_at, 2, t));
+        row.push(Span::raw("  "));
+        row.extend(shimmer_text_spans(
+            "Pseudonymizing entities & compiling execution DAG",
+            started_at,
+            t,
+        ));
+        row.push(Span::styled(
+            format!("  {}  ·  Esc cancel", format_elapsed_live(started_at)),
+            Style::default().fg(t.border_muted),
+        ));
+        out.push(Line::from(row));
+        return;
+    }
+
+    let total = plan.steps.len() + 1; // DAG retrieval steps + final local Qwen synthesis
+    let done_dag = plan
+        .steps
+        .iter()
+        .filter(|s| matches!(s.status, PlanStepStatus::Completed | PlanStepStatus::Skipped))
+        .count();
+    let done_total = done_dag + usize::from(plan.synth_status == PlanStepStatus::Completed);
+    let any_failed = plan
+        .steps
+        .iter()
+        .any(|s| s.status == PlanStepStatus::Failed)
+        || plan.synth_status == PlanStepStatus::Failed;
+
+    let rail_col = if any_failed {
+        t.red
+    } else if done_total >= total && !streaming {
+        t.green
+    } else {
+        t.accent
+    };
+
+    let compile_tag = plan
+        .compile_ms
+        .filter(|&m| m > 0)
+        .map(|m| {
+            if m >= 1000 {
+                format!(" ({:.1}s plan)", m as f64 / 1000.0)
+            } else {
+                format!(" ({m}ms plan)")
+            }
+        })
+        .unwrap_or_default();
+
+    // Collapsed 1-line architectural summary once completed (expand full DAG + blueprint via Ctrl+T).
+    if !streaming && !expanded {
+        let mut spans = vec![
+            Span::styled("▎ ", Style::default().fg(rail_col)),
+            Span::styled(
+                format!("Plan · {}", plan.planner_label),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        push_plan_fallback_chip(&mut spans, plan, t);
+        if plan.zero_pii {
+            spans.push(Span::styled("  ·  zero-PII", Style::default().fg(t.green)));
+        }
+        spans.push(Span::styled(
+            format!("  ·  ✓ {done_total}/{total} steps{compile_tag}"),
+            Style::default().fg(t.fg_dim),
+        ));
+        spans.push(Span::styled(
+            "  ·  Ctrl+T inspect",
+            Style::default().fg(t.border_muted),
+        ));
+        out.push(Line::from(spans));
+        return;
+    }
+
+    // Compact flat 8-segment progress bar (`━━━━────`).
+    let bar_len = 8usize;
+    let filled = ((done_total * bar_len) / total.max(1)).min(bar_len);
+    let mut header = vec![
+        Span::styled("▎ ", Style::default().fg(rail_col)),
+        Span::styled(
+            format!("Plan · {}", plan.planner_label),
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    push_plan_fallback_chip(&mut header, plan, t);
+    if plan.zero_pii {
+        header.push(Span::styled("  ·  zero-PII", Style::default().fg(t.green)));
+    }
+    if !plan.intent_label.is_empty() {
+        header.push(Span::styled(
+            format!("  ·  {}", plan.intent_label),
+            Style::default().fg(t.cyan),
+        ));
+    }
+    header.push(Span::raw("   "));
+    if filled > 0 {
+        header.push(Span::styled(
+            "━".repeat(filled),
+            Style::default().fg(rail_col),
+        ));
+    }
+    if filled < bar_len {
+        header.push(Span::styled(
+            "─".repeat(bar_len - filled),
+            Style::default().fg(t.border_muted),
+        ));
+    }
+    header.push(Span::styled(
+        format!("  {done_total}/{total}{compile_tag}"),
+        Style::default().fg(t.fg_dim),
+    ));
+    if !streaming && expanded {
+        header.push(Span::styled(
+            "  ·  Ctrl+T fold",
+            Style::default().fg(t.border_muted),
+        ));
+    }
+    out.push(Line::from(header));
+
+    // Render each DAG step with muted tree connector (`├─`), live status icon, step ID, label, dep arrow, and metrics.
+    let label_budget = width.saturating_sub(36).max(16);
+    for step in &plan.steps {
+        let mut row = vec![
+            Span::styled("▎ ", Style::default().fg(rail_col)),
+            Span::styled(" ├─ ", Style::default().fg(t.border_muted)),
+        ];
+        match step.status {
+            PlanStepStatus::Pending => {
+                row.push(Span::styled("○  ", Style::default().fg(t.border_muted)));
+                row.push(Span::styled(
+                    format!("{:<3}", step.id),
+                    Style::default().fg(t.border_muted),
+                ));
+                row.push(Span::styled(
+                    truncate_line(&step.label, label_budget),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            PlanStepStatus::Running => {
+                row.extend(flat_braille_lattice_spans(started_at, 2, t));
+                row.push(Span::raw(" "));
+                row.push(Span::styled(
+                    format!("{:<3}", step.id),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                ));
+                let trimmed = truncate_line(&step.label, label_budget);
+                row.extend(shimmer_text_spans(&trimmed, started_at, t));
+            }
+            PlanStepStatus::Completed => {
+                row.push(Span::styled("✓  ", Style::default().fg(t.green)));
+                row.push(Span::styled(
+                    format!("{:<3}", step.id),
+                    Style::default().fg(t.fg_dim),
+                ));
+                row.push(Span::styled(
+                    truncate_line(&step.label, label_budget),
+                    Style::default().fg(t.fg),
+                ));
+            }
+            PlanStepStatus::Skipped => {
+                row.push(Span::styled("–  ", Style::default().fg(t.border_muted)));
+                row.push(Span::styled(
+                    format!("{:<3}", step.id),
+                    Style::default().fg(t.border_muted),
+                ));
+                row.push(Span::styled(
+                    truncate_line(&step.label, label_budget),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            PlanStepStatus::Failed => {
+                row.push(Span::styled("✗  ", Style::default().fg(t.red)));
+                row.push(Span::styled(
+                    format!("{:<3}", step.id),
+                    Style::default().fg(t.red),
+                ));
+                row.push(Span::styled(
+                    truncate_line(&step.label, label_budget),
+                    Style::default().fg(t.red),
+                ));
+            }
+        }
+        if !step.depends_on.is_empty() {
+            row.push(Span::styled(
+                format!("  ← {}", step.depends_on.join(",")),
+                Style::default().fg(t.border_muted),
+            ));
+        }
+        if let Some(ref sum) = step.summary {
+            row.push(Span::styled(
+                format!("  ·  {sum}"),
+                Style::default().fg(if step.status == PlanStepStatus::Failed {
+                    t.red
+                } else {
+                    t.fg_dim
+                }),
+            ));
+        }
+        if let Some(ms) = step.elapsed_ms.filter(|&m| m > 0) {
+            row.push(Span::styled(
+                format!("  {ms}ms"),
+                Style::default().fg(t.border_muted),
+            ));
+        }
+        out.push(Line::from(row));
+    }
+
+    // Final local synthesis row (`└─`, `qwen2.5:3b` executing the blueprint on-device).
+    let synth_id = format!("s{}", plan.steps.len() + 1);
+    let synth_label = format!("Synthesize locally · {}", plan.synth_model);
+    let has_bp_below = expanded && !plan.blueprint.is_empty();
+    let branch = if has_bp_below { " ├─ " } else { " └─ " };
+    let mut srow = vec![
+        Span::styled("▎ ", Style::default().fg(rail_col)),
+        Span::styled(branch, Style::default().fg(t.border_muted)),
+    ];
+    match plan.synth_status {
+        PlanStepStatus::Pending => {
+            srow.push(Span::styled("○  ", Style::default().fg(t.border_muted)));
+            srow.push(Span::styled(
+                format!("{synth_id:<3}"),
+                Style::default().fg(t.border_muted),
+            ));
+            srow.push(Span::styled(synth_label, Style::default().fg(t.fg_dim)));
+        }
+        PlanStepStatus::Running => {
+            srow.extend(flat_braille_lattice_spans(started_at, 2, t));
+            srow.push(Span::raw(" "));
+            srow.push(Span::styled(
+                format!("{synth_id:<3}"),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ));
+            srow.extend(shimmer_text_spans(&synth_label, started_at, t));
+            srow.push(Span::styled(
+                format!("  {}  ·  Esc cancel", format_elapsed_live(started_at)),
+                Style::default().fg(t.border_muted),
+            ));
+        }
+        PlanStepStatus::Completed => {
+            srow.push(Span::styled("✓  ", Style::default().fg(t.green)));
+            srow.push(Span::styled(
+                format!("{synth_id:<3}"),
+                Style::default().fg(t.fg_dim),
+            ));
+            srow.push(Span::styled(synth_label, Style::default().fg(t.fg)));
+        }
+        PlanStepStatus::Skipped => {
+            srow.push(Span::styled("–  ", Style::default().fg(t.border_muted)));
+            srow.push(Span::styled(
+                format!("{synth_id:<3}"),
+                Style::default().fg(t.border_muted),
+            ));
+            srow.push(Span::styled(synth_label, Style::default().fg(t.fg_dim)));
+        }
+        PlanStepStatus::Failed => {
+            srow.push(Span::styled("✗  ", Style::default().fg(t.red)));
+            srow.push(Span::styled(
+                format!("{synth_id:<3}"),
+                Style::default().fg(t.red),
+            ));
+            srow.push(Span::styled(synth_label, Style::default().fg(t.red)));
+        }
+    }
+    out.push(Line::from(srow));
+
+    // When expanded via `Ctrl+T`, also show Gemini 4 Neon's re-hydrated synthesis blueprint.
+    if has_bp_below {
+        out.push(Line::from(vec![
+            Span::styled("▎ ", Style::default().fg(rail_col)),
+            Span::styled(" └─ ", Style::default().fg(t.border_muted)),
+            Span::styled(
+                "Blueprint",
+                Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        let bp_w = width.saturating_sub(12).max(20);
+        for item in plan.blueprint.iter().take(5) {
+            for (w_idx, wrapped) in wrap_words(item, bp_w).into_iter().enumerate() {
+                let bullet = if w_idx == 0 { "• " } else { "  " };
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
+                    Span::raw("     "),
+                    Span::styled(bullet, Style::default().fg(t.border_muted)),
+                    Span::styled(wrapped, Style::default().fg(t.fg_dim)),
+                ]));
+            }
+        }
+    }
+}
+
 fn human_tool_label(tool: &str) -> (&'static str, &'static str) {
     match tool {
         "search_local" => ("Searched local index", "Searching local index"),
+        "plan_dag" => ("Planned DAG", "Planning DAG (zero-PII)"),
         "plan_query" => ("Planned query", "Planning query"),
         "get_thread" => ("Read thread", "Reading thread"),
         "search_web" => ("Searched web", "Searching web"),
@@ -696,86 +2012,45 @@ fn human_tool_label(tool: &str) -> (&'static str, &'static str) {
         "search_documents" => ("Searched files", "Searching files"),
         "read_document" => ("Read file", "Reading file"),
         "resolve_context" => ("Resolved context", "Resolving context"),
-        "create_email_draft" => ("Created draft", "Creating draft"),
+        "create_email_draft" => ("Created email draft", "Creating email draft"),
+        "create_whatsapp_draft" => ("Created WhatsApp draft", "Creating WhatsApp draft"),
         _ => ("Ran tool", "Running tool"),
     }
 }
 
-fn truncate_line(s: &str, max_chars: usize) -> String {
+fn truncate_line(s: &str, max_cols: usize) -> String {
     let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.chars().count() <= max_chars {
+    if Span::raw(&clean).width() <= max_cols {
         return clean;
     }
-    let mut out: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_cols <= 1 {
+        return "…".into();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let mut buf = [0u8; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
     out.push('…');
     out
 }
 
-fn extract_domain(url: &str) -> String {
-    let rest = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
-    let host = rest.split('/').next().unwrap_or("");
-    host.strip_prefix("www.").unwrap_or(host).to_string()
-}
-
-/// Parses `[DOC] title (/a/b/c:1)`, `[MAIL] subject — Sender <a@b>`, `[WA] chat — sender`
-/// into clean `(tag, accent_color, primary, secondary)` components for single-line rendering.
-fn format_local_source_row(
-    raw: &str,
-    t: &ThemePalette,
-) -> Option<(&'static str, ratatui::style::Color, String, String)> {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("[DOC] ") {
-        let (title, loc) = match rest.rfind(" (") {
-            Some(idx) if rest.ends_with(')') => {
-                let path_part = &rest[idx + 2..rest.len() - 1];
-                let parent = std::path::Path::new(path_part.split(':').next().unwrap_or(path_part))
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(|n| format!("{n}/"))
-                    .unwrap_or_default();
-                (rest[..idx].trim().to_string(), parent)
-            }
-            _ => (rest.to_string(), String::new()),
-        };
-        return Some(("DOC", t.accent, title, loc));
+/// What `Enter` does for a source row, shown on the focused row.
+fn source_action_hint(src: &SourceRef) -> &'static str {
+    match src.kind {
+        _ if !src.is_actionable() => "↵ search",
+        SourceKind::Web => "↵ open in browser",
+        SourceKind::Mail | SourceKind::Wa => "↵ open thread",
+        SourceKind::Img => "↵ view image",
+        SourceKind::Doc => "↵ preview",
     }
-    if let Some(rest) = trimmed.strip_prefix("[MAIL] ") {
-        let (subj, sender) = rest
-            .split_once(" — ")
-            .map(|(a, b)| {
-                let clean_sender = b
-                    .split('<')
-                    .next()
-                    .unwrap_or(b)
-                    .trim()
-                    .trim_matches('"')
-                    .to_string();
-                (a.trim().to_string(), clean_sender)
-            })
-            .unwrap_or_else(|| (rest.to_string(), String::new()));
-        return Some(("MAIL", t.cyan, subj, sender));
-    }
-    if let Some(rest) = trimmed.strip_prefix("[WA] ") {
-        let (chat, sender) = rest
-            .split_once(" — ")
-            .map(|(a, b)| {
-                let clean_b = b.split(" (").next().unwrap_or(b).trim().to_string();
-                let clean_a = a.split(" (").next().unwrap_or(a).trim().to_string();
-                if clean_a.eq_ignore_ascii_case(&clean_b) {
-                    (clean_a, String::new())
-                } else {
-                    (clean_a, clean_b)
-                }
-            })
-            .unwrap_or_else(|| (rest.to_string(), String::new()));
-        return Some(("WA", t.green, chat, sender));
-    }
-    None
 }
 
 fn render_markdown_lines(
@@ -785,25 +2060,31 @@ fn render_markdown_lines(
     width: usize,
 ) {
     let mut in_code = false;
+    let mut code_fence_len = 0usize;
     let mut code_lang = String::new();
     let mut code_fence_indent = 0usize;
     let mut code_lines: Vec<String> = Vec::new();
 
     for (idx, raw) in text.lines().enumerate() {
         let trimmed_start = raw.trim_start();
-        if let Some(after_fence) = trimmed_start.strip_prefix("```") {
+        let fence_ticks = trimmed_start.bytes().take_while(|&b| b == b'`').count();
+        if fence_ticks >= 3 {
+            let after_fence = &trimmed_start[fence_ticks..];
             if !in_code {
                 in_code = true;
+                code_fence_len = fence_ticks;
                 code_lang = after_fence.trim().to_string();
                 code_fence_indent = raw.len() - trimmed_start.len();
                 code_lines.clear();
-            } else {
+                continue;
+            } else if fence_ticks >= code_fence_len && after_fence.trim().is_empty() {
                 crate::code_render::render_code_block(out, &code_lang, &code_lines, t, width);
                 in_code = false;
+                code_fence_len = 0;
                 code_lang.clear();
                 code_lines.clear();
+                continue;
             }
-            continue;
         }
         if in_code {
             let line = if code_fence_indent > 0 {
@@ -818,66 +2099,169 @@ fn render_markdown_lines(
         }
         if trimmed_start == "---" || trimmed_start == "***" {
             out.push(Line::styled(
-                "────────────────────────────────",
+                "─".repeat(width.min(32)),
                 Style::default().fg(t.border_muted),
             ));
-        } else if let Some(h) = trimmed_start
-            .strip_prefix("### ")
-            .or_else(|| trimmed_start.strip_prefix("## "))
-            .or_else(|| trimmed_start.strip_prefix("# "))
-        {
+        } else if let Some(h) = strip_markdown_heading(trimmed_start) {
             if idx > 0 && out.last().is_some_and(|l| l.width() > 0) {
                 out.push(Line::raw(""));
             }
-            out.push(Line::styled(
-                h.to_string(),
-                Style::default()
-                    .fg(t.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        } else if let Some(quote) = trimmed_start.strip_prefix("> ") {
-            let indent = if raw.starts_with("  ") { "  " } else { "" };
-            out.push(Line::from(vec![
-                Span::raw(indent),
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(quote.to_string(), Style::default().fg(t.fg_dim)),
-            ]));
+            let heading_spans: Vec<Span<'static>> = parse_inline_markdown(h, t)
+                .into_iter()
+                .map(|sp| {
+                    Span::styled(
+                        sp.content,
+                        sp.style.fg(t.fg_bright).add_modifier(Modifier::BOLD),
+                    )
+                })
+                .collect();
+            push_prewrapped_spans(out, heading_spans, width, 0);
+        } else if trimmed_start == ">" || trimmed_start.starts_with("> ") {
+            let quote = trimmed_start.strip_prefix("> ").unwrap_or("");
+            let indent: &'static str = if raw.starts_with("  ") { "  " } else { "" };
+            let prefix_w = indent.len() + 2;
+            if quote.trim().is_empty() {
+                out.push(Line::from(vec![
+                    Span::raw(indent),
+                    Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                ]));
+            } else {
+                let q_spans: Vec<Span<'static>> = parse_inline_markdown(quote, t)
+                    .into_iter()
+                    .map(|sp| Span::styled(sp.content, sp.style.fg(t.fg_dim)))
+                    .collect();
+                for row in
+                    wrap_inline_spans_words(q_spans, width.saturating_sub(prefix_w).max(10), 0)
+                {
+                    let mut line_spans = vec![
+                        Span::raw(indent),
+                        Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                    ];
+                    line_spans.extend(row);
+                    out.push(Line::from(line_spans));
+                }
+            }
         } else if let Some(item) = trimmed_start
             .strip_prefix("- ")
             .or_else(|| trimmed_start.strip_prefix("* "))
         {
-            let indent_spaces = raw.len() - trimmed_start.len();
-            let pad = " ".repeat(indent_spaces.min(6));
-            let mut spans = vec![
-                Span::raw(pad),
-                Span::styled("• ", Style::default().fg(t.accent)),
-            ];
-            spans.extend(parse_inline_markdown(item, t));
-            out.push(Line::from(spans));
+            let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
+            let pad = " ".repeat(indent_spaces);
+            // Normalize `- 1. Foo` double-bulleted numbered items cleanly to `1. Foo`.
+            if let Some((num_prefix, rest)) = parse_numbered_list_item(item.trim_start()) {
+                let bullet = format!("{num_prefix} ");
+                let hang = indent_spaces + bullet.len();
+                let mut spans = vec![
+                    Span::raw(pad),
+                    Span::styled(bullet, Style::default().fg(t.accent)),
+                ];
+                spans.extend(parse_inline_markdown(rest, t));
+                push_prewrapped_spans(out, spans, width, hang);
+            } else {
+                let mut spans = vec![
+                    Span::raw(pad),
+                    Span::styled("• ", Style::default().fg(t.accent)),
+                ];
+                spans.extend(parse_inline_markdown(item, t));
+                push_prewrapped_spans(out, spans, width, indent_spaces + 2);
+            }
         } else if let Some((num_prefix, rest)) = parse_numbered_list_item(trimmed_start) {
-            let indent_spaces = raw.len() - trimmed_start.len();
-            let pad = " ".repeat(indent_spaces.min(6));
+            let indent_spaces = (raw.len() - trimmed_start.len()).min(6);
+            let pad = " ".repeat(indent_spaces);
+            let bullet = format!("{num_prefix} ");
+            let hang = indent_spaces + bullet.len();
             let mut spans = vec![
                 Span::raw(pad),
-                Span::styled(
-                    format!("{num_prefix} "),
-                    Style::default().fg(t.accent),
-                ),
+                Span::styled(bullet, Style::default().fg(t.accent)),
             ];
             spans.extend(parse_inline_markdown(rest, t));
-            out.push(Line::from(spans));
+            push_prewrapped_spans(out, spans, width, hang);
         } else {
             // Avoid double blank lines right after a code block's trailing spacer.
             if trimmed_start.is_empty() && out.last().is_some_and(|l| l.width() == 0) {
                 continue;
             }
-            out.push(Line::from(parse_inline_markdown(raw, t)));
+            if trimmed_start.is_empty() {
+                out.push(Line::raw(""));
+            } else {
+                push_prewrapped_spans(out, parse_inline_markdown(raw, t), width, 0);
+            }
         }
     }
 
     // Flush live unclosed code blocks cleanly while tokens are still streaming.
     if in_code && !code_lines.is_empty() {
         crate::code_render::render_code_block(out, &code_lang, &code_lines, t, width);
+    }
+}
+
+fn strip_markdown_heading(trimmed_start: &str) -> Option<&str> {
+    let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed_start[hashes..].starts_with(' ') {
+        Some(trimmed_start[hashes + 1..].trim())
+    } else {
+        None
+    }
+}
+
+/// Tokenizes inline spans on whitespace word boundaries and pre-wraps them to `max_w` cells
+/// so `lines.len()` matches exact rendered row height (preventing clipped bottom lines on scroll).
+fn wrap_inline_spans_words(
+    spans: Vec<Span<'static>>,
+    max_w: usize,
+    cont_indent: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let mut tokens: Vec<(String, Style)> = Vec::new();
+    for sp in spans {
+        let s = sp.content.as_ref();
+        let style = sp.style;
+        if s.is_empty() {
+            continue;
+        }
+        if style.bg.is_some() {
+            tokens.push((s.to_string(), style));
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_ws: Option<bool> = None;
+        for ch in s.chars() {
+            let is_ws = ch == ' ';
+            if cur_ws == Some(is_ws) || cur_ws.is_none() {
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            } else {
+                tokens.push((std::mem::take(&mut cur), style));
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push((cur, style));
+        }
+    }
+    crate::code_render::wrap_styled_spans(tokens, max_w.max(8), cont_indent)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|(txt, st)| Span::styled(txt, st))
+                .collect()
+        })
+        .collect()
+}
+
+fn push_prewrapped_spans(
+    out: &mut Vec<Line<'_>>,
+    spans: Vec<Span<'static>>,
+    max_w: usize,
+    cont_indent: usize,
+) {
+    let total_w: usize = spans.iter().map(Span::width).sum();
+    if total_w <= max_w {
+        out.push(Line::from(spans));
+        return;
+    }
+    for row in wrap_inline_spans_words(spans, max_w, cont_indent) {
+        out.push(Line::from(row));
     }
 }
 
@@ -901,7 +2285,21 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
         let next_code = rest.find('`');
         let next_italic = rest
             .char_indices()
-            .find(|(i, c)| *c == '*' && !rest[*i..].starts_with("**"))
+            .find(|&(i, c)| {
+                if c != '*' || rest[i..].starts_with("**") {
+                    return false;
+                }
+                let prev_ok = i == 0
+                    || rest[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '[' | '"'));
+                let next_ok = rest[i + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|n| !n.is_whitespace() && n != '.' && n != '/');
+                prev_ok && next_ok
+            })
             .map(|(i, _)| i);
 
         // Pick whichever inline marker comes earliest in `rest`.
@@ -937,13 +2335,15 @@ fn parse_inline_markdown(line: &str, t: &ThemePalette) -> Vec<Span<'static>> {
                 if c > 0 {
                     spans.push(Span::styled(rest[..c].to_string(), Style::default().fg(t.fg)));
                 }
-                let after = &rest[c + 1..];
-                if let Some(end) = after.find('`') {
+                let tick_len = rest[c..].bytes().take_while(|&b| b == b'`').count();
+                let delim = &rest[c..c + tick_len];
+                let after = &rest[c + tick_len..];
+                if let Some(end) = after.find(delim) {
                     spans.push(Span::styled(
-                        format!(" {} ", &after[..end]),
+                        format!(" {} ", after[..end].trim()),
                         Style::default().fg(t.accent).bg(t.bg_dark),
                     ));
-                    rest = &after[end + 1..];
+                    rest = &after[end + tick_len..];
                 } else {
                     spans.push(Span::styled(rest[c..].to_string(), Style::default().fg(t.fg)));
                     break;
@@ -981,18 +2381,7 @@ fn lerp_color(
     b: ratatui::style::Color,
     t: f32,
 ) -> ratatui::style::Color {
-    let t = t.clamp(0.0, 1.0);
-    match (a, b) {
-        (ratatui::style::Color::Rgb(r1, g1, b1), ratatui::style::Color::Rgb(r2, g2, b2)) => {
-            let mix = |x: u8, y: u8| -> u8 {
-                (x as f32 + (y as f32 - x as f32) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            ratatui::style::Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
-        }
-        _ => b,
-    }
+    ThemePalette::lerp(a, b, t)
 }
 
 /// Clean word-wrapper preserving readability for compact user query pills.
@@ -1055,9 +2444,9 @@ fn flat_braille_lattice_at(secs: f32, cells: usize, t: &ThemePalette) -> Vec<Spa
     for cell in 0..n {
         let mut mask: u8 = 0;
         let mut energy_sum = 0.0_f32;
-        for col in 0..2 {
+        for (col, col_bits) in DOT_BITS.iter().enumerate() {
             let x = (cell * 2 + col) as f32;
-            for row in 0..4 {
+            for (row, &bit) in col_bits.iter().enumerate() {
                 let y = row as f32;
                 // Dual incommensurate 2D wave interference field across the sub-pixel lattice.
                 let w1 = (x * 0.92 - secs * 4.4).cos();
@@ -1065,7 +2454,7 @@ fn flat_braille_lattice_at(secs: f32, cells: usize, t: &ThemePalette) -> Vec<Spa
                 let v = 0.5 + 0.5 * (0.62 * w1 + 0.38 * w2);
                 energy_sum += v;
                 if v >= 0.54 {
-                    mask |= DOT_BITS[col][row];
+                    mask |= bit;
                 }
             }
         }
@@ -1131,8 +2520,13 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         Span::styled("↳ ", Style::default().fg(t.accent)),
     ];
     if hits.is_empty() {
+        let is_searching = app.search_in_flight || app.search_dirty_at.is_some();
         left_spans.push(Span::styled(
-            "searching local index…",
+            if is_searching {
+                "searching local index…"
+            } else {
+                "0 local matches  ·  Enter ask AI"
+            },
             Style::default().fg(t.fg_dim),
         ));
     } else {
@@ -1149,6 +2543,7 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ResultItem::Document(_) => ("DOC", t.accent),
                 ResultItem::Message(m) if m.connector == "whatsapp" => ("WA", t.green),
                 ResultItem::Message(_) => ("MAIL", t.cyan),
+                ResultItem::Draft(e) if e.draft.connector == "whatsapp" => ("WA DRF", t.green),
                 ResultItem::Draft(_) => ("DRAFT", t.yellow),
                 ResultItem::Artifact(_) => ("CHAT", t.magenta),
                 ResultItem::AskAi { .. } => ("AI", t.magenta),
@@ -1177,18 +2572,25 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     );
 }
 
-/// Clean borderless Live Recall Drawer (subtle top hairline + optional vertical divider for preview).
+/// Clean borderless Live Recall Drawer (subtle top hairline + optional floating vertical divider).
 fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let t = app.theme;
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .constraints([
+            Constraint::Length(1), // Top inset hairline separating from transcript
+            Constraint::Length(1), // Scope tabs + hit count bar
+            Constraint::Min(2),    // Split results | preview
+        ])
         .split(area);
 
+    draw_inset_hairline(frame, rows[0], t.border_muted, 3);
+
     // Drawer header bar: scope tabs on left, hit count + latency on right.
-    let mut h_spans = vec![
-        Span::styled("   Live Recall  ", Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD)),
-    ];
+    let mut h_spans = vec![Span::styled(
+        "   LIVE RECALL  ",
+        Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
+    )];
     for tab in ScopeTab::ALL {
         let active = tab == app.scope;
         let st = if active {
@@ -1204,14 +2606,21 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
     }
 
     let hit_count = app.non_ask_hits().len();
-    let meta = match app.last_search_ms {
-        Some(ms) => format!("{hit_count} hits · {ms}ms  "),
-        None => format!("{hit_count} hits  "),
+    let total_items = app.items.len();
+    let pos_prefix = if total_items > 0 {
+        format!("{}/{total_items} · ", app.selected.min(total_items - 1) + 1)
+    } else {
+        String::new()
     };
+    let meta = match app.last_search_ms {
+        Some(ms) => format!("{pos_prefix}{hit_count} hits · {ms}ms  "),
+        None => format!("{pos_prefix}{hit_count} hits  "),
+    };
+    let meta_w = (Span::raw(&meta).width() + 2).min(rows[1].width as usize / 2) as u16;
     let h_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(20), Constraint::Length((meta.len() + 2) as u16)])
-        .split(rows[0]);
+        .constraints([Constraint::Min(20), Constraint::Length(meta_w)])
+        .split(rows[1]);
 
     frame.render_widget(
         Paragraph::new(Line::from(h_spans)).style(Style::default().bg(t.bg_dark)),
@@ -1228,18 +2637,37 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
         .selected_item()
         .is_some_and(|it| !matches!(it, ResultItem::AskAi { .. }));
 
-    if has_preview && rows[1].width >= 76 {
+    if has_preview && rows[2].width >= 76 {
         let panes = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-            .split(rows[1]);
+            .constraints([
+                Constraint::Percentage(44),
+                Constraint::Length(1),
+                Constraint::Percentage(56),
+            ])
+            .split(rows[2]);
         app.last_layout.recall_list = panes[0];
-        app.last_layout.recall_preview = panes[1];
+        app.last_layout.recall_preview = panes[2];
         draw_results_list(frame, app, panes[0], true);
-        draw_preview_pane(frame, app, panes[1], true);
+        draw_floating_vdivider(frame, panes[1], t.border_muted, t.bg_dark);
+        draw_preview_pane(frame, app, panes[2], true);
     } else {
-        app.last_layout.recall_list = rows[1];
-        draw_results_list(frame, app, rows[1], true);
+        app.last_layout.recall_list = rows[2];
+        draw_results_list(frame, app, rows[2], true);
+    }
+}
+
+fn slash_cmd_meta(cmd: &str, t: &ThemePalette) -> (&'static str, ratatui::style::Color, &'static str) {
+    match cmd {
+        "/plan" | "/deep" | "/screen" => ("AI  ", t.magenta, ""),
+        "/agy" => ("AI  ", t.magenta, "Ctrl+G"),
+        "/search" => ("FIND", t.accent, "Ctrl+F"),
+        "/docs" | "/images" | "/img" | "/mail" | "/wa" | "/contacts" => ("FIND", t.accent, ""),
+        "/copy" => ("ACT ", t.yellow, "Ctrl+Y"),
+        "/p" | "/protocols" | "/drafts" | "/roots" | "/reindex" => ("ACT ", t.yellow, ""),
+        "/clear" | "/new" => ("SYS ", t.cyan, "Ctrl+L"),
+        "/stats" => ("SYS ", t.cyan, "Ctrl+O"),
+        _ => ("SYS ", t.cyan, ""),
     }
 }
 
@@ -1250,48 +2678,154 @@ fn draw_slash_drawer(
     area: Rect,
 ) {
     let t = &app.theme;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(area);
-
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            "   Commands  ·  Tab complete  ·  Enter run",
-            Style::default().fg(t.fg_dim),
-        ))
-        .style(Style::default().bg(t.bg_dark)),
-        rows[0],
-    );
-
-    let items: Vec<ListItem<'_>> = matches
-        .iter()
-        .take(7)
-        .map(|(cmd, desc)| {
-            ListItem::new(Line::from(vec![
-                Span::styled(
-                    format!("   {cmd:<11} "),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(*desc, Style::default().fg(t.fg_dim)),
-            ]))
-        })
-        .collect();
-
-    let mut state = ListState::default();
-    if !items.is_empty() {
-        state.select(Some(app.slash_selected.min(items.len() - 1)));
+    let pad_x: u16 = 3;
+    let total = matches.len();
+    if total == 0 || area.height < 2 || area.width <= pad_x * 2 + 8 {
+        return;
     }
 
-    let list = List::new(items)
-        .style(Style::default().bg(t.bg_dark))
-        .highlight_style(
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    // 1. Clean inset hairline separating transcript from command palette.
+    draw_inset_hairline(frame, rows[0], t.border_muted, pad_x as usize);
+
+    let inset_hdr = Rect {
+        x: rows[1].x + pad_x,
+        y: rows[1].y,
+        width: rows[1].width.saturating_sub(pad_x * 2),
+        height: 1,
+    };
+    let inset_list = Rect {
+        x: rows[2].x + pad_x,
+        y: rows[2].y,
+        width: rows[2].width.saturating_sub(pad_x * 2),
+        height: rows[2].height,
+    };
+
+    let selected = app.slash_selected.min(total - 1);
+    let visible_rows = (inset_list.height as usize).clamp(1, 8);
+    let start_idx = if selected >= visible_rows {
+        (selected + 1 - visible_rows).min(total.saturating_sub(visible_rows))
+    } else {
+        0
+    };
+    let end_idx = (start_idx + visible_rows).min(total);
+
+    // 2. Micro-header aligned strictly to the 3-cell inset box with live `idx / total` counter.
+    let counter_label = format!(" {} / {} ", selected + 1, total);
+    let hdr_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Min(12),
+            Constraint::Length(counter_label.chars().count() as u16 + 1),
+        ])
+        .split(inset_hdr);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "  COMMANDS",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "   ↑↓ select  ·  Tab complete  ·  Enter run",
+                Style::default().fg(t.border_muted),
+            ),
+        ]))
+        .style(Style::default().bg(t.bg_dark)),
+        hdr_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(counter_label, Style::default().fg(t.fg_dim)))
+            .right_aligned()
+            .style(Style::default().bg(t.bg_dark)),
+        hdr_cols[1],
+    );
+
+    // 3. Windowed architectural rows with left rail, semantic category tag, and right shortcut chip.
+    let row_w = inset_list.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(end_idx - start_idx);
+    for (rel_i, &(cmd, desc)) in matches[start_idx..end_idx].iter().enumerate() {
+        let abs_i = start_idx + rel_i;
+        let is_sel = abs_i == selected;
+        let row_bg = if is_sel { t.bg_selection } else { t.bg_dark };
+        let (cat, cat_col, shortcut) = slash_cmd_meta(cmd, t);
+
+        let rail = if is_sel {
+            Span::styled("▎ ", Style::default().fg(t.accent).bg(row_bg))
+        } else {
+            Span::styled("  ", Style::default().bg(row_bg))
+        };
+        let cat_span = Span::styled(
+            format!("{cat} "),
             Style::default()
-                .bg(t.bg_selection)
-                .fg(t.fg_bright)
+                .fg(if is_sel { cat_col } else { lerp_color(t.bg_dark, cat_col, 0.78) })
+                .bg(row_bg)
                 .add_modifier(Modifier::BOLD),
         );
-    frame.render_stateful_widget(list, rows[1], &mut state);
+        let cmd_text = format!("{cmd:<11}");
+        let cmd_span = Span::styled(
+            cmd_text,
+            Style::default()
+                .fg(if is_sel { t.fg_bright } else { t.accent })
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+
+        let right_chip = if shortcut.is_empty() {
+            String::new()
+        } else {
+            format!("  {shortcut} ")
+        };
+        let right_w = right_chip.chars().count();
+        // Fixed prefix: `▎ ` (2) + `FIND ` (5) + `{cmd:<11}` (11) + `  ` (2) = 20 cols.
+        let desc_budget = row_w.saturating_sub(20 + right_w + 1).max(8);
+        let desc_trunc = truncate_line(desc, desc_budget);
+        let desc_w = Span::raw(&desc_trunc).width();
+        let used = 20 + desc_w + right_w;
+        let fill_spaces = row_w.saturating_sub(used);
+
+        let mut spans = vec![
+            rail,
+            cat_span,
+            cmd_span,
+            Span::styled("  ", Style::default().bg(row_bg)),
+            Span::styled(
+                desc_trunc,
+                Style::default()
+                    .fg(if is_sel { t.fg } else { t.fg_dim })
+                    .bg(row_bg),
+            ),
+        ];
+        if fill_spaces > 0 {
+            spans.push(Span::styled(
+                " ".repeat(fill_spaces),
+                Style::default().bg(row_bg),
+            ));
+        }
+        if !right_chip.is_empty() {
+            spans.push(Span::styled(
+                right_chip,
+                Style::default()
+                    .fg(if is_sel { t.accent } else { t.border_muted })
+                    .bg(row_bg),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(t.bg_dark)),
+        inset_list,
+    );
 }
 
 /// Sculpted inset prompt bar: aligned cleanly to the 3-cell horizontal grid with inset
@@ -1320,8 +2854,12 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         UiMode::Chat if !app.chat_auto_scroll && app.chat_max_scroll > 0 => {
             format!(" ↑ {}/{} · PgDn bottom ", app.chat_scroll, app.chat_max_scroll)
         }
-        UiMode::Chat if !app.turns.is_empty() => format!(" {} turns · / help ", app.turns.len()),
-        UiMode::Chat => " / commands ".to_string(),
+        UiMode::Chat if !app.turns.is_empty() => format!(
+            " {} turn{} ",
+            app.turns.len(),
+            if app.turns.len() == 1 { "" } else { "s" }
+        ),
+        UiMode::Chat => String::new(),
         UiMode::Search => match app.last_search_ms {
             Some(ms) => format!(" {} hits · {ms}ms ", app.items.len()),
             None => format!(" {} hits ", app.items.len()),
@@ -1329,6 +2867,18 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         UiMode::History => {
             let n = app.filtered_history_threads().len();
             format!(" {n} chat{} ", if n == 1 { "" } else { "s" })
+        }
+        UiMode::Audit => {
+            let n = app.filtered_audit_entries().len();
+            format!(" ● live · {n} event{} ", if n == 1 { "" } else { "s" })
+        }
+        UiMode::Contacts => {
+            let n = app.filtered_contacts().len();
+            format!(" {n} contact{} ", if n == 1 { "" } else { "s" })
+        }
+        UiMode::Protocols => {
+            let n = app.filtered_protocols().len();
+            format!(" {n} recipe{} ", if n == 1 { "" } else { "s" })
         }
     };
     let inset_w: u16 = 3;
@@ -1345,13 +2895,34 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .split(inner_bar);
 
     let inner_width = cols[0].width.saturating_sub(4) as usize;
-    let chars: Vec<char> = app.query.chars().collect();
-    let scroll_x = if inner_width > 0 && app.cursor_pos >= inner_width {
-        app.cursor_pos + 1 - inner_width
-    } else {
-        0
-    };
-    let visible_query: String = chars.iter().skip(scroll_x).take(inner_width).collect();
+    let cursor_byte = app.query_byte_idx(app.cursor_pos);
+    let prefix_before_cursor = &app.query[..cursor_byte];
+    let cursor_col_total = Span::raw(prefix_before_cursor).width();
+    let mut scroll_byte = 0usize;
+    let mut scroll_cols = 0usize;
+    if inner_width > 0 && cursor_col_total >= inner_width {
+        let target_skip = cursor_col_total + 1 - inner_width;
+        for (b_idx, ch) in prefix_before_cursor.char_indices() {
+            if scroll_cols >= target_skip {
+                scroll_byte = b_idx;
+                break;
+            }
+            let mut buf = [0u8; 4];
+            scroll_cols += Span::raw(&*ch.encode_utf8(&mut buf)).width();
+            scroll_byte = b_idx + ch.len_utf8();
+        }
+    }
+    let mut visible_query = String::new();
+    let mut vis_cols = 0usize;
+    for ch in app.query[scroll_byte..].chars() {
+        let mut buf = [0u8; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if vis_cols + cw > inner_width {
+            break;
+        }
+        visible_query.push(ch);
+        vis_cols += cw;
+    }
 
     let placeholder = match app.mode {
         UiMode::Chat => {
@@ -1363,6 +2934,9 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         }
         UiMode::Search => "Filter docs, emails, WhatsApp, drafts (Esc returns to Chat)…",
         UiMode::History => "Filter previous chats by title, prompt, or answer (Enter resumes, Esc returns)…",
+        UiMode::Audit => "Filter triggers by verb, command, /ok code, trace, or reply (Tab status, Esc returns)…",
+        UiMode::Contacts => "Filter contacts by name, email, handle, or alias (Tab channel, Enter messages, Esc back)…",
+        UiMode::Protocols => "Filter protocols — or type a new name and press Ctrl+N (Enter / Ctrl+E edits in $EDITOR)…",
     };
 
     let input_line = if app.query.is_empty() {
@@ -1396,11 +2970,972 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
     draw_inset_hairline(frame, rows[2], t.border_muted, 3);
 
-    if !app.show_observability {
-        let rel_cursor = app.cursor_pos.saturating_sub(scroll_x) as u16;
+    if !app.show_observability && cols[0].width >= 4 {
+        let rel_cursor = cursor_col_total.saturating_sub(scroll_cols) as u16;
         let x = (cols[0].x + 3 + rel_cursor).min(cols[0].x + cols[0].width.saturating_sub(1));
         let y = cols[0].y;
         frame.set_cursor_position((x, y));
+    }
+}
+
+/// Draws an inset floating vertical hairline (`│`) recessed 1 row at top and bottom.
+fn draw_floating_vdivider(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    color: ratatui::style::Color,
+    bg: ratatui::style::Color,
+) {
+    let h = area.height as usize;
+    let lines: Vec<Line<'_>> = (0..h)
+        .map(|row| {
+            if h >= 4 && (row == 0 || row + 1 == h) {
+                Line::styled(" ", Style::default().bg(bg))
+            } else {
+                Line::styled("│", Style::default().fg(color).bg(bg))
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(bg)), area);
+}
+
+/// Renders a quiet 1-row pane micro-header aligned cleanly inside a pane.
+#[allow(clippy::too_many_arguments)]
+fn draw_pane_micro_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    left_label: &str,
+    left_detail: &str,
+    right_meta: &str,
+    pad_left: usize,
+    pad_right: usize,
+    t: &ThemePalette,
+    bg: ratatui::style::Color,
+) {
+    let right_w = if right_meta.is_empty() {
+        0
+    } else {
+        (Span::raw(right_meta).width() + pad_right + 1).min(area.width as usize / 2) as u16
+    };
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(8), Constraint::Length(right_w)])
+        .split(area);
+
+    let mut left_spans = vec![
+        Span::raw(" ".repeat(pad_left)),
+        Span::styled(
+            left_label.to_string(),
+            Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !left_detail.is_empty() {
+        left_spans.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+        left_spans.push(Span::styled(
+            left_detail.to_string(),
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(bg)),
+        cols[0],
+    );
+    if right_w > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                format!("{right_meta}{}", " ".repeat(pad_right)),
+                Style::default().fg(t.fg_dim),
+            ))
+            .right_aligned()
+            .style(Style::default().bg(bg)),
+            cols[1],
+        );
+    }
+}
+
+fn short_path_display(raw: &str) -> String {
+    let home = omafind_core::paths::home_dir();
+    let home_str = home.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(home_str.as_ref()) {
+        if rest.is_empty() {
+            "~".into()
+        } else if rest.starts_with('/') {
+            format!("~{rest}")
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
+fn short_parent_dir(raw: &str) -> String {
+    let short = short_path_display(raw);
+    match short.rfind('/') {
+        Some(0) => "/".into(),
+        Some(idx) => format!("{}/", &short[..idx]),
+        None => String::new(),
+    }
+}
+
+/// Splits `"Alex Rivera <alex@example.com>"` -> `("Alex Rivera", Some("alex@example.com"))`
+/// and strips noisy WhatsApp numeric JID suffixes like `" (100000000000001)"`.
+fn clean_sender_parts(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((name, rest)) = trimmed.split_once('<') {
+        let addr = rest.trim_end_matches('>').trim();
+        let clean_name = name.trim().trim_matches('"');
+        if clean_name.is_empty() {
+            return (addr.to_string(), None);
+        }
+        return (
+            clean_name.to_string(),
+            (!addr.is_empty()).then(|| addr.to_string()),
+        );
+    }
+    if let Some((base, suffix)) = trimmed.rsplit_once(" (") {
+        let inner = suffix.trim_end_matches(')');
+        if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+            return (base.trim().to_string(), None);
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Formats `"YYYY-MM-DD HH:MM:SS"` into compact `"Dec 10"` or `"Dec 10 · 10:15"`.
+fn format_compact_date(unix_secs: i64, with_time: bool) -> String {
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    let full = format_unix_local(unix_secs);
+    let mut parts = full.split_whitespace();
+    let date = parts.next().unwrap_or("");
+    let time = parts.next().unwrap_or("");
+    let mut d_parts = date.split('-');
+    let _yr = d_parts.next();
+    let mon_num = d_parts.next().unwrap_or("");
+    let day = d_parts.next().unwrap_or("").trim_start_matches('0');
+    let mon = match mon_num {
+        "01" => "Jan",
+        "02" => "Feb",
+        "03" => "Mar",
+        "04" => "Apr",
+        "05" => "May",
+        "06" => "Jun",
+        "07" => "Jul",
+        "08" => "Aug",
+        "09" => "Sep",
+        "10" => "Oct",
+        "11" => "Nov",
+        "12" => "Dec",
+        _ => return full.chars().take(10).collect(),
+    };
+    let day_str = if day.is_empty() { "0" } else { day };
+    if with_time && time.len() >= 5 {
+        format!("{mon} {day_str} · {}", &time[..5])
+    } else {
+        format!("{mon} {day_str}")
+    }
+}
+
+fn format_scroll_badge(scroll: u16, max_scroll: u16) -> String {
+    if max_scroll == 0 {
+        return String::new();
+    }
+    let pct = ((scroll.min(max_scroll) as usize * 100) / max_scroll as usize).min(100);
+    format!("↑↓ {pct}%")
+}
+
+/// Structured 2-line architectural navigation card shared across `/search`, `/history`, and `/audit`
+/// left panes: full-height `▎` accent rail, uniform rectangular `bg_selection` highlight,
+/// exact display-width alignment, and 1-row breathing rhythm between cards.
+struct NavCard {
+    rail_color: ratatui::style::Color,
+    status_glyph: Option<(&'static str, ratatui::style::Color)>,
+    tag: &'static str,
+    tag_color: ratatui::style::Color,
+    title: String,
+    right_meta: String,
+    right_color: Option<ratatui::style::Color>,
+    subtitle: Vec<(String, ratatui::style::Color)>,
+}
+
+/// Compact 1-line navigation row used inside the inline `Live Recall` drawer.
+struct CompactNavRow {
+    rail_color: ratatui::style::Color,
+    tag: &'static str,
+    tag_color: ratatui::style::Color,
+    title: String,
+    right_meta: String,
+}
+
+/// Strips raw Markdown markers, code-fence delimiters, horizontal rules, `*◆ omafind*` headers,
+/// and `[YYYY-MM-DD HH:MM] Sender:` thread digest prefixes into clean 1-line prose for left-pane subtitles.
+fn clean_preview_excerpt(raw: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut code_fallback: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut in_fence = false;
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if t.is_empty() {
+            continue;
+        }
+        if in_fence {
+            if code_fallback.len() < 16 {
+                for tok in t.split_whitespace() {
+                    code_fallback.push(tok.to_string());
+                }
+            }
+            continue;
+        }
+        if t.trim_start_matches('*').starts_with("◆ omafind")
+            || t.starts_with("Chat Session:")
+            || t.starts_with("*Chat Session:*")
+            || t.starts_with("Session:")
+            || t.starts_with("*Session:*")
+            || t.chars()
+                .all(|c| matches!(c, '─' | '━' | '-' | '=' | '*' | ' '))
+        {
+            continue;
+        }
+
+        let mut cleaned = t;
+        // Strip leading ATX `#`, blockquote `>`, or bullet markers (`- `, `• `, `* `).
+        while let Some(rest) = cleaned.strip_prefix('#') {
+            cleaned = rest.trim_start();
+        }
+        if let Some(rest) = cleaned.strip_prefix('>') {
+            cleaned = rest.trim_start();
+        }
+        for b in ["- [x] ", "- [ ] ", "- ", "• ", "* ", "☑ ", "☐ "] {
+            if let Some(rest) = cleaned.strip_prefix(b) {
+                cleaned = rest.trim_start();
+                break;
+            }
+        }
+        // Strip `[2026-12-10 18:00:00] Sender: ` hydrated thread digest prefix if present.
+        if cleaned.starts_with('[') {
+            if let Some(close_br) = cleaned.find("] ") {
+                if close_br <= 24 {
+                    let after_ts = &cleaned[close_br + 2..];
+                    if let Some(colon) = after_ts.find(": ") {
+                        if colon <= 36 {
+                            cleaned = after_ts[colon + 2..].trim_start();
+                        }
+                    }
+                }
+            }
+        }
+
+        let plain = strip_inline_markup_for_excerpt(cleaned);
+        for tok in plain.split_whitespace() {
+            if tok.is_empty() {
+                continue;
+            }
+            total_chars += tok.chars().count() + 1;
+            words.push(tok.to_string());
+            if total_chars >= 120 {
+                return words.join(" ");
+            }
+        }
+    }
+    if words.is_empty() {
+        code_fallback.join(" ")
+    } else {
+        words.join(" ")
+    }
+}
+
+fn strip_inline_markup_for_excerpt(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &s[i..];
+        // Collapse Markdown links `[Label](url)` -> `Label`.
+        if bytes[i] == b'[' {
+            if let Some(close_b) = rest.find("](") {
+                let after_open_p = &rest[close_b + 2..];
+                if let Some(close_p) = after_open_p.find(')') {
+                    let lbl = &rest[1..close_b];
+                    out.push_str(&lbl.replace(['*', '_', '`'], ""));
+                    i += close_b + 2 + close_p + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("i < len");
+        if !matches!(ch, '*' | '`' | '~') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn split_at_display_width(s: &str, max_w: usize) -> (&str, &str) {
+    if max_w == 0 || s.is_empty() {
+        return ("", s);
+    }
+    let mut last_fit_byte = 0usize;
+    let mut last_space_byte = None;
+    let mut used = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let mut buf = [0u8; 4];
+        let cw = Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if used + cw > max_w {
+            if let Some(sp) = last_space_byte.filter(|&sp| sp > 0 && sp * 2 >= last_fit_byte) {
+                return (s[..sp].trim_end(), s[sp..].trim_start());
+            }
+            if last_fit_byte == 0 {
+                let end = idx + ch.len_utf8();
+                return (&s[..end], s[end..].trim_start());
+            }
+            return (&s[..last_fit_byte], s[last_fit_byte..].trim_start());
+        }
+        used += cw;
+        last_fit_byte = idx + ch.len_utf8();
+        if ch.is_whitespace() {
+            last_space_byte = Some(idx);
+        }
+    }
+    (s, "")
+}
+
+/// Wraps `(text, fg_color)` metadata segments cleanly across up to `max_lines` rows of width
+/// `budget` without clipping metadata mid-phrase or leaving dangling `" · "` separators.
+fn wrap_subtitle_spans(
+    segments: &[(String, ratatui::style::Color)],
+    budget: usize,
+    max_lines: usize,
+    t: &ThemePalette,
+    row_bg: ratatui::style::Color,
+    is_sel: bool,
+) -> Vec<(Vec<Span<'static>>, usize)> {
+    if budget < 4 || max_lines == 0 || segments.is_empty() {
+        return vec![(Vec::new(), 0)];
+    }
+
+    let lifted_dim = ThemePalette::lerp(t.fg, t.fg_dim, 0.25);
+    let mut out_lines: Vec<(Vec<(String, ratatui::style::Color)>, usize)> = Vec::new();
+    let mut cur: Vec<(String, ratatui::style::Color)> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut pending_sep = false;
+
+    'outer: for (raw_txt, raw_col) in segments {
+        if raw_txt.is_empty() {
+            continue;
+        }
+        if raw_txt.trim() == "·" {
+            if !cur.is_empty() || !out_lines.is_empty() {
+                pending_sep = true;
+            }
+            continue;
+        }
+        let eff_col = if is_sel {
+            if *raw_col == t.fg_dim {
+                lifted_dim
+            } else {
+                *raw_col
+            }
+        } else if *raw_col == t.fg || *raw_col == t.fg_bright || *raw_col == t.cyan {
+            t.fg_dim
+        } else {
+            *raw_col
+        };
+
+        let mut rem = raw_txt.trim();
+        while !rem.is_empty() {
+            if cur.is_empty() {
+                pending_sep = false;
+                let rw = Span::raw(rem).width();
+                if rw <= budget {
+                    cur.push((rem.to_string(), eff_col));
+                    cur_w += rw;
+                    break;
+                }
+                if out_lines.len() + 1 < max_lines {
+                    let (head, tail) = split_at_display_width(rem, budget);
+                    let hw = Span::raw(head).width();
+                    cur.push((head.to_string(), eff_col));
+                    cur_w += hw;
+                    out_lines.push((std::mem::take(&mut cur), cur_w));
+                    cur_w = 0;
+                    rem = tail;
+                    continue;
+                }
+                let trunc = truncate_line(rem, budget);
+                let tw = Span::raw(trunc.as_str()).width();
+                if tw > 0 {
+                    cur.push((trunc, eff_col));
+                    cur_w += tw;
+                }
+                break 'outer;
+            } else {
+                let sep_w = if pending_sep { 3 } else { 0 };
+                let rw = Span::raw(rem).width();
+                if cur_w + sep_w + rw <= budget {
+                    if pending_sep {
+                        cur.push((" · ".to_string(), t.border_muted));
+                        cur_w += 3;
+                        pending_sep = false;
+                    }
+                    cur.push((rem.to_string(), eff_col));
+                    cur_w += rw;
+                    break;
+                }
+                let avail_here = budget.saturating_sub(cur_w + sep_w);
+                if out_lines.len() + 1 < max_lines {
+                    // Wrap cleanly to a fresh line when segment fits there or remaining room is tiny.
+                    if rw <= budget || avail_here < 12 {
+                        out_lines.push((std::mem::take(&mut cur), cur_w));
+                        cur_w = 0;
+                        pending_sep = false;
+                        continue;
+                    }
+                    if pending_sep {
+                        cur.push((" · ".to_string(), t.border_muted));
+                        cur_w += 3;
+                        pending_sep = false;
+                    }
+                    let (head, tail) = split_at_display_width(rem, avail_here);
+                    let hw = Span::raw(head).width();
+                    if hw > 0 {
+                        cur.push((head.to_string(), eff_col));
+                        cur_w += hw;
+                    }
+                    out_lines.push((std::mem::take(&mut cur), cur_w));
+                    cur_w = 0;
+                    rem = tail;
+                    continue;
+                }
+                if avail_here >= 4 {
+                    if pending_sep {
+                        cur.push((" · ".to_string(), t.border_muted));
+                        cur_w += 3;
+                    }
+                    let trunc = truncate_line(rem, avail_here);
+                    let tw = Span::raw(trunc.as_str()).width();
+                    if tw > 0 {
+                        cur.push((trunc, eff_col));
+                        cur_w += tw;
+                    }
+                }
+                break 'outer;
+            }
+        }
+    }
+
+    if !cur.is_empty() && out_lines.len() < max_lines {
+        out_lines.push((cur, cur_w));
+    }
+    if out_lines.is_empty() {
+        return vec![(Vec::new(), 0)];
+    }
+
+    out_lines
+        .into_iter()
+        .map(|(pieces, used)| {
+            let spans = pieces
+                .into_iter()
+                .map(|(txt, col)| Span::styled(txt, Style::default().fg(col).bg(row_bg)))
+                .collect();
+            (spans, used)
+        })
+        .collect()
+}
+
+fn render_empty_left_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    headline: &str,
+    hint: &str,
+    t: &ThemePalette,
+    pane_bg: ratatui::style::Color,
+) {
+    let inner_w = area.width.saturating_sub(6).max(12) as usize;
+    let mut lines = Vec::new();
+    if area.height >= 4 {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::from(vec![
+        Span::raw("   "),
+        Span::styled(
+            truncate_line(headline, inner_w),
+            Style::default().fg(t.fg_dim).bg(pane_bg),
+        ),
+    ]));
+    if !hint.is_empty() {
+        lines.push(Line::from(vec![
+            Span::raw("   "),
+            Span::styled(
+                truncate_line(hint, inner_w),
+                Style::default().fg(t.border_muted).bg(pane_bg),
+            ),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(pane_bg)),
+        area,
+    );
+}
+
+fn draw_nav_card_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    cards: &[NavCard],
+    selected_idx: usize,
+    t: &ThemePalette,
+    pane_bg: ratatui::style::Color,
+) {
+    if area.height == 0 || area.width < 10 {
+        return;
+    }
+    let top_pad = usize::from(area.height >= 5);
+    let avail_rows = (area.height as usize).saturating_sub(top_pad);
+    if avail_rows == 0 {
+        return;
+    }
+
+    let outer_l = 3usize;
+    let outer_r = 2usize;
+    let card_w = (area.width as usize)
+        .saturating_sub(outer_l + outer_r)
+        .max(8);
+    let content_w = card_w.saturating_sub(3);
+
+    let use_spacer = avail_rows >= 8;
+    let max_sub_lines = if avail_rows >= 14 { 3 } else { 2 };
+    let clamped_sel = selected_idx.min(cards.len().saturating_sub(1));
+
+    let tag_col_w = cards
+        .iter()
+        .filter(|c| !c.tag.is_empty())
+        .map(|c| Span::raw(c.tag.trim_end()).width())
+        .max()
+        .map(|w| w.max(4))
+        .unwrap_or(0);
+    let muted_meta = ThemePalette::lerp(t.fg_dim, pane_bg, 0.2);
+
+    struct BuiltCard {
+        lines: Vec<Line<'static>>,
+    }
+
+    let built_cards: Vec<BuiltCard> = cards
+        .iter()
+        .enumerate()
+        .map(|(idx, card)| {
+            let is_sel = idx == clamped_sel;
+            let row_bg = if is_sel { t.bg_selection } else { pane_bg };
+
+            let rail_span = if is_sel {
+                Span::styled(
+                    "▎ ",
+                    Style::default()
+                        .fg(card.rail_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled("  ", Style::default().bg(row_bg))
+            };
+
+            let mut l1: Vec<Span<'static>> = Vec::with_capacity(10);
+            l1.push(Span::styled(
+                " ".repeat(outer_l),
+                Style::default().bg(pane_bg),
+            ));
+            l1.push(rail_span.clone());
+
+            let mut prefix_w = 0usize;
+            if let Some((glyph, g_col)) = card.status_glyph {
+                let gs = format!("{glyph} ");
+                prefix_w += Span::raw(gs.as_str()).width();
+                l1.push(Span::styled(
+                    gs,
+                    Style::default()
+                        .fg(g_col)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            if !card.tag.is_empty() {
+                let trimmed_tag = card.tag.trim_end();
+                let ts = format!("{trimmed_tag:<tag_col_w$} ");
+                prefix_w += Span::raw(ts.as_str()).width();
+                let tag_style = if is_sel || trimmed_tag == "✦ AI" {
+                    Style::default()
+                        .fg(card.tag_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(t.fg_dim).bg(row_bg)
+                };
+                l1.push(Span::styled(ts, tag_style));
+            }
+
+            let right_w = Span::raw(card.right_meta.as_str()).width();
+            let right_reserve = if right_w > 0 { right_w + 2 } else { 0 };
+            let title_budget = content_w.saturating_sub(prefix_w + right_reserve).max(4);
+            let title_str = truncate_line(&card.title, title_budget);
+            let title_w = Span::raw(title_str.as_str()).width();
+            let title_style = if is_sel {
+                Style::default()
+                    .fg(t.fg_bright)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.fg).bg(row_bg)
+            };
+            l1.push(Span::styled(title_str, title_style));
+
+            let fill_1 = content_w.saturating_sub(prefix_w + title_w + right_w);
+            if fill_1 > 0 {
+                l1.push(Span::styled(
+                    " ".repeat(fill_1),
+                    Style::default().bg(row_bg),
+                ));
+            }
+            if right_w > 0 {
+                let r_col = if is_sel {
+                    card.right_color.unwrap_or(t.fg)
+                } else {
+                    muted_meta
+                };
+                l1.push(Span::styled(
+                    card.right_meta.clone(),
+                    Style::default().fg(r_col).bg(row_bg),
+                ));
+            }
+            l1.push(Span::styled(" ", Style::default().bg(row_bg)));
+            l1.push(Span::styled(
+                " ".repeat(outer_r),
+                Style::default().bg(pane_bg),
+            ));
+
+            let sub_indent = if content_w >= prefix_w + 16 {
+                prefix_w
+            } else {
+                0
+            };
+            let sub_budget = content_w.saturating_sub(sub_indent);
+            let wrapped_subs = wrap_subtitle_spans(
+                &card.subtitle,
+                sub_budget,
+                max_sub_lines,
+                t,
+                row_bg,
+                is_sel,
+            );
+
+            let sel_pad_v = is_sel && avail_rows >= 10;
+            let mut card_lines =
+                Vec::with_capacity(1 + wrapped_subs.len() + usize::from(sel_pad_v) * 2);
+            let make_pad_row = || -> Line<'static> {
+                Line::from(vec![
+                    Span::styled(" ".repeat(outer_l), Style::default().bg(pane_bg)),
+                    rail_span.clone(),
+                    Span::styled(" ".repeat(content_w + 1), Style::default().bg(row_bg)),
+                    Span::styled(" ".repeat(outer_r), Style::default().bg(pane_bg)),
+                ])
+            };
+            if sel_pad_v {
+                card_lines.push(make_pad_row());
+            }
+            card_lines.push(Line::from(l1));
+            for (sub_spans, sub_used) in wrapped_subs {
+                let mut l2: Vec<Span<'static>> = Vec::with_capacity(10);
+                l2.push(Span::styled(
+                    " ".repeat(outer_l),
+                    Style::default().bg(pane_bg),
+                ));
+                l2.push(rail_span.clone());
+                if sub_indent > 0 {
+                    l2.push(Span::styled(
+                        " ".repeat(sub_indent),
+                        Style::default().bg(row_bg),
+                    ));
+                }
+                l2.extend(sub_spans);
+                let fill_2 = content_w.saturating_sub(sub_indent + sub_used) + 1;
+                l2.push(Span::styled(
+                    " ".repeat(fill_2),
+                    Style::default().bg(row_bg),
+                ));
+                l2.push(Span::styled(
+                    " ".repeat(outer_r),
+                    Style::default().bg(pane_bg),
+                ));
+                card_lines.push(Line::from(l2));
+            }
+            if sel_pad_v {
+                card_lines.push(make_pad_row());
+            }
+            BuiltCard { lines: card_lines }
+        })
+        .collect();
+
+    // Dynamic scroll window: keep `clamped_sel` completely in view plus 1 peeking card below.
+    let height_sum = |from: usize, to_incl: usize| -> usize {
+        let mut h = 0usize;
+        for (offset, card) in built_cards[from..=to_incl].iter().enumerate() {
+            if offset > 0 && use_spacer {
+                h += 1;
+            }
+            h += card.lines.len();
+        }
+        h
+    };
+    let mut start_idx = 0usize;
+    if !built_cards.is_empty() {
+        while start_idx < clamped_sel && height_sum(start_idx, clamped_sel) > avail_rows {
+            start_idx += 1;
+        }
+        if clamped_sel + 1 < built_cards.len() {
+            while start_idx < clamped_sel
+                && height_sum(start_idx, clamped_sel + 1) > avail_rows
+                && height_sum(start_idx + 1, clamped_sel + 1) <= avail_rows
+            {
+                start_idx += 1;
+            }
+        }
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(area.height as usize);
+    for _ in 0..top_pad {
+        lines.push(Line::styled(
+            " ".repeat(area.width as usize),
+            Style::default().bg(pane_bg),
+        ));
+    }
+
+    for (vis_pos, card) in built_cards.iter().skip(start_idx).enumerate() {
+        if lines.len() + card.lines.len() > area.height as usize {
+            if vis_pos == 0 {
+                // Guarantee at least partial render on ultra-short terminals.
+                let take_n = (area.height as usize).saturating_sub(lines.len());
+                lines.extend(card.lines.iter().take(take_n).cloned());
+            }
+            break;
+        }
+        if vis_pos > 0 && use_spacer {
+            if lines.len() + 1 + card.lines.len() > area.height as usize {
+                break;
+            }
+            lines.push(Line::styled(
+                " ".repeat(area.width as usize),
+                Style::default().bg(pane_bg),
+            ));
+        }
+        lines.extend(card.lines.iter().cloned());
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(pane_bg)),
+        area,
+    );
+}
+
+fn draw_compact_nav_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    rows_data: &[CompactNavRow],
+    selected_idx: usize,
+    t: &ThemePalette,
+    pane_bg: ratatui::style::Color,
+) {
+    if area.height == 0 || area.width < 10 {
+        return;
+    }
+    let outer_l = 3usize;
+    let outer_r = 2usize;
+    let card_w = (area.width as usize)
+        .saturating_sub(outer_l + outer_r)
+        .max(8);
+    let content_w = card_w.saturating_sub(3);
+
+    let max_rows = area.height as usize;
+    let clamped_sel = selected_idx.min(rows_data.len().saturating_sub(1));
+    let start_idx = if rows_data.len() <= max_rows || clamped_sel < max_rows.saturating_sub(1) {
+        0
+    } else {
+        (clamped_sel + 2)
+            .saturating_sub(max_rows)
+            .min(rows_data.len().saturating_sub(max_rows))
+    };
+    let end_idx = (start_idx + max_rows).min(rows_data.len());
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_rows);
+    let muted_meta = ThemePalette::lerp(t.fg_dim, pane_bg, 0.2);
+    for (idx, row) in rows_data.iter().enumerate().take(end_idx).skip(start_idx) {
+        let is_sel = idx == clamped_sel;
+        let row_bg = if is_sel { t.bg_selection } else { pane_bg };
+
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(8);
+        spans.push(Span::styled(
+            " ".repeat(outer_l),
+            Style::default().bg(pane_bg),
+        ));
+        if is_sel {
+            spans.push(Span::styled(
+                "▎ ",
+                Style::default()
+                    .fg(row.rail_color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled("  ", Style::default().bg(row_bg)));
+        }
+
+        let tag_s = format!("{} ", row.tag);
+        let tag_w = Span::raw(tag_s.as_str()).width();
+        let tag_st = if is_sel || row.tag.trim_end() == "✦ AI" {
+            Style::default()
+                .fg(row.tag_color)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg_dim).bg(row_bg)
+        };
+        spans.push(Span::styled(tag_s, tag_st));
+
+        let right_w = Span::raw(row.right_meta.as_str()).width();
+        let right_reserve = if right_w > 0 { right_w + 2 } else { 0 };
+        let title_budget = content_w.saturating_sub(tag_w + right_reserve).max(4);
+        let title_str = truncate_line(&row.title, title_budget);
+        let title_w = Span::raw(title_str.as_str()).width();
+        let title_st = if is_sel {
+            Style::default()
+                .fg(t.fg_bright)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg).bg(row_bg)
+        };
+        spans.push(Span::styled(title_str, title_st));
+
+        let fill = content_w.saturating_sub(tag_w + title_w + right_w);
+        if fill > 0 {
+            spans.push(Span::styled(" ".repeat(fill), Style::default().bg(row_bg)));
+        }
+        if right_w > 0 {
+            let r_col = if is_sel { t.fg } else { muted_meta };
+            spans.push(Span::styled(
+                row.right_meta.clone(),
+                Style::default().fg(r_col).bg(row_bg),
+            ));
+        }
+        spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+        spans.push(Span::styled(
+            " ".repeat(outer_r),
+            Style::default().bg(pane_bg),
+        ));
+        lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(pane_bg)),
+        area,
+    );
+}
+
+fn doc_format_badge(doc: &omafind_core::db::DocumentHit, t: &ThemePalette) -> (&'static str, ratatui::style::Color) {
+    let ext = std::path::Path::new(&doc.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => ("PDF ", t.orange),
+        "md" | "markdown" | "mdx" => ("MD  ", t.accent),
+        "tex" => ("TEX ", t.magenta),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => ("IMG ", t.magenta),
+        "rs" => ("RS  ", t.orange),
+        "py" => ("PY  ", t.yellow),
+        "sh" | "bash" => ("SH  ", t.green),
+        "ts" | "tsx" | "js" | "jsx" => ("TS  ", t.cyan),
+        "lua" => ("LUA ", t.accent),
+        "toml" | "yaml" | "yml" | "json" | "ini" | "conf" => ("CFG ", t.fg_dim),
+        "sql" => ("SQL ", t.cyan),
+        _ => match doc.source_type.as_str() {
+            "pdf" => ("PDF ", t.orange),
+            "markdown" => ("MD  ", t.accent),
+            "latex" => ("TEX ", t.magenta),
+            "image" => ("IMG ", t.magenta),
+            "code" => ("CODE", t.cyan),
+            _ => ("DOC ", t.accent),
+        },
+    }
+}
+
+fn session_channel_and_title(
+    th: &omafind_core::agent::PersistedChatThread,
+    t: &ThemePalette,
+) -> (&'static str, ratatui::style::Color, String) {
+    let raw = th.title.trim();
+    let is_wa = th.id.starts_with("wa-") || raw.starts_with("[WA]");
+    let cleaned = raw
+        .strip_prefix("[WA]")
+        .map(str::trim_start)
+        .unwrap_or(raw);
+    let title = if cleaned.is_empty() {
+        "Untitled conversation".to_string()
+    } else {
+        cleaned.to_string()
+    };
+    if is_wa {
+        ("WA  ", t.green, title)
+    } else {
+        ("CHAT", t.accent, title)
+    }
+}
+
+fn audit_verb_and_clean_cmd(
+    rec: &omafind_core::db::RemoteAuditRecord,
+    t: &ThemePalette,
+) -> (&'static str, ratatui::style::Color, String) {
+    let v = rec.verb.trim();
+    let (tag, col) = match v {
+        "/ask" => ("ASK ", t.cyan),
+        "/agy" => ("AGY ", t.magenta),
+        "/sh" => ("SH  ", t.orange),
+        "/run" => ("RUN ", t.yellow),
+        "/ok" => ("OK  ", t.green),
+        "/cancel" => ("CNCL", t.red),
+        "/status" | "/help" | "/jobs" => ("SYS ", t.accent),
+        _ => ("CMD ", t.accent),
+    };
+    let raw_cmd = rec.command_text.trim();
+    let stripped = if !v.is_empty() && raw_cmd.len() > v.len() && raw_cmd.starts_with(v) {
+        let rest = raw_cmd[v.len()..].trim_start();
+        if rest.is_empty() {
+            raw_cmd
+        } else {
+            rest
+        }
+    } else {
+        raw_cmd
+    };
+    (tag, col, stripped.to_string())
+}
+
+fn audit_human_status_short(status: &str) -> &'static str {
+    match status {
+        "completed" => "Done",
+        "running" | "received" => "Running",
+        "awaiting_confirm" => "Awaiting /ok",
+        "failed" => "Failed",
+        "timed_out" => "Timed out",
+        "killed" => "Killed",
+        "cancelled" => "Cancelled",
+        "ignored" => "Ignored",
+        _ => "Event",
     }
 }
 
@@ -1409,9 +3944,9 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(38),
+            Constraint::Percentage(40),
             Constraint::Length(1),
-            Constraint::Percentage(62),
+            Constraint::Percentage(60),
         ])
         .split(area);
 
@@ -1426,88 +3961,121 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     };
     let selected_thread = filtered.get(selected_idx).cloned();
 
-    // Left pane: saved sessions list
-    let list_w = cols[0].width.saturating_sub(6).max(14) as usize;
-    let list_items: Vec<ListItem<'_>> = if !app.history_loaded {
-        vec![ListItem::new(Line::styled(
-            " Loading saved chats…",
-            Style::default().fg(t.fg_dim),
-        ))]
-    } else if filtered.is_empty() {
-        vec![ListItem::new(Line::styled(
-            if app.query.trim().is_empty() {
-                " No saved chats yet. Ask a question to create one."
-            } else {
-                " No saved chats match that filter."
-            },
-            Style::default().fg(t.fg_dim),
-        ))]
+    // Left pane: micro-header + refined 2-line session cards
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let sess_detail = format!(
+        "{} {}",
+        filtered.len(),
+        if filtered.len() == 1 { "chat" } else { "chats" }
+    );
+    let sess_pos = if filtered.is_empty() {
+        String::new()
     } else {
-        filtered
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "SESSIONS",
+        &sess_detail,
+        &sess_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.history_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Loading saved chats…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            if app.query.trim().is_empty() {
+                "No saved chats yet"
+            } else {
+                "No matching saved chats"
+            },
+            if app.query.trim().is_empty() {
+                "Ask a question in Chat to start your history."
+            } else {
+                "Press Esc to clear filter."
+            },
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
             .iter()
             .map(|th| {
-                let date_label: String = format_unix_local(th.updated_secs())
-                    .chars()
-                    .take(16)
-                    .collect();
+                let (tag, tag_col, clean_title) = session_channel_and_title(th, &t);
+                let date_short = format_compact_date(th.updated_secs(), false);
                 let is_current = th.id == app.chat_id;
-                let title = truncate_line(&th.title, list_w);
-                let mut meta = vec![
-                    Span::styled(format!("  {date_label}"), Style::default().fg(t.fg_dim)),
-                    Span::styled(" · ", Style::default().fg(t.border_muted)),
-                    Span::styled(
-                        format!(
-                            "{} turn{}",
-                            th.turns.len(),
-                            if th.turns.len() == 1 { "" } else { "s" }
-                        ),
-                        Style::default().fg(t.fg_dim),
-                    ),
-                ];
+                let turn_lbl = format!(
+                    "{} turn{}",
+                    th.turns.len(),
+                    if th.turns.len() == 1 { "" } else { "s" }
+                );
+                let mut sub: Vec<(String, ratatui::style::Color)> =
+                    vec![(turn_lbl, t.fg_dim)];
                 if is_current {
-                    meta.push(Span::styled(" · active", Style::default().fg(t.green)));
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push(("● active".into(), t.green));
                 }
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(title, Style::default().fg(t.fg_bright)),
-                    ]),
-                    Line::from(meta),
-                ])
+                let excerpt = th
+                    .turns
+                    .last()
+                    .map(|tr| clean_preview_excerpt(&tr.answer))
+                    .unwrap_or_default();
+                if !excerpt.is_empty() {
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((excerpt, t.fg_dim));
+                }
+
+                NavCard {
+                    rail_color: if is_current { t.green } else { tag_col },
+                    status_glyph: None,
+                    tag,
+                    tag_color: tag_col,
+                    title: clean_title,
+                    right_meta: date_short,
+                    right_color: None,
+                    subtitle: sub,
+                }
             })
-            .collect()
-    };
+            .collect();
 
-    let mut list_state = ListState::default();
-    if !filtered.is_empty() {
-        list_state.select(Some(selected_idx));
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
     }
-    let list_block = Block::default()
-        .padding(Padding::new(2, 2, 1, 1))
-        .style(Style::default().bg(t.bg));
-    let list = List::new(list_items)
-        .block(list_block)
-        .highlight_style(
-            Style::default()
-                .bg(t.bg_selection)
-                .fg(t.fg_bright)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸");
-    frame.render_stateful_widget(list, cols[0], &mut list_state);
 
-    // Center architectural hairline
-    let divider_lines: Vec<Line<'_>> = (0..cols[1].height)
-        .map(|_| Line::styled("│", Style::default().fg(t.border_muted)))
-        .collect();
-    frame.render_widget(Paragraph::new(divider_lines), cols[1]);
+    // Floating architectural vertical divider
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
 
-    // Right pane: full rendered conversation preview (including syntax-highlighted shell blocks)
+    // Right pane: micro-header + full rendered conversation preview
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+
     let pad_x: u16 = 3;
-    let inner_w = cols[2].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
     let mut preview_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_thread
+        .as_ref()
+        .map(|th| format_compact_date(th.updated_secs(), true))
+        .unwrap_or_default();
+
     if let Some(ref th) = selected_thread {
-        let date_full = format_unix_local(th.updated_secs());
         preview_lines.push(Line::from(vec![
             Span::styled(
                 th.title.clone(),
@@ -1516,9 +4084,7 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
-        preview_lines.push(Line::from(vec![
-            Span::styled(date_full, Style::default().fg(t.fg_dim)),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+        let mut sub = vec![
             Span::styled(
                 format!(
                     "{} turn{}",
@@ -1528,8 +4094,17 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 Style::default().fg(t.fg_dim),
             ),
             Span::styled("  ·  ", Style::default().fg(t.border_muted)),
-            Span::styled("Enter to resume", Style::default().fg(t.accent)),
-        ]));
+            Span::styled("Enter", Style::default().fg(t.accent)),
+            Span::styled(" resume", Style::default().fg(t.fg_dim)),
+            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled("Ctrl+X", Style::default().fg(t.fg)),
+            Span::styled(" delete", Style::default().fg(t.fg_dim)),
+        ];
+        if th.id == app.chat_id {
+            sub.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            sub.push(Span::styled("● active session", Style::default().fg(t.green)));
+        }
+        preview_lines.push(Line::from(sub));
         preview_lines.push(Line::styled(
             "─".repeat(inner_w.min(96)),
             Style::default().fg(t.border_muted),
@@ -1545,30 +4120,124 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 ));
                 preview_lines.push(Line::raw(""));
             }
-            preview_lines.push(Line::from(vec![
-                Span::styled(
-                    "❯  ",
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    turn.query.clone(),
-                    Style::default()
-                        .fg(t.fg_bright)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
+            let wrapped_q = wrap_words(&turn.query, inner_w.saturating_sub(4).max(12));
+            for (q_i, ql) in wrapped_q.iter().enumerate() {
+                let pfx = if q_i == 0 {
+                    Span::styled(
+                        "❯  ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("   ")
+                };
+                preview_lines.push(Line::from(vec![
+                    pfx,
+                    Span::styled(
+                        ql.clone(),
+                        Style::default()
+                            .fg(t.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            }
+            if let Some(ref plan) = turn.plan {
+                render_plan_progress_card(
+                    &mut preview_lines,
+                    plan,
+                    false,
+                    app.show_tool_details,
+                    None,
+                    &t,
+                    inner_w,
+                );
+            } else if app.show_tool_details && !turn.tool_steps.is_empty() {
+                preview_lines.push(Line::raw(""));
+                for step in &turn.tool_steps {
+                    let (done_verb, _) = human_tool_label(&step.tool);
+                    let (icon, icon_col) = if step.ok {
+                        ("✓ ", t.green)
+                    } else {
+                        ("✗ ", t.red)
+                    };
+                    let mut spans = vec![
+                        Span::raw(" "),
+                        Span::styled(icon, Style::default().fg(icon_col)),
+                        Span::styled(done_verb, Style::default().fg(t.fg_dim)),
+                    ];
+                    if let Some(ref sum) = step.summary {
+                        spans.push(Span::styled(
+                            format!("  {sum}"),
+                            Style::default().fg(if step.ok { t.fg } else { t.red }),
+                        ));
+                    }
+                    if let Some(ms) = step.elapsed_ms.filter(|&m| m > 0) {
+                        spans.push(Span::styled(
+                            format!("  {ms}ms"),
+                            Style::default().fg(t.border_muted),
+                        ));
+                    }
+                    preview_lines.push(Line::from(spans));
+                }
+            }
             preview_lines.push(Line::raw(""));
             render_markdown_lines(&mut preview_lines, &turn.answer, &t, inner_w);
+
+            // Quiet per-turn metadata strip
+            let mut meta = vec![Span::styled("✦ ", Style::default().fg(t.border_muted))];
+            let route = if turn.route_label.is_empty() {
+                "saved"
+            } else {
+                turn.route_label.as_str()
+            };
+            meta.push(Span::styled(route.to_string(), Style::default().fg(t.fg_dim)));
+            if !turn.model_label.is_empty() && !route.contains("zero-llm") {
+                meta.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+                meta.push(Span::styled(
+                    turn.model_label.clone(),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            if turn.plan.is_none() && !turn.tool_steps.is_empty() {
+                let n = turn.tool_steps.len();
+                meta.push(Span::styled(
+                    format!(" · {n} step{}", if n == 1 { "" } else { "s" }),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            if let Some(ms) = turn.elapsed_ms {
+                let dur = if ms >= 1000 {
+                    format!(" · {:.1}s", ms as f64 / 1000.0)
+                } else {
+                    format!(" · {ms}ms")
+                };
+                meta.push(Span::styled(dur, Style::default().fg(t.fg_dim)));
+            }
+            let src_n = turn.local_sources.len() + turn.web_sources.len();
+            if src_n > 0 {
+                meta.push(Span::styled(
+                    format!(" · {src_n} source{}", if src_n == 1 { "" } else { "s" }),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            if turn.plan.is_none() && !turn.tool_steps.is_empty() {
+                let hint = if app.show_tool_details {
+                    "  ·  Ctrl+T hide trace"
+                } else {
+                    "  ·  Ctrl+T trace"
+                };
+                meta.push(Span::styled(hint, Style::default().fg(t.border_muted)));
+            }
+            preview_lines.push(Line::from(meta));
         }
     } else {
         preview_lines.push(Line::raw(""));
         preview_lines.push(Line::styled(
-            "Select a saved conversation to preview or press Enter to resume it.",
+            "Select a saved conversation to inspect or press Enter to resume.",
             Style::default().fg(t.fg_dim),
         ));
         preview_lines.push(Line::styled(
-            "Every completed chat is encrypted at rest in SQLCipher index.db.",
-            Style::default().fg(t.fg_dim),
+            "All chats are stored encrypted at rest in SQLCipher index.db.",
+            Style::default().fg(t.border_muted),
         ));
     }
 
@@ -1583,11 +4252,26 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             }
         })
         .sum();
-    let vis_h = cols[2].height.saturating_sub(2).max(1) as usize;
-    let max_scroll = wrapped_total.saturating_sub(vis_h) as u16;
+    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
+    let max_scroll = wrapped_total
+        .saturating_sub(vis_h)
+        .min(u16::MAX as usize) as u16;
     app.history_preview_max_scroll = max_scroll;
     let scroll_y = app.history_preview_scroll.min(max_scroll);
     app.history_preview_scroll = scroll_y;
+
+    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
+    draw_pane_micro_header(
+        frame,
+        right_rows[0],
+        "TRANSCRIPT",
+        &header_detail,
+        &scroll_meta,
+        3,
+        3,
+        &t,
+        t.bg,
+    );
 
     let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
     let para = Paragraph::new(preview_lines)
@@ -1595,155 +4279,1558 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         .style(Style::default().fg(t.fg))
         .wrap(Wrap { trim: false })
         .scroll((scroll_y, 0));
-    frame.render_widget(para, cols[2]);
+    frame.render_widget(para, right_rows[1]);
 }
 
-fn draw_main_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let panes = Layout::default()
+fn audit_status_badge(status: &str, t: &ThemePalette) -> (&'static str, &'static str, ratatui::style::Color) {
+    // Pure single-cell geometric glyphs so terminal monospace columns align across every font.
+    match status {
+        "completed" => ("✓", "COMPLETED", t.green),
+        "running" | "received" => ("◐", "RUNNING", t.accent),
+        "awaiting_confirm" => ("◆", "AWAITING /OK", t.yellow),
+        "failed" => ("✗", "FAILED", t.red),
+        "timed_out" => ("!", "TIMED OUT", t.red),
+        "killed" => ("▪", "KILLED", t.red),
+        "cancelled" => ("–", "CANCELLED", t.fg_dim),
+        "ignored" => ("·", "IGNORED", t.fg_dim),
+        _ => ("•", "EVENT", t.fg_dim),
+    }
+}
+
+fn format_audit_duration(elapsed_ms: Option<u64>) -> String {
+    match elapsed_ms {
+        Some(ms) if ms >= 60_000 => format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1000),
+        Some(ms) if ms >= 1000 => format!("{:.1}s", ms as f64 / 1000.0),
+        Some(ms) => format!("{ms}ms"),
+        None => String::new(),
+    }
+}
+
+fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
+    let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+        ])
         .split(area);
 
-    app.last_layout.search_list = panes[0];
-    app.last_layout.search_preview = panes[1];
-    draw_results_list(frame, app, panes[0], false);
-    draw_preview_pane(frame, app, panes[1], false);
-}
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
 
-fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_recall: bool) {
-    let t = &app.theme;
-    let show_snippets = !inline_recall || area.width >= 68;
+    let filtered: Vec<_> = app.filtered_audit_entries().into_iter().cloned().collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.audit_selected.min(filtered.len() - 1)
+    };
+    let selected_entry = filtered.get(selected_idx).cloned();
 
-    let list_items: Vec<ListItem<'_>> = app
-        .items
-        .iter()
-        .map(|item| match item {
-            ResultItem::AskAi { query } => ListItem::new(Line::from(vec![
+    // Left pane: micro-header + 2-line WhatsApp trigger cards
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let trig_detail = match app.audit_status_filter() {
+        Some(st) => format!("{} · {st}", filtered.len()),
+        None => format!(
+            "{} {}",
+            filtered.len(),
+            if filtered.len() == 1 {
+                "trigger"
+            } else {
+                "triggers"
+            }
+        ),
+    };
+    let trig_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "WHATSAPP TRIGGERS",
+        &trig_detail,
+        &trig_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.audit_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Loading Command Centre audit log…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            if app.query.trim().is_empty() && app.audit_status_filter().is_none() {
+                "No WhatsApp Command Centre triggers yet"
+            } else {
+                "No matching audit entries"
+            },
+            if app.query.trim().is_empty() && app.audit_status_filter().is_none() {
+                "Send /status or /ask <q> to yourself on WhatsApp to test."
+            } else {
+                "Press Esc to clear filter or Tab to switch status."
+            },
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|rec| {
+                let (icon, _, st_col) = audit_status_badge(&rec.status, &t);
+                let (verb_tag, verb_col, clean_cmd) = audit_verb_and_clean_cmd(rec, &t);
+                let time_short = format_compact_date(rec.created_at, true);
+
+                let mut sub: Vec<(String, ratatui::style::Color)> = vec![(
+                    audit_human_status_short(&rec.status).to_string(),
+                    st_col,
+                )];
+                if let Some(ref code) = rec.challenge_code {
+                    if rec.status == "awaiting_confirm" {
+                        sub.push((" · ".into(), t.border_muted));
+                        sub.push((format!("reply /ok {code}"), t.yellow));
+                    }
+                }
+                if let Some(ref cid) = rec.conversation_id {
+                    let is_chat = cid.starts_with("wa-")
+                        || cid.starts_with("chat-")
+                        || rec.verb.starts_with("/ask");
+                    let (tag, col) = if is_chat {
+                        let short = cid
+                            .strip_prefix("wa-")
+                            .or_else(|| cid.strip_prefix("chat-"))
+                            .unwrap_or(cid.as_str());
+                        (format!("chat:{}", &short[..short.len().min(8)]), t.cyan)
+                    } else {
+                        let short = cid.split('-').next().unwrap_or(cid.as_str());
+                        (format!("agy:{short}"), t.magenta)
+                    };
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((tag, col));
+                }
+                if let Some(ref job) = rec.job_id {
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((job.clone(), t.fg_dim));
+                }
+                let dur = format_audit_duration(rec.elapsed_ms);
+                if !dur.is_empty() {
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((dur, t.fg_dim));
+                }
+                if !rec.trace_steps.is_empty() {
+                    let n = rec.trace_steps.len();
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((
+                        format!("{n} step{}", if n == 1 { "" } else { "s" }),
+                        t.fg_dim,
+                    ));
+                }
+
+                NavCard {
+                    rail_color: st_col,
+                    status_glyph: Some((icon, st_col)),
+                    tag: verb_tag,
+                    tag_color: verb_col,
+                    title: clean_cmd,
+                    right_meta: time_short,
+                    right_color: None,
+                    subtitle: sub,
+                }
+            })
+            .collect();
+
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    // Right pane: micro-header + structured trigger / trace / response inspector
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_entry
+        .as_ref()
+        .map(|r| format_unix_local(r.created_at))
+        .unwrap_or_default();
+
+    if let Some(ref rec) = selected_entry {
+        let (icon, label, st_col) = audit_status_badge(&rec.status, &t);
+        let mut hdr_spans = vec![
+            Span::styled(
+                format!(" {icon} {label} "),
+                Style::default()
+                    .fg(st_col)
+                    .bg(t.bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                rec.verb.clone(),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        let dur = format_audit_duration(rec.elapsed_ms);
+        if !dur.is_empty() {
+            hdr_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            hdr_spans.push(Span::styled(dur, Style::default().fg(t.fg_dim)));
+        }
+        detail_lines.push(Line::from(hdr_spans));
+        detail_lines.push(Line::raw(""));
+
+        // Structured metadata rail
+        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
+                Span::styled(v, Style::default().fg(val_col)),
+            ])
+        };
+        detail_lines.push(meta_row("Received", format_unix_local(rec.created_at), t.fg));
+        if rec.updated_at != rec.created_at {
+            detail_lines.push(meta_row("Updated", format_unix_local(rec.updated_at), t.fg_dim));
+        }
+        if !rec.wa_message_id.is_empty() {
+            detail_lines.push(meta_row("WA Msg ID", rec.wa_message_id.clone(), t.fg_dim));
+        }
+        if let Some(ref code) = rec.challenge_code {
+            detail_lines.push(meta_row("Gate Code", format!("/ok {code}"), t.yellow));
+        }
+        if let Some(ref cid) = rec.confirm_msg_id {
+            detail_lines.push(meta_row("Confirm ID", cid.clone(), t.green));
+        }
+        if let Some(ref job) = rec.job_id {
+            detail_lines.push(meta_row("Job ID", job.clone(), t.cyan));
+        }
+        if let Some(ref cid) = rec.conversation_id {
+            let is_chat = cid.starts_with("wa-")
+                || cid.starts_with("chat-")
+                || rec.verb.starts_with("/ask");
+            if is_chat {
+                detail_lines.push(meta_row(
+                    "Chat Thread",
+                    format!("{cid}  (resumable in /history)"),
+                    t.cyan,
+                ));
+            } else {
+                detail_lines.push(meta_row("Agy Resume", format!("agy -r {cid}"), t.magenta));
+            }
+        }
+
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "TRIGGER",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let wrapped_cmd = wrap_words(&rec.command_text, inner_w.saturating_sub(4).max(12));
+        for (i, line) in wrapped_cmd.iter().enumerate() {
+            let pfx = if i == 0 {
                 Span::styled(
-                    " ✦ AI  ",
-                    Style::default()
-                        .fg(t.magenta)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                    "❯ ",
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("  ")
+            };
+            detail_lines.push(Line::from(vec![
+                pfx,
                 Span::styled(
-                    format!("Ask: \"{query}\""),
+                    line.clone(),
                     Style::default()
                         .fg(t.fg_bright)
                         .add_modifier(Modifier::BOLD),
                 ),
-            ])),
-            ResultItem::Draft(entry) => ListItem::new(Line::from(vec![
-                Span::styled(
-                    " DRAFT ",
-                    Style::default()
-                        .fg(t.yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    entry.draft.subject.clone(),
-                    Style::default().fg(t.fg_bright),
-                ),
-                Span::styled(
-                    format!("  → {}", entry.draft.to.join(", ")),
-                    Style::default().fg(t.fg_dim),
-                ),
-            ])),
-            ResultItem::Document(doc) => {
-                let mut spans = vec![
-                    Span::styled(" DOC   ", Style::default().fg(t.accent)),
-                    Span::styled(doc.title.clone(), Style::default().fg(t.fg_bright)),
-                    Span::styled(format!(":{}", doc.start_line), Style::default().fg(t.fg_dim)),
-                ];
-                if show_snippets {
-                    let snip = item.inline_excerpt();
-                    if !snip.is_empty() {
-                        spans.push(Span::styled(
-                            format!("  {snip}"),
-                            Style::default().fg(t.fg_dim),
-                        ));
-                    }
-                }
-                ListItem::new(Line::from(spans))
-            }
-            ResultItem::Message(msg) => {
-                let (badge, color) = if msg.connector == "whatsapp" {
-                    (" WA    ", t.green)
-                } else {
-                    (" MAIL  ", t.cyan)
-                };
-                let title = if msg.subject.trim().is_empty() {
-                    &msg.chat_or_folder
-                } else {
-                    &msg.subject
-                };
-                let date_short: String = format_unix_local(msg.sent_at).chars().take(10).collect();
-                let mut spans = vec![
-                    Span::styled(badge, Style::default().fg(color)),
-                    Span::styled(title.to_string(), Style::default().fg(t.fg_bright)),
-                    Span::styled(
-                        format!(" · {date_short} · {}", msg.sender),
-                        Style::default().fg(t.fg_dim),
-                    ),
-                ];
-                if show_snippets {
-                    let snip = item.inline_excerpt();
-                    if !snip.is_empty() {
-                        spans.push(Span::styled(
-                            format!("  {snip}"),
-                            Style::default().fg(t.fg_dim),
-                        ));
-                    }
-                }
-                ListItem::new(Line::from(spans))
-            }
-            ResultItem::Artifact(art) => ListItem::new(Line::from(vec![
-                Span::styled(" CHAT  ", Style::default().fg(t.magenta)),
-                Span::styled(art.title.clone(), Style::default().fg(t.fg_bright)),
-            ])),
-        })
-        .collect();
+            ]));
+        }
 
-    let mut list_state = ListState::default();
-    if !app.items.is_empty() {
-        list_state.select(Some(app.selected.min(app.items.len() - 1)));
+        if !rec.trace_steps.is_empty() {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                format!("EXECUTION TRACE ({})", rec.trace_steps.len()),
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            let last_idx = rec.trace_steps.len() - 1;
+            for (idx, step) in rec.trace_steps.iter().enumerate() {
+                let branch = if idx == last_idx { "└─ " } else { "├─ " };
+                let step_col = if step.contains("✗") || step.contains("failed") || step.contains("error") {
+                    t.red
+                } else if step.contains("✓") || step.contains("completed") || step.contains("Confirmed") {
+                    t.green
+                } else if step.contains("Awaiting") || step.contains("/ok") {
+                    t.yellow
+                } else {
+                    t.fg
+                };
+                let wrapped = wrap_words(step, inner_w.saturating_sub(5).max(12));
+                for (wi, wl) in wrapped.iter().enumerate() {
+                    let conn = if wi == 0 {
+                        branch
+                    } else if idx == last_idx {
+                        "   "
+                    } else {
+                        "│  "
+                    };
+                    detail_lines.push(Line::from(vec![
+                        Span::styled(conn.to_string(), Style::default().fg(t.border_muted)),
+                        Span::styled(wl.clone(), Style::default().fg(step_col)),
+                    ]));
+                }
+            }
+        }
+
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "─".repeat(inner_w.min(96)),
+            Style::default().fg(t.border_muted),
+        ));
+        detail_lines.push(Line::styled(
+            "OUTBOUND WHATSAPP RESPONSE",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        ));
+        detail_lines.push(Line::raw(""));
+        if rec.response_text.trim().is_empty() {
+            detail_lines.push(Line::styled(
+                "(no outbound reply recorded yet)",
+                Style::default().fg(t.fg_dim),
+            ));
+        } else {
+            render_markdown_lines(&mut detail_lines, &rec.response_text, &t, inner_w);
+        }
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Select a WhatsApp trigger to inspect its /ok gate, execution trace, and response.",
+            Style::default().fg(t.fg_dim),
+        ));
+        detail_lines.push(Line::styled(
+            "Every event is redacted for secrets and stored encrypted in SQLCipher index.db.",
+            Style::default().fg(t.border_muted),
+        ));
     }
 
-    let bg = if inline_recall { t.bg_dark } else { t.bg };
-    let block = Block::default()
-        .padding(Padding::new(2, 2, 1, 1))
-        .style(Style::default().bg(bg));
+    let wrapped_total: usize = detail_lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(inner_w)
+            }
+        })
+        .sum();
+    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
+    let max_scroll = wrapped_total
+        .saturating_sub(vis_h)
+        .min(u16::MAX as usize) as u16;
+    app.audit_preview_max_scroll = max_scroll;
+    let scroll_y = app.audit_preview_scroll.min(max_scroll);
+    app.audit_preview_scroll = scroll_y;
 
-    let list = List::new(list_items)
-        .block(block)
-        .highlight_style(
+    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
+    draw_pane_micro_header(
+        frame,
+        right_rows[0],
+        "AUDIT DETAIL",
+        &header_detail,
+        &scroll_meta,
+        3,
+        3,
+        &t,
+        t.bg,
+    );
+
+    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
+    let para = Paragraph::new(detail_lines)
+        .block(preview_block)
+        .style(Style::default().fg(t.fg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(para, right_rows[1]);
+}
+
+fn contact_channel_badge(
+    c: &omafind_core::db::ContactSummary,
+    t: &ThemePalette,
+) -> (&'static str, &'static str, ratatui::style::Color) {
+    let has_mail = c.channels.iter().any(|ch| ch == "email");
+    let has_wa = c.channels.iter().any(|ch| ch == "whatsapp");
+    if has_mail && has_wa {
+        ("2CH ", "EMAIL + WHATSAPP", t.accent)
+    } else if has_wa {
+        ("WA  ", "WHATSAPP", t.green)
+    } else if AppState::is_automated_contact(c) {
+        ("AUTO", "AUTOMATED", t.fg_dim)
+    } else {
+        ("MAIL", "EMAIL", t.cyan)
+    }
+}
+
+fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+        ])
+        .split(area);
+
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
+
+    let filtered: Vec<_> = app.filtered_contacts().into_iter().cloned().collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.contacts_selected.min(filtered.len() - 1)
+    };
+    let selected_contact = filtered.get(selected_idx).cloned();
+
+    // Left pane: micro-header + 2-line contact cards
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let list_detail = format!("{} · {}", filtered.len(), app.contacts_filter_label());
+    let list_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "CONTACTS",
+        &list_detail,
+        &list_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.contacts_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Loading contact directory…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            if app.query.trim().is_empty() && app.contacts_filter_idx == 0 {
+                "No contacts indexed yet"
+            } else {
+                "No matching contacts"
+            },
+            if app.query.trim().is_empty() && app.contacts_filter_idx == 0 {
+                "Sync Email or WhatsApp to build your unified contact graph."
+            } else {
+                "Press Esc to clear filter or Tab to switch channel tab."
+            },
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|c| {
+                let (tag, _, tag_col) = contact_channel_badge(c, &t);
+                let time_short = if c.last_seen > 0 {
+                    format_compact_date(c.last_seen, false)
+                } else {
+                    String::new()
+                };
+                let mut sub: Vec<(String, ratatui::style::Color)> = Vec::new();
+                if let Some(primary) = c.emails.first().or_else(|| c.handles.first()) {
+                    sub.push((primary.clone(), t.fg_dim));
+                    let extra = c.emails.len().saturating_sub(1);
+                    if extra > 0 {
+                        sub.push((format!(" +{extra}"), t.border_muted));
+                    }
+                } else {
+                    sub.push((c.channels.join(", "), t.fg_dim));
+                }
+                sub.push((" · ".into(), t.border_muted));
+                sub.push((
+                    format!(
+                        "{} msg{}",
+                        c.message_count,
+                        if c.message_count == 1 { "" } else { "s" }
+                    ),
+                    t.fg_dim,
+                ));
+                if let Some(alias) = c.aliases.first() {
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((format!("@{alias}"), t.yellow));
+                }
+
+                NavCard {
+                    rail_color: tag_col,
+                    status_glyph: None,
+                    tag,
+                    tag_color: tag_col,
+                    title: c.display_name.clone(),
+                    right_meta: time_short,
+                    right_color: None,
+                    subtitle: sub,
+                }
+            })
+            .collect();
+
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    // Right pane: micro-header + structured contact card + recent messages
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_contact
+        .as_ref()
+        .filter(|c| c.last_seen > 0)
+        .map(|c| format!("last seen {}", format_unix_local(c.last_seen)))
+        .unwrap_or_default();
+
+    if let Some(ref c) = selected_contact {
+        let (_, badge_lbl, badge_col) = contact_channel_badge(c, &t);
+        detail_lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {badge_lbl} "),
+                Style::default()
+                    .fg(badge_col)
+                    .bg(t.bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                c.display_name.clone(),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        detail_lines.push(Line::raw(""));
+
+        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
+                Span::styled(v, Style::default().fg(val_col)),
+            ])
+        };
+        detail_lines.push(meta_row("Channels", c.channels.join(" · "), t.fg));
+        detail_lines.push(meta_row(
+            "Messages",
+            format!("{} indexed", c.message_count),
+            t.fg,
+        ));
+        if c.last_seen > 0 {
+            detail_lines.push(meta_row("Last seen", format_unix_local(c.last_seen), t.fg_dim));
+        }
+        if !c.aliases.is_empty() {
+            detail_lines.push(meta_row("Aliases", c.aliases.join(", "), t.yellow));
+        }
+
+        if !c.emails.is_empty() {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                format!("EMAIL ADDRESSES ({})", c.emails.len()),
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for em in &c.emails {
+                detail_lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(t.cyan)),
+                    Span::styled(em.clone(), Style::default().fg(t.fg_bright)),
+                ]));
+            }
+        }
+
+        if !c.handles.is_empty() {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                format!("WHATSAPP HANDLES ({})", c.handles.len()),
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for h in &c.handles {
+                detail_lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(t.green)),
+                    Span::styled(h.clone(), Style::default().fg(t.fg_bright)),
+                ]));
+            }
+        }
+
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "─".repeat(inner_w.min(96)),
+            Style::default().fg(t.border_muted),
+        ));
+        detail_lines.push(Line::styled(
+            "RECENT MESSAGES",
             Style::default()
-                .bg(t.bg_selection)
-                .fg(t.fg_bright)
+                .fg(t.fg_dim)
                 .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸");
+        ));
+        detail_lines.push(Line::raw(""));
+        if app.contacts_recent_loading {
+            detail_lines.push(Line::styled(
+                "Loading recent messages…",
+                Style::default().fg(t.fg_dim),
+            ));
+        } else if app.contacts_recent_messages.is_empty() {
+            detail_lines.push(Line::styled(
+                "No recent messages matched directly — press Enter to search all folders.",
+                Style::default().fg(t.fg_dim),
+            ));
+        } else {
+            for hit in &app.contacts_recent_messages {
+                let (ch_lbl, ch_col) = if hit.connector == "whatsapp" {
+                    ("WA", t.green)
+                } else {
+                    ("MAIL", t.cyan)
+                };
+                let date_str = format_compact_date(hit.sent_at, true);
+                let title_src = if !hit.subject.trim().is_empty() {
+                    hit.subject.trim()
+                } else {
+                    hit.chat_or_folder.trim()
+                };
+                detail_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{ch_lbl:<4} "),
+                        Style::default().fg(ch_col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{date_str:<11} "),
+                        Style::default().fg(t.fg_dim),
+                    ),
+                    Span::styled(
+                        truncate_line(title_src, inner_w.saturating_sub(18)),
+                        Style::default().fg(t.fg_bright),
+                    ),
+                ]));
+                if !hit.snippet.trim().is_empty() {
+                    let clean_snip = hit
+                        .snippet
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !clean_snip.is_empty() {
+                        detail_lines.push(Line::from(vec![
+                            Span::raw("     "),
+                            Span::styled(
+                                truncate_line(&clean_snip, inner_w.saturating_sub(6)),
+                                Style::default().fg(t.fg_dim),
+                            ),
+                        ]));
+                    }
+                }
+            }
+        }
 
-    frame.render_stateful_widget(list, area, &mut list_state);
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Tip: Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
+            Style::default().fg(t.border_muted),
+        ));
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Select a contact to inspect emails, WhatsApp handles, aliases, and recent messages.",
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+
+    let wrapped_total: usize = detail_lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(inner_w)
+            }
+        })
+        .sum();
+    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
+    let max_scroll = wrapped_total
+        .saturating_sub(vis_h)
+        .min(u16::MAX as usize) as u16;
+    app.contacts_preview_max_scroll = max_scroll;
+    let scroll_y = app.contacts_preview_scroll.min(max_scroll);
+    app.contacts_preview_scroll = scroll_y;
+
+    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
+    draw_pane_micro_header(
+        frame,
+        right_rows[0],
+        "CONTACT DETAIL",
+        &header_detail,
+        &scroll_meta,
+        3,
+        3,
+        &t,
+        t.bg,
+    );
+
+    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
+    let para = Paragraph::new(detail_lines)
+        .block(preview_block)
+        .style(Style::default().fg(t.fg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(para, right_rows[1]);
+}
+
+fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(40),
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+        ])
+        .split(area);
+
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
+
+    let filtered: Vec<_> = app.filtered_protocols().into_iter().cloned().collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.protocols_selected.min(filtered.len() - 1)
+    };
+    let selected_proto = filtered.get(selected_idx).cloned();
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let list_detail = format!(
+        "{} recipe{}",
+        filtered.len(),
+        if filtered.len() == 1 { "" } else { "s" }
+    );
+    let list_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "PROTOCOLS",
+        &list_detail,
+        &list_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.protocols_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Loading protocol recipes…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            if app.query.trim().is_empty() {
+                "No protocol recipes installed yet"
+            } else {
+                "No matching protocol recipes"
+            },
+            if app.query.trim().is_empty() {
+                "Type a name above and press Ctrl+N to create & edit your first recipe."
+            } else {
+                "Press Ctrl+N to create this recipe in $EDITOR, or Esc to clear."
+            },
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|p| {
+                let last_run = app
+                    .protocols_runs
+                    .iter()
+                    .find(|r| r.protocol_name == p.name);
+                let step_lbl = format!(
+                    "{} step{}",
+                    p.steps.len(),
+                    if p.steps.len() == 1 { "" } else { "s" }
+                );
+                let right_meta = last_run
+                    .map(|r| format_compact_date(r.updated_at, false))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| step_lbl.clone());
+                let mut sub: Vec<(String, ratatui::style::Color)> = Vec::new();
+                if !p.description.trim().is_empty() {
+                    sub.push((p.description.trim().to_string(), t.fg_dim));
+                } else {
+                    sub.push((step_lbl, t.fg_dim));
+                }
+                if !p.triggers.is_empty() {
+                    sub.push((" · ".into(), t.border_muted));
+                    sub.push((p.triggers[0].clone(), t.cyan));
+                }
+
+                NavCard {
+                    rail_color: t.yellow,
+                    status_glyph: None,
+                    tag: "TOML",
+                    tag_color: t.yellow,
+                    title: p.name.clone(),
+                    right_meta,
+                    right_color: None,
+                    subtitle: sub,
+                }
+            })
+            .collect();
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    // Right pane: structured pipeline summary + syntax-clean TOML preview + recent runs
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_proto
+        .as_ref()
+        .map(|p| p.file_path.clone())
+        .unwrap_or_default();
+
+    if let Some(ref p) = selected_proto {
+        let validation_err = app
+            .protocols_raw_tomls
+            .get(&p.file_path)
+            .and_then(|raw| omafind_core::protocols::validate_protocol_toml(raw).err());
+        let (badge_lbl, badge_col) = if validation_err.is_some() {
+            ("INVALID TOML", t.red)
+        } else {
+            ("PROTOCOL", t.yellow)
+        };
+        detail_lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {badge_lbl} "),
+                Style::default()
+                    .fg(badge_col)
+                    .bg(t.bg_surface)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                p.name.clone(),
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        detail_lines.push(Line::raw(""));
+
+        let meta_row = |k: &str, v: String, val_col: ratatui::style::Color| -> Line<'static> {
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled(format!("{k:<11} "), Style::default().fg(t.fg_dim)),
+                Span::styled(v, Style::default().fg(val_col)),
+            ])
+        };
+        if !p.description.trim().is_empty() {
+            detail_lines.push(meta_row("Summary", p.description.trim().to_string(), t.fg));
+        }
+        if !p.file_path.trim().is_empty() {
+            detail_lines.push(meta_row("File", p.file_path.clone(), t.fg_dim));
+        }
+        if !p.triggers.is_empty() {
+            detail_lines.push(meta_row("Triggers", p.triggers.join(", "), t.cyan));
+        }
+        if !p.inputs.media.trim().is_empty() {
+            detail_lines.push(meta_row(
+                "Inputs",
+                format!(
+                    "media={} ({}m window)",
+                    p.inputs.media.trim(),
+                    p.inputs.media_window_mins
+                ),
+                t.fg,
+            ));
+        }
+        if let Some(ref err) = validation_err {
+            detail_lines.push(meta_row("Error", err.clone(), t.red));
+        }
+
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            format!("PIPELINE STEPS ({})", p.steps.len()),
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        ));
+        for (i, s) in p.steps.iter().enumerate() {
+            let lbl = s.label.as_deref().unwrap_or(&s.id);
+            let target = s
+                .dest
+                .as_deref()
+                .or(s.subject.as_deref())
+                .or(s.action.as_deref())
+                .or(s.protocol.as_deref())
+                .unwrap_or("");
+            let mut spans = vec![
+                Span::styled(format!("  {}. ", i + 1), Style::default().fg(t.accent)),
+                Span::styled(
+                    format!("[{}] ", s.op.as_str()),
+                    Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(lbl.to_string(), Style::default().fg(t.fg_bright)),
+            ];
+            if !target.trim().is_empty() {
+                spans.push(Span::styled(
+                    format!("  → {}", truncate_line(target.trim(), 36)),
+                    Style::default().fg(t.fg_dim),
+                ));
+            }
+            detail_lines.push(Line::from(spans));
+        }
+
+        let my_runs: Vec<_> = app
+            .protocols_runs
+            .iter()
+            .filter(|r| r.protocol_name == p.name)
+            .take(4)
+            .collect();
+        if !my_runs.is_empty() {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                "RECENT RUNS",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            for r in my_runs {
+                let ts = format_compact_date(r.updated_at, true);
+                let st_col = match r.status.as_str() {
+                    "completed" => t.green,
+                    "failed" => t.red,
+                    "awaiting_approval" => t.yellow,
+                    _ => t.fg_dim,
+                };
+                detail_lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(t.border_muted)),
+                    Span::styled(format!("{ts:<11} "), Style::default().fg(t.fg_dim)),
+                    Span::styled(format!("{:<10} ", r.status), Style::default().fg(st_col)),
+                    Span::styled(
+                        truncate_line(&r.summary, inner_w.saturating_sub(28)),
+                        Style::default().fg(t.fg_dim),
+                    ),
+                ]));
+            }
+        }
+
+        if let Some(raw) = app.protocols_raw_tomls.get(&p.file_path) {
+            detail_lines.push(Line::raw(""));
+            detail_lines.push(Line::styled(
+                "─".repeat(inner_w.min(96)),
+                Style::default().fg(t.border_muted),
+            ));
+            detail_lines.push(Line::styled(
+                "RECIPE TOML  (Enter / Ctrl+E opens in $EDITOR)",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            detail_lines.push(Line::raw(""));
+            for (ln, line_text) in raw.lines().enumerate() {
+                let trim = line_text.trim_start();
+                let txt_col = if trim.starts_with('#') {
+                    t.fg_dim
+                } else if trim.starts_with('[') {
+                    t.yellow
+                } else {
+                    t.fg
+                };
+                detail_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:>3} │ ", ln + 1),
+                        Style::default().fg(t.border_muted),
+                    ),
+                    Span::styled(line_text.to_string(), Style::default().fg(txt_col)),
+                ]));
+            }
+        }
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Select a protocol recipe to inspect its steps and TOML, or type a name + Ctrl+N.",
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+
+    let wrapped_total: usize = detail_lines
+        .iter()
+        .map(|l| {
+            let w = l.width();
+            if w == 0 {
+                1
+            } else {
+                w.div_ceil(inner_w)
+            }
+        })
+        .sum();
+    let vis_h = right_rows[1].height.saturating_sub(2).max(1) as usize;
+    let max_scroll = wrapped_total
+        .saturating_sub(vis_h)
+        .min(u16::MAX as usize) as u16;
+    app.protocols_preview_max_scroll = max_scroll;
+    let scroll_y = app.protocols_preview_scroll.min(max_scroll);
+    app.protocols_preview_scroll = scroll_y;
+
+    let scroll_meta = format_scroll_badge(scroll_y, max_scroll);
+    draw_pane_micro_header(
+        frame,
+        right_rows[0],
+        "PROTOCOL DETAIL",
+        &header_detail,
+        &scroll_meta,
+        3,
+        3,
+        &t,
+        t.bg,
+    );
+
+    let preview_block = Block::default().padding(Padding::new(pad_x, pad_x, 1, 1));
+    let para = Paragraph::new(detail_lines)
+        .block(preview_block)
+        .style(Style::default().fg(t.fg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll_y, 0));
+    frame.render_widget(para, right_rows[1]);
+}
+
+fn draw_main_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(42),
+            Constraint::Length(1),
+            Constraint::Percentage(58),
+        ])
+        .split(area);
+
+    app.last_layout.search_list = panes[0];
+    app.last_layout.search_preview = panes[2];
+    draw_results_list(frame, app, panes[0], false);
+    draw_floating_vdivider(frame, panes[1], t.border_muted, t.bg);
+    draw_preview_pane(frame, app, panes[2], false);
+}
+
+fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_recall: bool) {
+    let t = &app.theme;
+    let bg = if inline_recall { t.bg_dark } else { t.bg };
+    let sel_idx = if app.items.is_empty() {
+        0
+    } else {
+        app.selected.min(app.items.len() - 1)
+    };
+
+    let list_area = if inline_recall {
+        area
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(area);
+        let hit_n = app.non_ask_hits().len();
+        let (title, detail) = if app.sources_view {
+            ("SOURCES", format!("{hit_n} from this answer · Esc back"))
+        } else {
+            (
+                "RESULTS",
+                format!("{hit_n} {}", if hit_n == 1 { "match" } else { "matches" }),
+            )
+        };
+        let right = match (app.items.is_empty(), app.last_search_ms) {
+            (false, Some(ms)) if !app.sources_view => {
+                format!("{} / {} · {ms}ms", sel_idx + 1, app.items.len())
+            }
+            (false, _) => format!("{} / {}", sel_idx + 1, app.items.len()),
+            (true, Some(ms)) => format!("{ms}ms"),
+            (true, None) => String::new(),
+        };
+        draw_pane_micro_header(frame, rows[0], title, &detail, &right, 3, 2, t, bg);
+        rows[1]
+    };
+
+    if app.items.is_empty() {
+        render_empty_left_pane(
+            frame,
+            list_area,
+            "No matching results",
+            "Try another query, switch scope (Tab), or Esc for Chat.",
+            t,
+            bg,
+        );
+        return;
+    }
+
+    if inline_recall {
+        let compact_rows: Vec<CompactNavRow> = app
+            .items
+            .iter()
+            .map(|item| build_compact_result_row(item, t))
+            .collect();
+        draw_compact_nav_list(frame, list_area, &compact_rows, sel_idx, t, bg);
+    } else {
+        let cards: Vec<NavCard> = app
+            .items
+            .iter()
+            .map(|item| build_detailed_result_card(item, t))
+            .collect();
+        draw_nav_card_list(frame, list_area, &cards, sel_idx, t, bg);
+    }
+}
+
+fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRow {
+    match item {
+        ResultItem::AskAi { query } => CompactNavRow {
+            rail_color: t.magenta,
+            tag: "✦ AI",
+            tag_color: t.magenta,
+            title: format!("Ask \"{query}\""),
+            right_meta: "Enter".into(),
+        },
+        ResultItem::Draft(entry) => {
+            let is_wa = entry.draft.connector == "whatsapp";
+            let (tag, col) = if is_wa {
+                ("WADR", t.green)
+            } else {
+                ("DRFT", t.yellow)
+            };
+            let to = truncate_line(&entry.draft.to.join(", "), 18);
+            CompactNavRow {
+                rail_color: col,
+                tag,
+                tag_color: col,
+                title: entry.draft.display_title(),
+                right_meta: to,
+            }
+        }
+        ResultItem::Document(doc) => {
+            let (tag, col) = doc_format_badge(doc, t);
+            CompactNavRow {
+                rail_color: col,
+                tag,
+                tag_color: col,
+                title: doc.title.clone(),
+                right_meta: format!("L{}", doc.start_line),
+            }
+        }
+        ResultItem::Message(msg) => {
+            let (tag, col) = if msg.connector == "whatsapp" {
+                ("WA  ", t.green)
+            } else {
+                ("MAIL", t.cyan)
+            };
+            let raw_title = if msg.subject.trim().is_empty() {
+                &msg.chat_or_folder
+            } else {
+                &msg.subject
+            };
+            let (clean_t, _) = clean_sender_parts(raw_title);
+            CompactNavRow {
+                rail_color: col,
+                tag,
+                tag_color: col,
+                title: clean_t,
+                right_meta: format_compact_date(msg.sent_at, false),
+            }
+        }
+        ResultItem::Artifact(art) => {
+            let clean_t = art
+                .title
+                .trim()
+                .strip_prefix("[WA]")
+                .map(str::trim_start)
+                .unwrap_or(art.title.trim())
+                .to_string();
+            CompactNavRow {
+                rail_color: t.magenta,
+                tag: "CHAT",
+                tag_color: t.magenta,
+                title: clean_t,
+                right_meta: format_compact_date(art.updated_at, false),
+            }
+        }
+    }
+}
+
+fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
+    match item {
+        ResultItem::AskAi { query } => NavCard {
+            rail_color: t.magenta,
+            status_glyph: None,
+            tag: "✦ AI",
+            tag_color: t.magenta,
+            title: format!("Ask \"{query}\""),
+            right_meta: "Enter".into(),
+            right_color: Some(t.magenta),
+            subtitle: vec![(
+                "Synthesize answer across local index & web".into(),
+                t.fg_dim,
+            )],
+        },
+        ResultItem::Draft(entry) => {
+            let is_wa = entry.draft.connector == "whatsapp";
+            let (tag, col) = if is_wa {
+                ("WADR", t.green)
+            } else {
+                ("DRFT", t.yellow)
+            };
+            let to_str = entry.draft.to.join(", ");
+            let mut sub = vec![(format!("→ {to_str}"), t.fg_dim)];
+            let excerpt = clean_preview_excerpt(&entry.draft.body);
+            if !excerpt.is_empty() {
+                sub.push((" · ".into(), t.border_muted));
+                sub.push((excerpt, t.fg_dim));
+            }
+            NavCard {
+                rail_color: col,
+                status_glyph: None,
+                tag,
+                tag_color: col,
+                title: entry.draft.display_title(),
+                right_meta: entry.draft.status.clone(),
+                right_color: Some(col),
+                subtitle: sub,
+            }
+        }
+        ResultItem::Document(doc) => {
+            let (tag, col) = doc_format_badge(doc, t);
+            let dir = short_parent_dir(&doc.path);
+            let excerpt = clean_preview_excerpt(&doc.snippet);
+            let mut sub = Vec::new();
+            if !dir.is_empty() {
+                sub.push((dir, t.fg_dim));
+            }
+            if !excerpt.is_empty() {
+                if !sub.is_empty() {
+                    sub.push((" · ".into(), t.border_muted));
+                }
+                sub.push((excerpt, t.fg_dim));
+            }
+            NavCard {
+                rail_color: col,
+                status_glyph: None,
+                tag,
+                tag_color: col,
+                title: doc.title.clone(),
+                right_meta: format!("L{}", doc.start_line),
+                right_color: None,
+                subtitle: sub,
+            }
+        }
+        ResultItem::Message(msg) => {
+            let (tag, col) = if msg.connector == "whatsapp" {
+                ("WA  ", t.green)
+            } else {
+                ("MAIL", t.cyan)
+            };
+            let raw_title = if msg.subject.trim().is_empty() {
+                &msg.chat_or_folder
+            } else {
+                &msg.subject
+            };
+            let (clean_title, _) = clean_sender_parts(raw_title);
+            let (sender_name, _) = clean_sender_parts(&msg.sender);
+            let excerpt = clean_preview_excerpt(&msg.snippet);
+            let mut sub = Vec::new();
+            if !sender_name.is_empty() && !sender_name.eq_ignore_ascii_case(&clean_title) {
+                sub.push((sender_name, t.fg));
+            }
+            if !excerpt.is_empty() {
+                if !sub.is_empty() {
+                    sub.push((" · ".into(), t.border_muted));
+                }
+                sub.push((excerpt, t.fg_dim));
+            }
+            NavCard {
+                rail_color: col,
+                status_glyph: None,
+                tag,
+                tag_color: col,
+                title: clean_title,
+                right_meta: format_compact_date(msg.sent_at, false),
+                right_color: None,
+                subtitle: sub,
+            }
+        }
+        ResultItem::Artifact(art) => {
+            let is_wa = art.id.contains("wa-") || art.title.trim().starts_with("[WA]");
+            let (tag, col) = if is_wa {
+                ("WA  ", t.green)
+            } else {
+                ("CHAT", t.magenta)
+            };
+            let clean_t = art
+                .title
+                .trim()
+                .strip_prefix("[WA]")
+                .map(str::trim_start)
+                .unwrap_or(art.title.trim())
+                .to_string();
+            let excerpt = clean_preview_excerpt(&art.snippet);
+            let sub = if excerpt.is_empty() {
+                vec![("Saved conversation".into(), t.fg_dim)]
+            } else {
+                vec![(excerpt, t.fg_dim)]
+            };
+            NavCard {
+                rail_color: col,
+                status_glyph: None,
+                tag,
+                tag_color: col,
+                title: clean_t,
+                right_meta: format_compact_date(art.updated_at, false),
+                right_color: None,
+                subtitle: sub,
+            }
+        }
+    }
 }
 
 fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inline_recall: bool) {
     let t = app.theme;
+    let bg = if inline_recall { t.bg_dark } else { t.bg };
+    let pad_x: u16 = 3;
+
+    let (header_area, body_area) = if inline_recall {
+        (None, area)
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(area);
+        (Some(rows[0]), rows[1])
+    };
+
+    let inner_width = body_area.width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut header_kind = "INSPECTOR";
+    let mut header_detail = String::new();
+
+    // Dedicated native-graphics inspector path (Sixel in `foot`, automatic Halfblocks fallback)
+    // so the graphical image stays pinned cleanly above scrollable OCR metadata without clipping.
+    if let PreviewContent::Image {
+        title,
+        path,
+        sensitivity,
+        loaded,
+        ocr_text,
+    } = app.preview.clone()
+    {
+        let detail = format!(
+            "{}x{} · {} · {}",
+            loaded.orig_width,
+            loaded.orig_height,
+            loaded.format_label,
+            crate::img_render::format_human_bytes(loaded.size_bytes)
+        );
+        let needs_new_proto = app
+            .preview_image_state
+            .as_ref()
+            .is_none_or(|(k, _)| k != &path);
+        if needs_new_proto {
+            let proto = app.image_picker.new_resize_protocol((*loaded.image).clone());
+            app.preview_image_state = Some((path.clone(), proto));
+        }
+
+        frame.render_widget(Block::default().style(Style::default().bg(bg)), body_area);
+        let pad_top: u16 = if inline_recall { 0 } else { 1 };
+        let padded = Rect {
+            x: body_area.x.saturating_add(pad_x),
+            y: body_area.y.saturating_add(pad_top),
+            width: body_area.width.saturating_sub(pad_x * 2).max(1),
+            height: body_area.height.saturating_sub(pad_top + 1).max(1),
+        };
+
+        let (sens_label, sens_color) = if sensitivity.contains("private") {
+            ("private", t.yellow)
+        } else {
+            ("workspace", t.accent)
+        };
+        let title_lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    title,
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!(" {sens_label} "),
+                    Style::default().fg(sens_color).bg(t.bg_surface),
+                ),
+            ]),
+            Line::styled(short_path_display(&path), Style::default().fg(t.fg_dim)),
+            Line::styled(
+                "─".repeat(inner_width.min(96)),
+                Style::default().fg(t.border_muted),
+            ),
+        ];
+
+        let img_rows = if padded.height >= 12 {
+            ((padded.height.saturating_sub(4) as f32) * 0.62)
+                .round()
+                .clamp(6.0, 22.0) as u16
+        } else {
+            padded.height.saturating_sub(4).max(3)
+        };
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(img_rows),
+                Constraint::Min(2),
+            ])
+            .split(padded);
+
+        frame.render_widget(Paragraph::new(title_lines).style(Style::default().bg(bg)), sections[0]);
+
+        if let Some((_, ref mut proto)) = app.preview_image_state {
+            let img_widget = ratatui_image::StatefulImage::default().resize(
+                ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle)),
+            );
+            frame.render_stateful_widget(img_widget, sections[1], proto);
+        }
+
+        let mut meta_lines = vec![
+            Line::raw(""),
+            Line::styled(
+                "Enter opens in image viewer · Ctrl+Y copies path + OCR",
+                Style::default().fg(t.fg_dim),
+            ),
+        ];
+        if !ocr_text.trim().is_empty() {
+            meta_lines.push(Line::raw(""));
+            for line in ocr_text.lines() {
+                meta_lines.push(Line::styled(line.to_string(), Style::default().fg(t.fg)));
+            }
+        }
+        let wrapped_total: usize = meta_lines
+            .iter()
+            .map(|l| {
+                let w = l.width();
+                if w == 0 {
+                    1
+                } else {
+                    w.div_ceil(inner_width)
+                }
+            })
+            .sum();
+        let vis_h = sections[2].height.max(1) as usize;
+        app.preview_max_scroll = wrapped_total.saturating_sub(vis_h).min(u16::MAX as usize) as u16;
+        app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
+
+        if let Some(h_area) = header_area {
+            let scroll_badge = format_scroll_badge(app.preview_scroll, app.preview_max_scroll);
+            draw_pane_micro_header(
+                frame,
+                h_area,
+                "IMAGE",
+                &detail,
+                &scroll_badge,
+                3,
+                3,
+                &t,
+                bg,
+            );
+        }
+
+        frame.render_widget(
+            Paragraph::new(meta_lines)
+                .style(Style::default().bg(bg))
+                .wrap(Wrap { trim: false })
+                .scroll((app.preview_scroll, 0)),
+            sections[2],
+        );
+        return;
+    }
+
     let lines: Vec<Line<'_>> = match &app.preview {
         PreviewContent::Empty => vec![
             Line::raw(""),
             Line::styled(
-                "Select any document, email, WhatsApp thread, or draft to inspect it.",
+                "Select any document, email, WhatsApp thread, or draft to inspect.",
                 Style::default().fg(t.fg_dim),
             ),
             Line::styled(
-                "Press Esc or Ctrl+F to return to conversational Chat.",
-                Style::default().fg(t.fg_dim),
+                "Press Enter to open or Esc to return to conversational Chat.",
+                Style::default().fg(t.border_muted),
             ),
         ],
-        PreviewContent::Loading(label) => vec![Line::styled(
-            format!("Loading {label}..."),
-            Style::default().fg(t.fg_dim),
-        )],
+        PreviewContent::Loading(label) => vec![
+            Line::raw(""),
+            Line::styled(format!("Loading {label}…"), Style::default().fg(t.fg_dim)),
+        ],
+        PreviewContent::Image { .. } => Vec::new(),
         PreviewContent::Document {
             title,
             path,
@@ -1753,6 +5840,13 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             total_lines,
             body,
         } => {
+            header_kind = "DOCUMENT";
+            header_detail = format!("L{start_line}–{end_line} / {total_lines}");
+            let (sens_label, sens_color) = if sensitivity.contains("private") {
+                ("private", t.yellow)
+            } else {
+                ("workspace", t.accent)
+            };
             let mut out = vec![
                 Line::from(vec![
                     Span::styled(
@@ -1761,25 +5855,42 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                             .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::raw("  "),
                     Span::styled(
-                        format!("  [{sensitivity}]"),
-                        Style::default().fg(t.yellow),
+                        format!(" {sens_label} "),
+                        Style::default().fg(sens_color).bg(t.bg_surface),
                     ),
                 ]),
+                Line::styled(short_path_display(path), Style::default().fg(t.fg_dim)),
                 Line::styled(
-                    format!("{path}  (L{start_line}-{end_line} / {total_lines})"),
-                    Style::default().fg(t.fg_dim),
+                    "─".repeat(inner_width.min(96)),
+                    Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
             ];
-            for (i, l) in body.lines().enumerate() {
-                out.push(Line::from(vec![
-                    Span::styled(
-                        format!("{:>4} │ ", start_line + i),
-                        Style::default().fg(t.fg_dim),
-                    ),
-                    Span::styled(l.to_string(), Style::default().fg(t.fg)),
-                ]));
+
+            let is_markdown = path.ends_with(".md") || path.ends_with(".markdown");
+            if is_markdown {
+                render_markdown_lines(&mut out, body, &t, inner_width);
+            } else {
+                let gutter_bar = lerp_color(bg, t.border_muted, 0.55);
+                for (i, l) in body.lines().enumerate() {
+                    let mut spans = vec![
+                        Span::styled(
+                            format!("{:>4} ", start_line + i),
+                            Style::default().fg(t.fg_dim),
+                        ),
+                        Span::styled("│ ", Style::default().fg(gutter_bar)),
+                    ];
+                    if let Some(hl) = crate::code_render::highlight_line_for_path(path, l, &t) {
+                        for (tok, st) in hl {
+                            spans.push(Span::styled(tok, st));
+                        }
+                    } else {
+                        spans.push(Span::styled(l.to_string(), Style::default().fg(t.fg)));
+                    }
+                    out.push(Line::from(spans));
+                }
             }
             out
         }
@@ -1789,42 +5900,86 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             messages,
             ..
         } => {
+            let is_wa = connector == "whatsapp";
+            let (badge, accent) = if is_wa {
+                ("WHATSAPP", t.green)
+            } else {
+                ("EMAIL", t.cyan)
+            };
+            header_kind = badge;
+            header_detail = format!(
+                "{} message{}",
+                messages.len(),
+                if messages.len() == 1 { "" } else { "s" }
+            );
+            let (clean_title, _) = clean_sender_parts(title);
             let mut out = vec![
                 Line::from(vec![
                     Span::styled(
-                        format!("[{}] ", connector.to_uppercase()),
+                        format!(" {badge} "),
                         Style::default()
-                            .fg(t.accent)
+                            .fg(accent)
+                            .bg(t.bg_surface)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    Span::raw("  "),
                     Span::styled(
-                        title.clone(),
+                        clean_title,
                         Style::default()
                             .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("  ({} msgs)", messages.len()),
-                        Style::default().fg(t.fg_dim),
-                    ),
                 ]),
+                Line::styled(
+                    "─".repeat(inner_width.min(96)),
+                    Style::default().fg(t.border_muted),
+                ),
                 Line::raw(""),
             ];
-            for m in messages.iter().rev() {
-                out.push(Line::from(vec![
+
+            for (idx, m) in messages.iter().rev().enumerate() {
+                // `get_thread` returns messages oldest-first; after `.rev()`, `idx == 0` is latest.
+                let is_latest = idx == 0;
+                let rail_col = if is_latest { accent } else { t.border_muted };
+                let (sender_name, sender_addr) = clean_sender_parts(&m.sender);
+                let ts = format_compact_date(m.sent_at, true);
+
+                let mut hdr = vec![
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
                     Span::styled(
-                        m.sender.clone(),
+                        sender_name,
                         Style::default()
-                            .fg(t.green)
+                            .fg(if is_latest { t.fg_bright } else { accent })
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!("  ·  {}", format_unix_local(m.sent_at)),
+                ];
+                if let Some(addr) = sender_addr {
+                    hdr.push(Span::styled(
+                        format!("  {addr}"),
                         Style::default().fg(t.fg_dim),
-                    ),
-                ]));
+                    ));
+                }
+                if !ts.is_empty() {
+                    hdr.push(Span::styled(
+                        format!("  ·  {ts}"),
+                        Style::default().fg(t.fg_dim),
+                    ));
+                }
+                out.push(Line::from(hdr));
+
                 for bl in m.body_text.lines() {
-                    out.push(Line::styled(format!("  {bl}"), Style::default().fg(t.fg)));
+                    let trimmed = bl.trim_end();
+                    if trimmed.is_empty() {
+                        out.push(Line::from(vec![Span::styled(
+                            "▎",
+                            Style::default().fg(rail_col),
+                        )]));
+                    } else {
+                        out.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(rail_col)),
+                            Span::styled(trimmed.to_string(), Style::default().fg(t.fg)),
+                        ]));
+                    }
                 }
                 out.push(Line::raw(""));
             }
@@ -1832,89 +5987,146 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
         }
         PreviewContent::Draft(entry) => {
             let d = &entry.draft;
+            let is_wa = d.connector == "whatsapp";
+            let rail_col = if is_wa { t.green } else { t.yellow };
+            header_kind = if is_wa { "WHATSAPP DRAFT" } else { "EMAIL DRAFT" };
+            header_detail = d.status.clone();
             let mut out = vec![
                 Line::from(vec![
-                    Span::styled("Draft    ", Style::default().fg(t.fg_dim)),
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
                     Span::styled(
-                        d.draft_id.clone(),
+                        d.display_title(),
                         Style::default()
-                            .fg(t.accent)
+                            .fg(t.fg_bright)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("  [{}]", d.status), Style::default().fg(t.yellow)),
+                    Span::raw("  "),
+                    Span::styled(
+                        format!(" {} ", d.status),
+                        Style::default().fg(rail_col).bg(t.bg_surface),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled("To       ", Style::default().fg(t.fg_dim)),
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
+                    Span::styled(
+                        if is_wa { "JID      " } else { "To       " },
+                        Style::default().fg(t.fg_dim),
+                    ),
                     Span::styled(d.to.join(", "), Style::default().fg(t.fg_bright)),
                 ]),
             ];
             if !d.cc.is_empty() {
                 out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
                     Span::styled("Cc       ", Style::default().fg(t.fg_dim)),
                     Span::styled(d.cc.join(", "), Style::default().fg(t.fg)),
                 ]));
             }
             if !d.attachments.is_empty() {
+                let files: Vec<String> =
+                    d.attachments.iter().map(|a| short_path_display(a)).collect();
                 out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
                     Span::styled("Files    ", Style::default().fg(t.fg_dim)),
-                    Span::styled(d.attachments.join(", "), Style::default().fg(t.fg)),
+                    Span::styled(files.join(", "), Style::default().fg(t.fg)),
                 ]));
             }
             out.push(Line::from(vec![
-                Span::styled("Subject  ", Style::default().fg(t.fg_dim)),
-                Span::styled(
-                    d.subject.clone(),
-                    Style::default()
-                        .fg(t.fg_bright)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled("ID       ", Style::default().fg(t.fg_dim)),
+                Span::styled(d.draft_id.clone(), Style::default().fg(t.fg_dim)),
             ]));
+            out.push(Line::styled(
+                "─".repeat(inner_width.min(96)),
+                Style::default().fg(t.border_muted),
+            ));
             out.push(Line::raw(""));
             for l in d.body.lines() {
                 out.push(Line::styled(l.to_string(), Style::default().fg(t.fg)));
             }
             out.push(Line::raw(""));
+            out.push(Line::styled(
+                "─".repeat(inner_width.min(96)),
+                Style::default().fg(t.border_muted),
+            ));
             if app.confirm_send_draft_id.as_deref() == Some(d.draft_id.as_str()) {
-                out.push(Line::styled(
-                    "Press Ctrl+S again to CONFIRM SMTP send, or Esc to cancel.",
-                    Style::default()
-                        .fg(t.yellow)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                let confirm_msg = if is_wa {
+                    "Press Ctrl+S again to CONFIRM WhatsApp send, or Esc to cancel."
+                } else {
+                    "Press Ctrl+S again to CONFIRM SMTP send, or Esc to cancel."
+                };
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(rail_col)),
+                    Span::styled(
+                        confirm_msg,
+                        Style::default()
+                            .fg(rail_col)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
             } else {
-                out.push(Line::styled(
-                    "Ctrl+E edit in $EDITOR  ·  Ctrl+S send  ·  Ctrl+X discard",
-                    Style::default().fg(t.accent),
-                ));
+                out.push(Line::from(vec![
+                    Span::styled("Ctrl+E", Style::default().fg(t.accent)),
+                    Span::styled(" edit in $EDITOR  ·  ", Style::default().fg(t.fg_dim)),
+                    Span::styled("Ctrl+S", Style::default().fg(t.green)),
+                    Span::styled(" send  ·  ", Style::default().fg(t.fg_dim)),
+                    Span::styled("Ctrl+X", Style::default().fg(t.red)),
+                    Span::styled(" discard", Style::default().fg(t.fg_dim)),
+                ]));
             }
             out
         }
         PreviewContent::Artifact(art) => {
+            header_kind = "SAVED CHAT";
+            header_detail = format_compact_date(art.updated_at, true);
             let mut out = vec![
+                Line::from(vec![
+                    Span::styled(
+                        " CHAT ",
+                        Style::default()
+                            .fg(t.magenta)
+                            .bg(t.bg_surface)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        art.title.clone(),
+                        Style::default()
+                            .fg(t.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
                 Line::styled(
-                    art.title.clone(),
-                    Style::default()
-                        .fg(t.fg_bright)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    format!("{} · {}", art.kind, art.sensitivity),
-                    Style::default().fg(t.fg_dim),
+                    "─".repeat(inner_width.min(96)),
+                    Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
             ];
-            for l in art.snippet.lines() {
-                out.push(Line::styled(l.to_string(), Style::default().fg(t.fg)));
-            }
+            render_markdown_lines(&mut out, &art.snippet, &t, inner_width);
             out
         }
         PreviewContent::ScreenContext { label, body } => {
+            header_kind = "SCREEN";
             let mut out = vec![
+                Line::from(vec![
+                    Span::styled(
+                        " SCREEN ",
+                        Style::default()
+                            .fg(t.magenta)
+                            .bg(t.bg_surface)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(
+                        label.clone(),
+                        Style::default()
+                            .fg(t.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
                 Line::styled(
-                    label.clone(),
-                    Style::default()
-                        .fg(t.magenta)
-                        .add_modifier(Modifier::BOLD),
+                    "─".repeat(inner_width.min(96)),
+                    Style::default().fg(t.border_muted),
                 ),
                 Line::raw(""),
             ];
@@ -1924,19 +6136,22 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             out
         }
         PreviewContent::Error(err) => {
-            vec![Line::styled(err.clone(), Style::default().fg(t.red))]
+            header_kind = "ERROR";
+            vec![
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.red)),
+                    Span::styled(err.clone(), Style::default().fg(t.red)),
+                ]),
+            ]
         }
     };
 
-    // Single subtle left vertical divider (no colliding double boxes).
-    let bg = if inline_recall { t.bg_dark } else { t.bg };
+    let pad_top: u16 = if inline_recall { 0 } else { 1 };
     let block = Block::default()
-        .borders(Borders::LEFT)
-        .border_style(Style::default().fg(t.border_muted))
         .style(Style::default().bg(bg))
-        .padding(Padding::new(3, 3, 1, 1));
+        .padding(Padding::new(pad_x, pad_x, pad_top, 1));
 
-    let inner_width = area.width.saturating_sub(5).max(1) as usize;
     let wrapped_total: usize = lines
         .iter()
         .map(|l| {
@@ -1948,15 +6163,35 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             }
         })
         .sum();
-    let visible_height = area.height.saturating_sub(1) as usize;
-    app.preview_max_scroll = wrapped_total.saturating_sub(visible_height) as u16;
+    let visible_height = body_area
+        .height
+        .saturating_sub(pad_top + 1)
+        .max(1) as usize;
+    app.preview_max_scroll = wrapped_total
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
     app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
+
+    if let Some(h_area) = header_area {
+        let scroll_badge = format_scroll_badge(app.preview_scroll, app.preview_max_scroll);
+        draw_pane_micro_header(
+            frame,
+            h_area,
+            header_kind,
+            &header_detail,
+            &scroll_badge,
+            3,
+            3,
+            &t,
+            bg,
+        );
+    }
 
     let para = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false })
         .scroll((app.preview_scroll, 0));
-    frame.render_widget(para, area);
+    frame.render_widget(para, body_area);
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
@@ -1967,49 +6202,135 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             Style::default().fg(t.green).add_modifier(Modifier::BOLD),
         )
     } else {
-        let pairs: &[(&str, &str)] = match app.mode {
-            UiMode::Chat if app.is_live_recall_open() => &[
+        let pairs: Vec<(&str, &str)> = match app.mode {
+            UiMode::Chat if !app.matching_slash_commands().is_empty() => vec![
+                ("↑↓", "select"),
+                ("Tab", "complete"),
+                ("Enter", "run"),
+                ("Esc", "close"),
+            ],
+            UiMode::Chat if app.is_live_recall_open() => vec![
                 ("Enter", "open"),
                 ("↑↓", "select"),
                 ("Tab", "scope"),
+                ("Ctrl+Y", "copy"),
                 ("Esc", "fold"),
-                ("Ctrl+G", "agy"),
             ],
-            UiMode::Chat if app.is_live_recall_peek() => &[
+            UiMode::Chat if app.is_live_recall_peek() => vec![
                 ("Enter", "ask"),
                 ("Tab", "inspect hits"),
-                ("Ctrl+W", "del word"),
                 ("Esc", "clear"),
             ],
-            UiMode::Chat if app.chat_max_scroll > 0 => &[
-                ("↑↓/Wheel", "scroll"),
-                ("Enter", "ask"),
-                ("Ctrl+T", "trace"),
-                ("Ctrl+F", "browse"),
-                ("Ctrl+G", "agy"),
-            ],
-            UiMode::Chat => &[
-                ("Enter", "ask"),
-                ("/", "commands"),
-                ("Ctrl+F", "browse"),
-                ("Ctrl+T", "trace"),
-                ("Ctrl+G", "agy"),
-            ],
-            UiMode::Search => &[
-                ("↑↓", "nav"),
-                ("Tab", "scope"),
-                ("Enter", "open/ask"),
-                ("Ctrl+E", "edit"),
+            UiMode::Chat if app.turns.is_empty() => {
+                let mut v = vec![("Enter", "ask"), ("/", "commands"), ("Ctrl+F", "browse")];
+                if !app.history_threads.is_empty() {
+                    v.push(("Alt+1–4", "resume"));
+                } else {
+                    v.push(("Ctrl+O", "health"));
+                }
+                v.push(("Esc", "quit"));
+                v
+            }
+            UiMode::Chat => {
+                let mut v = Vec::new();
+                if app.chat_max_scroll > 0 {
+                    v.push(("↑↓", "scroll"));
+                }
+                let has_sources = app.turns.iter().any(|turn| {
+                    let is_zero = turn.route_label.contains("zero-llm");
+                    !turn.web_sources.is_empty() || (!is_zero && !turn.local_sources.is_empty())
+                });
+                if has_sources {
+                    v.push((
+                        "Ctrl+S",
+                        if app.show_sources {
+                            "hide sources"
+                        } else {
+                            "sources"
+                        },
+                    ));
+                }
+                let has_trace = app
+                    .turns
+                    .iter()
+                    .any(|turn| !turn.tool_steps.is_empty() || turn.plan.is_some());
+                if has_trace {
+                    v.push((
+                        "Ctrl+T",
+                        if app.show_tool_details {
+                            "hide trace"
+                        } else {
+                            "trace"
+                        },
+                    ));
+                }
+                v.push(("Ctrl+L", "home"));
+                v.push(("Ctrl+F", "browse"));
+                if app.chat_origin == Some(UiMode::History) {
+                    v.push(("Esc", "history"));
+                } else if !has_sources && !has_trace {
+                    v.push(("Ctrl+Y", "copy"));
+                }
+                v
+            }
+            UiMode::Search if app.sources_view => vec![
+                ("↑↓", "source"),
+                ("Ctrl+D/U", "scroll"),
+                ("Tab", "browse all"),
+                ("Ctrl+Y", "copy"),
                 ("Esc", "chat"),
             ],
-            UiMode::History => &[
+            UiMode::Search => {
+                let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope"), ("Ctrl+Y", "copy")];
+                if matches!(app.selected_item(), Some(ResultItem::Draft(_))) {
+                    v.push(("Ctrl+E", "edit"));
+                }
+                v.push(("Esc", "back"));
+                v
+            }
+            UiMode::History => vec![
                 ("Enter", "resume"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+D/U", "preview"),
+                ("Ctrl+X", "delete"),
+                ("Esc", "back"),
+            ],
+            UiMode::Audit => vec![
                 ("↑↓", "select"),
-                ("PgUp/Dn", "preview"),
-                ("Ctrl+D", "delete"),
+                ("Tab", "status"),
+                ("Ctrl+D/U", "scroll"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+R", "refresh"),
+                ("Esc", "back"),
+            ],
+            UiMode::Contacts => vec![
+                ("Enter", "messages"),
+                ("↑↓", "select"),
+                ("Tab", "filter"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+R", "refresh"),
+                ("Esc", "back"),
+            ],
+            UiMode::Protocols => vec![
+                ("Enter/Ctrl+E", "edit"),
+                ("Ctrl+N", "new"),
+                ("Ctrl+D/U", "scroll"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+R", "reload"),
                 ("Esc", "back"),
             ],
         };
+        if app.mode == UiMode::History && app.confirm_delete_chat_id.is_some() {
+            let confirm = Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    "Press Ctrl+X again to permanently delete this saved chat, or Esc to cancel.",
+                    Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(confirm), area);
+            return;
+        }
         let mut spans = vec![Span::raw("   ")];
         for (i, (k, desc)) in pairs.iter().enumerate() {
             if i > 0 {
@@ -2026,9 +6347,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
-fn draw_observability_modal(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
-    let t = &app.theme;
+fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
     let popup = centered_rect(72, 70, area);
+    app.last_layout.modal = popup;
     frame.render_widget(Clear, popup);
 
     let mut lines = vec![
@@ -2145,4 +6467,562 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omafind_core::agent::{PlanSnapshot, PlanStepStatus, PlanStepView};
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn plan_progress_card_renders_live_collapsed_and_expanded_blueprint() {
+        let theme = ThemePalette::default();
+        let mut plan = PlanSnapshot {
+            planner_label: "neon-low".into(),
+            zero_pii: true,
+            intent_label: "web verify".into(),
+            compile_ms: Some(3800),
+            compiling: true,
+            steps: vec![
+                PlanStepView {
+                    id: "s1".into(),
+                    label: "Search AURORA emails".into(),
+                    tool: "search_messages".into(),
+                    depends_on: Vec::new(),
+                    status: PlanStepStatus::Completed,
+                    summary: Some("1 message(s)".into()),
+                    elapsed_ms: Some(42),
+                },
+                PlanStepView {
+                    id: "s2".into(),
+                    label: "Verify eligibility online".into(),
+                    tool: "search_web".into(),
+                    depends_on: vec!["s1".into()],
+                    status: PlanStepStatus::Running,
+                    summary: None,
+                    elapsed_ms: None,
+                },
+            ],
+            blueprint: vec![
+                "Summarize AURORA email dates.".into(),
+                "Compare against verified online rules.".into(),
+            ],
+            synth_model: "qwen2.5:3b".into(),
+            synth_status: PlanStepStatus::Pending,
+            fallback_note: None,
+        };
+
+        // Phase 0 (`compiling = true`) shows immediate compilation card.
+        let mut compiling_lines = Vec::new();
+        render_plan_progress_card(&mut compiling_lines, &plan, true, false, None, &theme, 96);
+        let comp_joined: String = compiling_lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(comp_joined.contains("compiling"));
+        assert!(comp_joined.contains("Pseudonymizing entities"));
+
+        // Live streaming state shows full DAG, zero-PII badge, progress 1/3, and `← s1` dep arrow.
+        plan.compiling = false;
+        let mut live_lines = Vec::new();
+        render_plan_progress_card(&mut live_lines, &plan, true, false, None, &theme, 96);
+        let live_joined: String = live_lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(live_joined.contains("Plan · neon-low"));
+        assert!(live_joined.contains("zero-PII"));
+        assert!(live_joined.contains("1/3"));
+        assert!(live_joined.contains("← s1"));
+        assert!(live_joined.contains("Synthesize locally · qwen2.5:3b"));
+
+        // Completed collapsed state reduces to a crisp single summary line with compile time.
+        plan.steps[1].status = PlanStepStatus::Completed;
+        plan.synth_status = PlanStepStatus::Completed;
+        let mut collapsed = Vec::new();
+        render_plan_progress_card(&mut collapsed, &plan, false, false, None, &theme, 96);
+        let col_joined: String = collapsed.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(col_joined.contains("✓ 3/3 steps (3.8s plan)"));
+        assert!(col_joined.contains("Ctrl+T inspect"));
+        assert!(!col_joined.contains("Blueprint"));
+
+        // Expanded (`Ctrl+T`) reveals full completed DAG + Blueprint instructions.
+        let mut expanded = Vec::new();
+        render_plan_progress_card(&mut expanded, &plan, false, true, None, &theme, 96);
+        let exp_joined: String = expanded.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(exp_joined.contains("Blueprint"));
+        assert!(exp_joined.contains("Compare against verified online rules."));
+        assert!(!exp_joined.contains("fallback"));
+
+        // Secondary cloud planner (Claude Opus 5.5 Low) shows an explicit `↻ fallback` chip + reason
+        // in both collapsed and expanded cards.
+        plan.planner_label = "opus-low".into();
+        plan.fallback_note = Some("neon-low quota exhausted".into());
+        let mut fb_col = Vec::new();
+        render_plan_progress_card(&mut fb_col, &plan, false, false, None, &theme, 120);
+        let fb_col_joined: String = fb_col.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(fb_col_joined.contains("Plan · opus-low"));
+        assert!(fb_col_joined.contains("↻ fallback"));
+        assert!(!fb_col_joined.contains("quota"));
+        let mut fb_exp = Vec::new();
+        render_plan_progress_card(&mut fb_exp, &plan, false, true, None, &theme, 120);
+        let fb_exp_joined: String = fb_exp.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(fb_exp_joined.contains("↻ fallback"));
+        assert!(!fb_exp_joined.contains("neon-low"));
+    }
+
+    #[test]
+    fn split_pane_left_cards_align_rails_strip_markdown_and_never_overflow() {
+        use crate::state::{TuiLaunchOptions, UiMode};
+        use omafind_core::agent::{PersistedChatThread, PersistedChatTurn};
+        use omafind_core::db::{DocumentHit, MessageHit, RemoteAuditRecord};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = AppState::new(TuiLaunchOptions::default());
+        let theme = app.theme;
+
+        // 1. Clean preview excerpt sanitizer strips Markdown, headers, fences, and `*◆ omafind*` prefixes.
+        let dirty = "*◆ omafind* · local [e6433a59]\n────────────\n### 4.1 **Five Governing Axioms**\n> *Axiom 1:* Zero `semantic` drift across [Alloy](https://example.org).\n```rust\nlet x = 1;\n```";
+        let cleaned = clean_preview_excerpt(dirty);
+        assert_eq!(
+            cleaned,
+            "4.1 Five Governing Axioms Axiom 1: Zero semantic drift across Alloy."
+        );
+
+        // 2. `/search` split-pane left cards: full-height 2-row `▎` rail + uniform rectangular selection bg.
+        app.mode = UiMode::Search;
+        app.items = vec![
+            ResultItem::Document(DocumentHit {
+                path: "/home/user/Projects/demo/lattice_architecture_paper.pdf".into(),
+                title: "lattice_architecture_paper.pdf".into(),
+                source_type: "pdf".into(),
+                sensitivity: "workspace".into(),
+                start_line: 459,
+                end_line: 506,
+                snippet: "### 4 **Product and Technical Philosophy**\nFive governing axioms.".into(),
+                score: 29.8,
+            }),
+            ResultItem::Message(MessageHit {
+                id: "wa1".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "The Tea Group".into(),
+                thread_id: "wa:tea".into(),
+                sender: "Alex Rivera (10000000001)".into(),
+                subject: String::new(),
+                sent_at: 1_796_900_000,
+                sensitivity: "private_local".into(),
+                snippet: "[2026-12-10 18:00:00] Alex: Meeting at **7pm**!".into(),
+                attachments: Vec::new(),
+                score: 12.0,
+                archived: false,
+            }),
+        ];
+        app.selected = 0;
+
+        let mut term = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let search_rect = app.last_layout.search_list;
+        assert!(search_rect.width >= 40);
+
+        // Count rows in the left pane that begin with `   ▎` (3-cell grid + continuous 2-row selection rail).
+        let buf = term.backend().buffer();
+        let mut rail_rows = Vec::new();
+        let mut left_text = String::new();
+        for y in search_rect.y..search_rect.y + search_rect.height {
+            let row_str: String = (search_rect.x..search_rect.x + search_rect.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            if row_str.contains('▎') {
+                rail_rows.push((y, row_str.clone()));
+                // Verify uniform rectangular `bg_selection` across the selected card interior.
+                assert_eq!(buf[(search_rect.x + 3, y)].bg, theme.bg_selection);
+                assert_eq!(
+                    buf[(search_rect.x + search_rect.width - 3, y)].bg,
+                    theme.bg_selection
+                );
+            }
+            left_text.push_str(&row_str);
+            left_text.push('\n');
+        }
+        assert!(
+            rail_rows.len() >= 4 && rail_rows.windows(2).all(|w| w[1].0 == w[0].0 + 1),
+            "Selected wrapped card must render a continuous full-height ▎ rail across pad + text rows:\n{left_text}"
+        );
+        // Top and bottom rows of the highlighted card should be clean vertical padding inside `bg_selection`.
+        assert_eq!(rail_rows.first().unwrap().1.replace('▎', " ").trim(), "");
+        assert_eq!(rail_rows.last().unwrap().1.replace('▎', " ").trim(), "");
+        assert!(left_text.contains("PDF "));
+        assert!(left_text.contains("L459"));
+        assert!(left_text.contains("Five governing"));
+        assert!(left_text.contains("WA  "));
+        assert!(!left_text.contains("**Product"));
+
+        // 3. `/history` split-pane strips raw `[WA]` prefix into clean `WA  ` badge and strips Markdown in preview.
+        app.mode = UiMode::History;
+        app.history_loaded = true;
+        app.history_threads = vec![PersistedChatThread {
+            id: "wa-e6433a59".into(),
+            title: "[WA] can you get me the top 5 lines from the lattice paper?".into(),
+            updated_at: 1_796_909_353_000,
+            turns: vec![PersistedChatTurn {
+                query: "top 5 lines".into(),
+                answer: "### Summary\n1. **Enterprise** BI faces an impasse.".into(),
+                route_label: "local · ollama".into(),
+                model_label: "qwen2.5:3b".into(),
+                elapsed_ms: Some(12000),
+                local_sources: Vec::new(),
+                web_sources: Vec::new(),
+                tool_steps: Vec::new(),
+                plan: None,
+                local_images: Vec::new(),
+            }],
+            memory: None,
+            search_blob_lower: String::new(),
+        }];
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let hist_buf = term.backend().buffer();
+        let hist_rect = app.last_layout.search_list;
+        let hist_dump: String = (hist_rect.y..hist_rect.y + hist_rect.height)
+            .map(|y| {
+                (hist_rect.x..hist_rect.x + hist_rect.width)
+                    .map(|x| hist_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(hist_dump.contains("WA   can you get me"));
+        assert!(!hist_dump.contains("[WA]"));
+        assert!(!hist_dump.contains("### Summary"));
+
+        // 4. `/audit` split-pane clamps long metadata strips cleanly and shows verb badge + human status.
+        app.mode = UiMode::Audit;
+        app.audit_loaded = true;
+        app.audit_entries = vec![RemoteAuditRecord {
+            id: "aud1".into(),
+            wa_message_id: "3A1".into(),
+            verb: "/agy".into(),
+            command_text: "/agy let's start up the lattice stack".into(),
+            status: "awaiting_confirm".into(),
+            challenge_code: Some("B4AMQT".into()),
+            confirm_msg_id: None,
+            job_id: Some("j1".into()),
+            conversation_id: Some("10078710-d710-4228-8511-330c5cd1988e".into()),
+            trace_steps: vec!["s1".into(), "s2".into(), "s3".into()],
+            response_text: "Reply /ok B4AMQT".into(),
+            created_at: 1_796_904_828,
+            updated_at: 1_796_904_828,
+            elapsed_ms: Some(10721),
+        }];
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let aud_buf = term.backend().buffer();
+        let aud_rect = app.last_layout.search_list;
+        let aud_dump: String = (aud_rect.y..aud_rect.y + aud_rect.height)
+            .map(|y| {
+                (aud_rect.x..aud_rect.x + aud_rect.width)
+                    .map(|x| aud_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(aud_dump.contains("◆ AGY  let's start up"));
+        assert!(aud_dump.contains("Awaiting /ok"));
+        assert!(!aud_dump.contains("awaiting_confirm"));
+
+        // 5. `/contacts` split-pane renders clean channel pills, single-line names, emails & recent messages.
+        use omafind_core::db::ContactSummary;
+        app.mode = UiMode::Contacts;
+        app.contacts_loaded = true;
+        app.contacts_list = vec![ContactSummary {
+            display_name: "MicroMasters Program in Data, Economics, and Design".into(),
+            channels: vec!["email".into()],
+            emails: vec!["no-reply@edx.example".into()],
+            handles: vec![],
+            raw_senders: vec!["no-reply@edx.example".into()],
+            aliases: vec![],
+            message_count: 14,
+            last_seen: 1_796_904_828,
+            match_score: 1.0,
+        }];
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let c_buf = term.backend().buffer();
+        let c_rect = app.last_layout.search_list;
+        let c_dump: String = (c_rect.y..c_rect.y + c_rect.height)
+            .map(|y| {
+                (c_rect.x..c_rect.x + c_rect.width)
+                    .map(|x| c_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(c_dump.contains("CONTACTS"));
+        assert!(c_dump.contains("AUTO"));
+        assert!(c_dump.contains("MicroMasters"));
+
+        // 6. `/protocols` split-pane renders recipe card & TOML pipeline inspector cleanly.
+        let raw_toml = r#"
+name = "sunshine"
+description = "Archive media and prepare draft"
+triggers = ["sunshine"]
+
+[[steps]]
+id = "save"
+op = "save_media"
+label = "Save batch"
+dest = "~/Documents/KIRAN/"
+"#;
+        let mut proto_spec = omafind_core::protocols::validate_protocol_toml(raw_toml).unwrap();
+        proto_spec.file_path = "/tmp/sunshine.toml".into();
+        app.mode = UiMode::Protocols;
+        app.protocols_loaded = true;
+        app.protocols_list = vec![proto_spec];
+        app.protocols_raw_tomls
+            .insert("/tmp/sunshine.toml".into(), raw_toml.into());
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let p_buf = term.backend().buffer();
+        let p_rect = app.last_layout.search_list;
+        let p_dump: String = (p_rect.y..p_rect.y + p_rect.height)
+            .map(|y| {
+                (p_rect.x..p_rect.x + p_rect.width)
+                    .map(|x| p_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(p_dump.contains("PROTOCOLS"));
+        assert!(p_dump.contains("sunshine"));
+    }
+
+    #[test]
+    fn renders_image_inspector_and_inline_chat_halfblock_cards_cleanly() {
+        use crate::img_render::LoadedImage;
+        use crate::state::{
+            AppState, ChatTurn, ChatTurnImage, PreviewContent, TuiLaunchOptions, UiMode,
+        };
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::sync::Arc;
+
+        let dyn_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(48, 24, |x, y| {
+            image::Rgb([(x * 5) as u8, (y * 10) as u8, 180])
+        }));
+        let loaded = LoadedImage {
+            image: Arc::new(dyn_img),
+            orig_width: 48,
+            orig_height: 24,
+            format_label: "PNG".into(),
+            size_bytes: 2048,
+        };
+
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        let mut app = AppState::new(TuiLaunchOptions::default());
+
+        // 1. Chat inline image card
+        app.mode = UiMode::Chat;
+        app.turns.push(ChatTurn::image_note(
+            "Image · architecture.png",
+            "OCR Text:\nLattice Core",
+            ChatTurnImage {
+                source: "/tmp/architecture.png".into(),
+                caption: "architecture.png".into(),
+                is_remote: false,
+                loaded: Some(loaded.clone()),
+                error: None,
+            },
+        ));
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let chat_buf = term.backend().buffer();
+        let chat_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| chat_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(chat_dump.contains("IMG architecture.png"));
+        assert!(chat_dump.contains("▀"));
+
+        // 2. Search split-pane graphical image inspector
+        app.mode = UiMode::Search;
+        app.preview = PreviewContent::Image {
+            title: "architecture.png".into(),
+            path: "/tmp/architecture.png".into(),
+            sensitivity: "workspace".into(),
+            loaded,
+            ocr_text: "OCR Text:\nLattice Core".into(),
+        };
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let search_buf = term.backend().buffer();
+        let search_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| search_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(search_dump.contains("IMAGE"));
+        assert!(search_dump.contains("48x24 · PNG"));
+        assert!(search_dump.contains("Lattice Core"));
+
+        // 3. Sources collapsed by default (`Ctrl+S` expands architectural Sources drawer)
+        let mut s_app = AppState::new(TuiLaunchOptions::default());
+        s_app.mode = UiMode::Chat;
+        let mut t_src = ChatTurn::pending(1, "pictures of george washington".into());
+        t_src.streaming = false;
+        t_src.route_label = "web · tavily".into();
+        t_src.model_label = "qwen2.5:3b".into();
+        t_src.answer = "Four historical portraits of George Washington.".into();
+        t_src.web_sources = vec![
+            omafind_core::ai::WebSource {
+                title: "Portraits of George".into(),
+                url: "https://encyclopediavirginia.org/portraits-of-george".into(),
+                content: String::new(),
+                score: 0.9,
+            },
+            omafind_core::ai::WebSource {
+                title: "George Washington Paintings".into(),
+                url: "https://en.wikipedia.org/wiki/List_of_George_Washington_paintings".into(),
+                content: String::new(),
+                score: 0.8,
+            },
+        ];
+        s_app.turns.push(t_src);
+
+        term.draw(|f| draw_ui(f, &mut s_app)).unwrap();
+        let col_buf = term.backend().buffer();
+        let col_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| col_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(col_dump.contains("▸ 2 sources · Ctrl+S"));
+        assert!(!col_dump.contains("▾ SOURCES"));
+
+        s_app.show_sources = true;
+        term.draw(|f| draw_ui(f, &mut s_app)).unwrap();
+        let exp_buf = term.backend().buffer();
+        let exp_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| exp_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(exp_dump.contains("SOURCES"));
+        assert!(exp_dump.contains("W1  WEB"));
+        assert!(exp_dump.contains("Portraits of George"));
+        assert!(exp_dump.contains("encyclopediavirginia.org"));
+        assert!(exp_dump.contains("Ctrl+S select"));
+        assert!(!s_app.source_hitboxes.is_empty(), "visible source rows publish click targets");
+
+        // Keyboard focus highlights a row with `›`, shows what Enter does, and the action hints.
+        let ti = s_app.turns.len() - 1;
+        s_app.source_focus = Some((ti, 0));
+        s_app.turns[ti].invalidate_cache();
+        term.draw(|f| draw_ui(f, &mut s_app)).unwrap();
+        let foc_buf = term.backend().buffer();
+        let foc_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| foc_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(foc_dump.contains("› W1"));
+        assert!(foc_dump.contains("↵ open in browser"));
+        assert!(foc_dump.contains("Enter open"));
+
+        // 4. Slash command drawer: inset alignment, category tags, shortcut chips, and scrolling window
+        let mut c_app = AppState::new(TuiLaunchOptions::default());
+        c_app.mode = UiMode::Chat;
+        c_app.query = "/".into();
+        c_app.cursor_pos = 1;
+        c_app.slash_selected = 10; // past first 8 rows -> verifies windowed scrolling
+        term.draw(|f| draw_ui(f, &mut c_app)).unwrap();
+        let cmd_buf = term.backend().buffer();
+        let cmd_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| cmd_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(cmd_dump.contains("COMMANDS"));
+        assert!(cmd_dump.contains("11 /"));
+        assert!(cmd_dump.contains("▎ "));
+
+        // 5. Empty landing screen: no pointless Ctrl+S / Ctrl+T in footer; live RECENT + Alt+1–4 resume
+        let mut land_app = AppState::new(TuiLaunchOptions::default());
+        land_app.mode = UiMode::Chat;
+        land_app.history_threads = vec![omafind_core::agent::PersistedChatThread {
+            id: "chat-recent-1".into(),
+            title: "can you get me a few pictures of george washington?".into(),
+            updated_at: 1_796_915_280_000,
+            turns: vec![omafind_core::agent::PersistedChatTurn {
+                query: "pictures".into(),
+                answer: "portraits".into(),
+                route_label: "web · tavily".into(),
+                model_label: "qwen2.5:3b".into(),
+                elapsed_ms: Some(12000),
+                local_sources: Vec::new(),
+                web_sources: Vec::new(),
+                tool_steps: Vec::new(),
+                plan: None,
+                local_images: Vec::new(),
+            }],
+            memory: None,
+            search_blob_lower: String::new(),
+        }];
+        term.draw(|f| draw_ui(f, &mut land_app)).unwrap();
+        let land_buf = term.backend().buffer();
+        let land_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| land_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(land_dump.contains("RECENT"));
+        assert!(land_dump.contains("Alt+1–4 resume"));
+        assert!(land_dump.contains("JUMP"));
+        assert!(land_dump.contains("/protocols   Composable"));
+        assert!(!land_dump.contains("Ctrl+S"));
+        assert!(!land_dump.contains("Ctrl+T"));
+
+        // 6. Email/WA cards with unset timestamp (`0`) never show bogus `Jan 1`.
+        assert_eq!(format_compact_date(0, false), "");
+        assert_eq!(format_compact_date(0, true), "");
+
+        // 7. Landing screen stays top-anchored (`INDEX` visible) even on compact 80x24 terminals.
+        let mut small_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        land_app.status.loaded = true;
+        land_app.status.running = true;
+        land_app.status.stats = Some(omafind_core::db::IndexStats {
+            document_count: 100,
+            chunk_count: 500,
+            message_count: 50,
+            email_count: 30,
+            whatsapp_count: 20,
+            pending_drafts_count: 0,
+            embedded_chunks_count: 500,
+            artifact_count: 10,
+            db_size_bytes: 1024,
+        });
+        small_term.draw(|f| draw_ui(f, &mut land_app)).unwrap();
+        let small_buf = small_term.backend().buffer();
+        let small_dump: String = (0..24)
+            .map(|y| (0..80).map(|x| small_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(small_dump.contains("INDEX"));
+        assert!(small_dump.contains("100 docs"));
+
+        // 8. Brand-new install landing shows compact GETTING STARTED checklist when unconfigured.
+        let mut fresh_app = AppState::new(TuiLaunchOptions::default());
+        fresh_app.mode = UiMode::Chat;
+        fresh_app.status.loaded = true;
+        fresh_app.status.running = true;
+        fresh_app.status.stats = Some(omafind_core::db::IndexStats {
+            document_count: 0,
+            chunk_count: 0,
+            message_count: 0,
+            email_count: 0,
+            whatsapp_count: 0,
+            pending_drafts_count: 0,
+            embedded_chunks_count: 0,
+            artifact_count: 0,
+            db_size_bytes: 0,
+        });
+        term.draw(|f| draw_ui(f, &mut fresh_app)).unwrap();
+        let fresh_buf = term.backend().buffer();
+        let fresh_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| fresh_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(fresh_dump.contains("GETTING STARTED"));
+        assert!(fresh_dump.contains("omafind setup"));
+    }
 }

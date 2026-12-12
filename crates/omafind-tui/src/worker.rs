@@ -6,15 +6,16 @@ use crate::state::{
 };
 use omafind_core::agent::{
     ipc_call_resilient, run_agent_turn, AgentEvent, AgentTurnOptions, ConversationMemory,
+    PlanSnapshot, PlanStepStatus,
 };
 use omafind_core::ai::WebSource;
 use omafind_core::config::{load_or_init_config, save_config, RootConfig};
-use omafind_core::db::DraftRecord;
-use omafind_core::ipc::{send_ipc_request, DaemonRequest, DaemonResponse, PendingApprovalEntry};
+use omafind_core::db::{ContactSummary, DraftRecord, MessageHit, RemoteAuditRecord};
+use omafind_core::ipc::{send_ipc_request, DaemonRequest, DaemonResponse};
 use omafind_core::ollama::OllamaClient;
 use omafind_core::paths::{expand_home, home_dir};
 use omafind_core::policy::Sensitivity;
-use omafind_core::util::format_unix_local;
+use omafind_core::protocols::{ProtocolRunRecord, ProtocolSpec};
 use omafind_core::vault::{AiCredentials, SecretVault};
 use std::time::Instant;
 use tokio::sync::{mpsc, OnceCell};
@@ -53,13 +54,61 @@ pub enum WorkerEvent {
         elapsed_ms: u64,
         ok: bool,
     },
+    AiPlanPlanningStarted {
+        gen: u64,
+        planner_label: String,
+        zero_pii: bool,
+        synth_model: String,
+        fallback_note: Option<String>,
+    },
+    AiPlanCreated {
+        gen: u64,
+        plan: PlanSnapshot,
+    },
+    AiPlanAbandoned {
+        gen: u64,
+    },
+    /// Legacy message sources re-linked to their threads: `(local source index, thread id)`.
+    SourcesResolved {
+        chat_id: String,
+        turn_idx: usize,
+        open_idx: usize,
+        resolved: Vec<(usize, String)>,
+    },
+    AiPlanStepUpdated {
+        gen: u64,
+        step_id: String,
+        status: PlanStepStatus,
+        summary: Option<String>,
+        elapsed_ms: Option<u64>,
+    },
+    AiPlanSynthesisUpdated {
+        gen: u64,
+        status: PlanStepStatus,
+    },
     AiStarted {
         gen: u64,
         query: String,
         route_label: String,
         model_label: String,
-        local_sources: Vec<String>,
+        local_sources: Vec<omafind_core::sources::SourceRef>,
         sources: Vec<WebSource>,
+    },
+    AiImagesAttached {
+        gen: u64,
+        local_images: Vec<String>,
+        web_images: Vec<String>,
+    },
+    ChatImageLoaded {
+        gen: u64,
+        source: String,
+        result: Result<crate::img_render::LoadedImage, String>,
+    },
+    ImageInspectLoaded {
+        path: String,
+        title: String,
+        ocr_text: String,
+        result: Result<crate::img_render::LoadedImage, String>,
     },
     AiToken {
         gen: u64,
@@ -84,13 +133,34 @@ pub enum WorkerEvent {
         body: String,
     },
     ScreenCaptured {
+        gen: u64,
         label: String,
         body: String,
         capture_method: Option<String>,
         followup_query: Option<String>,
     },
+    DraftResolved {
+        draft_id: String,
+        outcome: Option<String>,
+        message: String,
+    },
     ChatHistoryLoaded {
         threads: Vec<PersistedChatThread>,
+    },
+    RemoteAuditLoaded {
+        entries: Vec<RemoteAuditRecord>,
+    },
+    ContactsLoaded {
+        contacts: Vec<ContactSummary>,
+    },
+    ContactRecentMessages {
+        key: String,
+        hits: Vec<MessageHit>,
+    },
+    ProtocolsLoaded {
+        protocols: Vec<ProtocolSpec>,
+        runs: Vec<ProtocolRunRecord>,
+        raw_tomls: std::collections::HashMap<String, String>,
     },
     Banner(String),
 }
@@ -98,20 +168,27 @@ pub enum WorkerEvent {
 pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
     tokio::spawn(async move {
         let cfg = load_or_init_config().ok();
-        let (status_res, ai_creds) = tokio::join!(
-            send_ipc_request(&DaemonRequest::Status),
-            cached_ai_credentials()
-        );
-        let has_tavily_key = ai_creds.tavily_api_key.is_some();
-        let (has_cloud_key, ai_provider_label) = match cfg.as_ref() {
-            Some(c) => (
-                ai_creds.api_key_for_provider(&c.ai.provider).is_some(),
-                format!("{}/{}", c.ai.provider, c.ai.model),
-            ),
+        let env_set = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        };
+        let env_tavily = env_set("TAVILY_API_KEY");
+        let env_groq = env_set("GROQ_API_KEY");
+        let env_openai = env_set("OPENAI_API_KEY");
+        let (env_cloud, ai_provider_label) = match cfg.as_ref() {
+            Some(c) => {
+                let has_env = match c.ai.provider.trim().to_ascii_lowercase().as_str() {
+                    "groq" => env_groq,
+                    "openai" => env_openai,
+                    _ => env_groq || env_openai,
+                };
+                (has_env, format!("{}/{}", c.ai.provider, c.ai.model))
+            }
             None => (false, String::new()),
         };
 
-        let snap = match status_res {
+        let snap = match send_ipc_request(&DaemonRequest::Status).await {
             Ok(DaemonResponse::Status {
                 pid,
                 stats,
@@ -120,14 +197,20 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
                 email_address,
                 whatsapp_enabled,
                 ollama,
+                has_cloud_key,
+                has_tavily_key,
             }) => {
-                // Pre-warm local Ollama chat model quietly if online.
+                // Pre-warm local Ollama chat model & TUI keyring cache quietly in background
+                // AFTER returning initial status so cold launch never stalls on D-Bus/HTTP.
                 if ollama.reachable && ollama.has_chat_model {
                     if let Ok(client) = OllamaClient::new(&ollama.url) {
                         let model = ollama.chat_model.clone();
                         tokio::spawn(async move { client.warm_model(&model).await });
                     }
                 }
+                tokio::spawn(async {
+                    let _ = cached_ai_credentials().await;
+                });
                 DaemonStatusSnapshot {
                     loaded: true,
                     running: true,
@@ -138,18 +221,26 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
                     email_address,
                     whatsapp_enabled,
                     ollama: Some(ollama),
-                    has_cloud_key,
-                    has_tavily_key,
+                    has_cloud_key: has_cloud_key || env_cloud,
+                    has_tavily_key: has_tavily_key || env_tavily,
                     ai_provider_label,
                 }
             }
-            _ => DaemonStatusSnapshot {
-                loaded: true,
-                has_cloud_key,
-                has_tavily_key,
-                ai_provider_label,
-                ..Default::default()
-            },
+            _ => {
+                let ai_creds = cached_ai_credentials().await;
+                let has_cloud_key = cfg
+                    .as_ref()
+                    .and_then(|c| ai_creds.api_key_for_provider(&c.ai.provider))
+                    .is_some();
+                let has_tavily_key = ai_creds.tavily_api_key.is_some();
+                DaemonStatusSnapshot {
+                    loaded: true,
+                    has_cloud_key,
+                    has_tavily_key,
+                    ai_provider_label,
+                    ..Default::default()
+                }
+            }
         };
         let _ = tx.send(WorkerEvent::StatusLoaded(snap));
     });
@@ -180,19 +271,12 @@ pub fn spawn_search(
             });
         }
 
-        let need_approvals =
-            scope == ScopeTab::Drafts || (scope == ScopeTab::All && trimmed.is_empty());
-        let pending_approvals: Vec<PendingApprovalEntry> = if need_approvals {
-            match send_ipc_request(&DaemonRequest::ListPendingApprovals).await {
-                Ok(DaemonResponse::PendingApprovals { entries }) => entries,
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
-
         match scope {
             ScopeTab::Drafts => {
+                let pending_approvals = match send_ipc_request(&DaemonRequest::ListPendingApprovals).await {
+                    Ok(DaemonResponse::PendingApprovals { entries }) => entries,
+                    _ => Vec::new(),
+                };
                 let q_low = trimmed.to_ascii_lowercase();
                 for entry in pending_approvals {
                     if q_low.is_empty()
@@ -213,6 +297,20 @@ pub fn spawn_search(
                         query: trimmed,
                         path_prefix: None,
                         file_types: None,
+                        allow_private: true,
+                        limit: 25,
+                    })
+                    .await
+                {
+                    items.extend(hits.into_iter().map(ResultItem::Document));
+                }
+            }
+            ScopeTab::Images => {
+                if let Ok(DaemonResponse::SearchResults { hits }) =
+                    send_ipc_request(&DaemonRequest::SearchDocuments {
+                        query: trimmed,
+                        path_prefix: None,
+                        file_types: Some(vec!["image".into()]),
                         allow_private: true,
                         limit: 25,
                     })
@@ -244,33 +342,35 @@ pub fn spawn_search(
             }
             ScopeTab::All => {
                 if trimmed.is_empty() {
-                    for entry in pending_approvals {
-                        items.push(ResultItem::Draft(entry));
+                    let req_ap = DaemonRequest::ListPendingApprovals;
+                    let req_doc = DaemonRequest::SearchDocuments {
+                        query: String::new(),
+                        path_prefix: None,
+                        file_types: None,
+                        allow_private: true,
+                        limit: 10,
+                    };
+                    let req_msg = DaemonRequest::SearchMessages {
+                        query: String::new(),
+                        connector: None,
+                        sender: None,
+                        since_ts: None,
+                        archived: Some(false),
+                        allow_private: true,
+                        limit: 12,
+                    };
+                    let (ap_res, doc_res, msg_res) = tokio::join!(
+                        send_ipc_request(&req_ap),
+                        send_ipc_request(&req_doc),
+                        send_ipc_request(&req_msg),
+                    );
+                    if let Ok(DaemonResponse::PendingApprovals { entries }) = ap_res {
+                        items.extend(entries.into_iter().map(ResultItem::Draft));
                     }
-                    if let Ok(DaemonResponse::SearchResults { hits }) =
-                        send_ipc_request(&DaemonRequest::SearchDocuments {
-                            query: String::new(),
-                            path_prefix: None,
-                            file_types: None,
-                            allow_private: true,
-                            limit: 10,
-                        })
-                        .await
-                    {
+                    if let Ok(DaemonResponse::SearchResults { hits }) = doc_res {
                         items.extend(hits.into_iter().map(ResultItem::Document));
                     }
-                    if let Ok(DaemonResponse::MessageResults { hits }) =
-                        send_ipc_request(&DaemonRequest::SearchMessages {
-                            query: String::new(),
-                            connector: None,
-                            sender: None,
-                            since_ts: None,
-                            archived: Some(false),
-                            allow_private: true,
-                            limit: 12,
-                        })
-                        .await
-                    {
+                    if let Ok(DaemonResponse::MessageResults { hits }) = msg_res {
                         items.extend(hits.into_iter().map(ResultItem::Message));
                     }
                 } else if let Ok(DaemonResponse::UnifiedResults(u)) =
@@ -305,33 +405,69 @@ pub fn spawn_preview(
             ResultItem::Draft(entry) => PreviewContent::Draft(entry),
             ResultItem::Artifact(art) => PreviewContent::Artifact(art),
             ResultItem::Document(doc) => {
-                match send_ipc_request(&DaemonRequest::ReadDocument {
-                    path: doc.path.clone(),
-                    start_line: Some(doc.start_line.saturating_sub(3).max(1)),
-                    max_chars: Some(8000),
-                    allow_private: true,
-                    wrap_untrusted: false,
-                })
-                .await
-                {
-                    Ok(DaemonResponse::DocumentContent(p)) => PreviewContent::Document {
-                        title: doc.title,
-                        path: p.path,
-                        sensitivity: p.sensitivity,
-                        start_line: p.start_line,
-                        end_line: p.end_line,
-                        total_lines: p.total_lines,
-                        body: p.content,
-                    },
-                    _ => PreviewContent::Document {
-                        title: doc.title,
-                        path: doc.path,
-                        sensitivity: doc.sensitivity,
-                        start_line: doc.start_line,
-                        end_line: doc.end_line,
-                        total_lines: doc.end_line,
-                        body: doc.snippet,
-                    },
+                let is_img = doc.source_type == "image"
+                    || omafind_core::extract::is_image_file(std::path::Path::new(&doc.path));
+                if is_img {
+                    let img_path = std::path::PathBuf::from(&doc.path);
+                    let img_fut = tokio::task::spawn_blocking(move || {
+                        crate::img_render::load_local_image(&img_path)
+                    });
+                    let doc_req = DaemonRequest::ReadDocument {
+                        path: doc.path.clone(),
+                        start_line: Some(1),
+                        max_chars: Some(4000),
+                        allow_private: true,
+                        wrap_untrusted: false,
+                    };
+                    let doc_fut = send_ipc_request(&doc_req);
+                    let (img_res, doc_res) = tokio::join!(img_fut, doc_fut);
+                    let ocr_text = match doc_res {
+                        Ok(DaemonResponse::DocumentContent(p)) => p.content,
+                        _ => doc.snippet.clone(),
+                    };
+                    match img_res {
+                        Ok(Ok(loaded)) => PreviewContent::Image {
+                            title: doc.title,
+                            path: doc.path,
+                            sensitivity: doc.sensitivity,
+                            loaded,
+                            ocr_text,
+                        },
+                        Ok(Err(err)) => PreviewContent::Error(format!(
+                            "{err}\n\nPath: {}\n\n{}",
+                            doc.path, ocr_text
+                        )),
+                        Err(_) => PreviewContent::Error("Image decoder worker cancelled.".into()),
+                    }
+                } else {
+                    match send_ipc_request(&DaemonRequest::ReadDocument {
+                        path: doc.path.clone(),
+                        start_line: Some(doc.start_line.saturating_sub(3).max(1)),
+                        max_chars: Some(8000),
+                        allow_private: true,
+                        wrap_untrusted: false,
+                    })
+                    .await
+                    {
+                        Ok(DaemonResponse::DocumentContent(p)) => PreviewContent::Document {
+                            title: doc.title,
+                            path: p.path,
+                            sensitivity: p.sensitivity,
+                            start_line: p.start_line,
+                            end_line: p.end_line,
+                            total_lines: p.total_lines,
+                            body: p.content,
+                        },
+                        _ => PreviewContent::Document {
+                            title: doc.title,
+                            path: doc.path,
+                            sensitivity: doc.sensitivity,
+                            start_line: doc.start_line,
+                            end_line: doc.end_line,
+                            total_lines: doc.end_line,
+                            body: doc.snippet,
+                        },
+                    }
                 }
             }
             ResultItem::Message(msg) => {
@@ -367,10 +503,8 @@ pub fn spawn_preview(
 pub fn spawn_ai_turn(
     tx: mpsc::UnboundedSender<WorkerEvent>,
     gen: u64,
-    query: String,
     memory: ConversationMemory,
-    extra_context: Option<String>,
-    force_llm: bool,
+    opts: AgentTurnOptions,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let cfg = match load_or_init_config() {
@@ -381,18 +515,13 @@ pub fn spawn_ai_turn(
             }
         };
         let ai_creds = cached_ai_credentials().await;
-        let q_for_events = query.clone();
+        let q_for_events = opts.query.clone();
         let tx_ev = tx.clone();
 
         let res = run_agent_turn(
             &cfg,
             &ai_creds,
-            AgentTurnOptions {
-                query,
-                extra_context,
-                force_llm,
-                ..Default::default()
-            },
+            opts,
             memory,
             move |ev| match ev {
                 AgentEvent::ToolStarted { id, tool, arg } => {
@@ -412,6 +541,43 @@ pub fn spawn_ai_turn(
                         ok,
                     });
                 }
+                AgentEvent::PlanPlanningStarted {
+                    planner_label,
+                    zero_pii,
+                    synth_model,
+                    fallback_note,
+                } => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanPlanningStarted {
+                        gen,
+                        planner_label,
+                        zero_pii,
+                        synth_model,
+                        fallback_note,
+                    });
+                }
+                AgentEvent::PlanCreated(plan) => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanCreated { gen, plan });
+                }
+                AgentEvent::PlanAbandoned => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanAbandoned { gen });
+                }
+                AgentEvent::PlanStepUpdated {
+                    step_id,
+                    status,
+                    summary,
+                    elapsed_ms,
+                } => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanStepUpdated {
+                        gen,
+                        step_id,
+                        status,
+                        summary,
+                        elapsed_ms,
+                    });
+                }
+                AgentEvent::PlanSynthesisUpdated { status } => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanSynthesisUpdated { gen, status });
+                }
                 AgentEvent::RouteSelected {
                     route_label,
                     model_label,
@@ -426,6 +592,22 @@ pub fn spawn_ai_turn(
                         local_sources,
                         sources: web_sources,
                     });
+                }
+                AgentEvent::ImagesAttached {
+                    local_images,
+                    web_images,
+                } => {
+                    let _ = tx_ev.send(WorkerEvent::AiImagesAttached {
+                        gen,
+                        local_images: local_images.clone(),
+                        web_images: web_images.clone(),
+                    });
+                    for p in local_images {
+                        spawn_chat_image_load(tx_ev.clone(), gen, p, false);
+                    }
+                    for url in web_images {
+                        spawn_chat_image_load(tx_ev.clone(), gen, url, true);
+                    }
                 }
                 AgentEvent::Token(token) => {
                     let _ = tx_ev.send(WorkerEvent::AiToken { gen, token });
@@ -458,9 +640,10 @@ pub fn spawn_ai_turn(
 /// supplied (`/screen [region] <question>`), automatically fires the AI turn once capture completes.
 pub fn spawn_screen_capture(
     tx: mpsc::UnboundedSender<WorkerEvent>,
+    gen: u64,
     region: bool,
     followup_query: Option<String>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let banner = if region {
             "Drag to select a screen region (Esc to cancel)…"
@@ -560,6 +743,7 @@ pub fn spawn_screen_capture(
         match res {
             Ok((label, body, capture_method)) => {
                 let _ = tx.send(WorkerEvent::ScreenCaptured {
+                    gen,
                     label,
                     body,
                     capture_method,
@@ -574,74 +758,62 @@ pub fn spawn_screen_capture(
                 let _ = tx.send(WorkerEvent::Banner(format!("Screen capture: {err}")));
             }
         }
-    });
+    })
 }
 
-pub fn spawn_contacts_command(tx: mpsc::UnboundedSender<WorkerEvent>, query: String) {
+pub fn spawn_load_contacts(tx: mpsc::UnboundedSender<WorkerEvent>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let trimmed = query.trim().to_string();
-        let body = match ipc_call_resilient(&DaemonRequest::ListContacts {
-            query: trimmed.clone(),
-            limit: 15,
+        match ipc_call_resilient(&DaemonRequest::ListContacts {
+            query: String::new(),
+            limit: 2000,
         })
         .await
         {
             Ok(DaemonResponse::ContactsList { contacts }) => {
-                if contacts.is_empty() {
-                    if trimmed.is_empty() {
-                        "No contacts indexed yet. Sync email or WhatsApp to build the contact graph.".into()
-                    } else {
-                        format!("No contacts matched **\"{trimmed}\"**.")
-                    }
-                } else {
-                    let mut lines = Vec::new();
-                    for c in contacts {
-                        let ch = c.channels.join(", ");
-                        let mut details = Vec::new();
-                        if !c.emails.is_empty() {
-                            details.push(c.emails.join(", "));
-                        }
-                        if !c.handles.is_empty() {
-                            details.push(format!("WA: {}", c.handles.join(", ")));
-                        }
-                        if !c.aliases.is_empty() {
-                            details.push(format!("aliases: {}", c.aliases.join(", ")));
-                        }
-                        let seen = format_unix_local(c.last_seen)
-                            .chars()
-                            .take(10)
-                            .collect::<String>();
-                        lines.push(format!(
-                            "- **{}** `[{}]` · {} msgs · last {}{}",
-                            c.display_name,
-                            ch,
-                            c.message_count,
-                            seen,
-                            if details.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" — {}", details.join(" · "))
-                            }
-                        ));
-                    }
-                    lines.push(String::new());
-                    lines.push(
-                        "Tip: add custom nicknames under `[contacts.aliases]` in `~/.config/omafind/config.toml`."
-                            .into(),
-                    );
-                    lines.join("\n")
-                }
+                let _ = tx.send(WorkerEvent::ContactsLoaded { contacts });
             }
-            Ok(DaemonResponse::Error { message }) | Err(message) => format!("Error: {message}"),
-            _ => "Unexpected daemon response.".into(),
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::ContactsLoaded {
+                    contacts: Vec::new(),
+                });
+                let _ = tx.send(WorkerEvent::Banner(format!(
+                    "Contacts lookup error: {message}"
+                )));
+            }
+            _ => {
+                let _ = tx.send(WorkerEvent::ContactsLoaded {
+                    contacts: Vec::new(),
+                });
+                let _ = tx.send(WorkerEvent::Banner(
+                    "Unexpected daemon response loading contacts.".into(),
+                ));
+            }
+        }
+    })
+}
+
+pub fn spawn_load_contact_messages(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    key: String,
+    lookup_token: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let hits = match ipc_call_resilient(&DaemonRequest::SearchMessages {
+            query: String::new(),
+            connector: None,
+            sender: Some(lookup_token),
+            since_ts: None,
+            archived: None,
+            allow_private: true,
+            limit: 8,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MessageResults { hits }) => hits,
+            _ => Vec::new(),
         };
-        let title = if trimmed.is_empty() {
-            "/contacts".to_string()
-        } else {
-            format!("/contacts {trimmed}")
-        };
-        let _ = tx.send(WorkerEvent::SystemNote { title, body });
-    });
+        let _ = tx.send(WorkerEvent::ContactRecentMessages { key, hits });
+    })
 }
 
 pub fn spawn_resolve_draft(
@@ -651,19 +823,26 @@ pub fn spawn_resolve_draft(
     challenge: Option<String>,
 ) {
     tokio::spawn(async move {
-        let msg = match send_ipc_request(&DaemonRequest::ResolveDraft {
+        let (outcome, msg) = match send_ipc_request(&DaemonRequest::ResolveDraft {
             draft_id: draft_id.clone(),
             approve,
             challenge,
         })
         .await
         {
-            Ok(DaemonResponse::SendOutcome(out)) => format!("Draft {}: {}", out.draft_id, out.outcome),
-            Ok(DaemonResponse::Error { message }) => format!("Draft error: {message}"),
-            Err(e) => format!("Draft IPC error: {e}"),
-            _ => "Unexpected daemon response".into(),
+            Ok(DaemonResponse::SendOutcome(out)) => (
+                Some(out.outcome.clone()),
+                format!("Draft {}: {}", out.draft_id, out.outcome),
+            ),
+            Ok(DaemonResponse::Error { message }) => (None, format!("Draft error: {message}")),
+            Err(e) => (None, format!("Draft IPC error: {e}")),
+            _ => (None, "Unexpected daemon response".into()),
         };
-        let _ = tx.send(WorkerEvent::Banner(msg));
+        let _ = tx.send(WorkerEvent::DraftResolved {
+            draft_id,
+            outcome,
+            message: msg,
+        });
         spawn_status_refresh(tx);
     });
 }
@@ -695,8 +874,9 @@ pub fn spawn_reindex(tx: mpsc::UnboundedSender<WorkerEvent>) {
 
 pub fn spawn_roots_command(tx: mpsc::UnboundedSender<WorkerEvent>, args: String) {
     tokio::spawn(async move {
-        let parts: Vec<&str> = args.split_whitespace().collect();
-        let res = (|| -> Result<String, String> {
+        let args_clone = args.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let parts: Vec<&str> = args_clone.split_whitespace().collect();
             let mut cfg = load_or_init_config()?;
             let home = home_dir();
             let normalize = |raw: &str| -> String {
@@ -785,7 +965,10 @@ pub fn spawn_roots_command(tx: mpsc::UnboundedSender<WorkerEvent>, args: String)
                 }
                 _ => Err("Usage: `/roots` | `/roots add <path>` | `/roots remove <path>`".into()),
             }
-        })();
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|inner| inner);
 
         let body = match res {
             Ok(m) => m,
@@ -801,12 +984,12 @@ pub fn spawn_roots_command(tx: mpsc::UnboundedSender<WorkerEvent>, args: String)
 
 /// Persists a completed conversation thread into encrypted SQLCipher `chat_threads`
 /// and updates its FTS5/semantic `artifacts` entry so past chats are both resumable and searchable.
-pub fn spawn_save_chat_thread(thread: PersistedChatThread) {
+pub fn spawn_save_chat_thread(thread: PersistedChatThread) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(payload_json) = serde_json::to_string(&thread) else {
             return;
         };
-        let _ = ipc_call_resilient(&DaemonRequest::UpsertChatThread {
+        let _ = send_ipc_request(&DaemonRequest::UpsertChatThread {
             id: thread.id.clone(),
             title: thread.title.clone(),
             updated_at: thread.updated_at,
@@ -825,7 +1008,7 @@ pub fn spawn_save_chat_thread(thread: PersistedChatThread) {
         }
         if !body_parts.is_empty() {
             let updated_secs = thread.updated_secs();
-            let _ = ipc_call_resilient(&DaemonRequest::UpsertArtifact {
+            let _ = send_ipc_request(&DaemonRequest::UpsertArtifact {
                 id: format!("chat:{}", thread.id),
                 kind: "chat".into(),
                 title: thread.title,
@@ -835,14 +1018,24 @@ pub fn spawn_save_chat_thread(thread: PersistedChatThread) {
             })
             .await;
         }
-    });
+    })
 }
 
 /// Loads saved conversation sessions from encrypted SQLCipher `chat_threads`.
 pub fn spawn_load_chat_history(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    spawn_load_chat_history_limit(tx, 100);
+}
+
+/// Fast startup loader fetching only the top recent sessions for the Landing screen
+/// (`RECENT` displays 4 entries + `Alt+1..4`), avoiding a 100-thread JSON parse on cold launch.
+pub fn spawn_load_recent_chat_history(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    spawn_load_chat_history_limit(tx, 6);
+}
+
+fn spawn_load_chat_history_limit(tx: mpsc::UnboundedSender<WorkerEvent>, limit: usize) {
     tokio::spawn(async move {
         let threads = match ipc_call_resilient(&DaemonRequest::ListChatThreads {
-            limit: Some(100),
+            limit: Some(limit),
         })
         .await
         {
@@ -850,6 +1043,10 @@ pub fn spawn_load_chat_history(tx: mpsc::UnboundedSender<WorkerEvent>) {
                 .into_iter()
                 .filter_map(|raw| serde_json::from_str::<PersistedChatThread>(&raw).ok())
                 .filter(|t| !t.turns.is_empty())
+                .map(|mut t| {
+                    t.populate_search_blob();
+                    t
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -868,4 +1065,327 @@ pub fn spawn_delete_chat_thread(tx: mpsc::UnboundedSender<WorkerEvent>, id: Stri
         let _ = tx.send(WorkerEvent::Banner("Deleted saved chat.".into()));
         spawn_load_chat_history(tx);
     });
+}
+
+async fn fetch_remote_audit_entries() -> Vec<RemoteAuditRecord> {
+    match ipc_call_resilient(&DaemonRequest::ListRemoteAudit {
+        limit: Some(150),
+        status: None,
+    })
+    .await
+    {
+        Ok(DaemonResponse::RemoteAuditList { entries }) => entries,
+        _ => Vec::new(),
+    }
+}
+
+/// Fetches the latest WhatsApp Command Centre audit log entries from SQLCipher `remote_audit_log`.
+pub fn spawn_load_remote_audit(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        let entries = fetch_remote_audit_entries().await;
+        let _ = tx.send(WorkerEvent::RemoteAuditLoaded { entries });
+    });
+}
+
+/// Live-watches daemon update notifications while `/audit` is open so new WhatsApp triggers,
+/// `/ok` confirmations, running trace steps, and final replies stream in automatically.
+pub fn spawn_audit_watcher(tx: mpsc::UnboundedSender<WorkerEvent>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut since_seq: u64 = 0;
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            match send_ipc_request(&DaemonRequest::WaitForUpdate {
+                since_seq,
+                timeout_ms: Some(15_000),
+            })
+            .await
+            {
+                Ok(DaemonResponse::UpdateNotification { seq, changed, .. }) => {
+                    since_seq = seq;
+                    if changed {
+                        let entries = fetch_remote_audit_entries().await;
+                        if tx.send(WorkerEvent::RemoteAuditLoaded { entries }).is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
+    })
+}
+
+/// Asynchronously decodes a local or HTTPS remote image for inline rendering in a Chat turn.
+pub fn spawn_chat_image_load(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    gen: u64,
+    source: String,
+    is_remote: bool,
+) {
+    tokio::spawn(async move {
+        let result = if is_remote {
+            crate::img_render::load_remote_image(&source).await
+        } else {
+            let p = std::path::PathBuf::from(&source);
+            tokio::task::spawn_blocking(move || crate::img_render::load_local_image(&p))
+                .await
+                .unwrap_or_else(|_| Err("Image decode worker cancelled.".into()))
+        };
+        let _ = tx.send(WorkerEvent::ChatImageLoaded {
+            gen,
+            source,
+            result,
+        });
+    });
+}
+
+/// Loads a local image and its indexed (or freshly extracted) OCR metadata directly into Chat
+/// when the user invokes `/img <path>` without a follow-up question.
+pub fn spawn_local_image_inspect(tx: mpsc::UnboundedSender<WorkerEvent>, path: String) {
+    tokio::spawn(async move {
+        let title = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path)
+            .to_string();
+        let p_img = std::path::PathBuf::from(&path);
+        let p_ocr = p_img.clone();
+        let img_fut = tokio::task::spawn_blocking(move || crate::img_render::load_local_image(&p_img));
+        let doc_req = DaemonRequest::ReadDocument {
+            path: path.clone(),
+            start_line: Some(1),
+            max_chars: Some(4000),
+            allow_private: true,
+            wrap_untrusted: false,
+        };
+        let doc_fut = send_ipc_request(&doc_req);
+        let (img_res, doc_res) = tokio::join!(img_fut, doc_fut);
+        let ocr_text = match doc_res {
+            Ok(DaemonResponse::DocumentContent(p)) if !p.content.trim().is_empty() => p.content,
+            _ => tokio::task::spawn_blocking(move || {
+                omafind_core::extract::extract_document_text(&p_ocr, 25)
+                    .ok()
+                    .flatten()
+                    .map(|ex| ex.text)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default(),
+        };
+        let result = img_res.unwrap_or_else(|_| Err("Image decode worker cancelled.".into()));
+        let _ = tx.send(WorkerEvent::ImageInspectLoaded {
+            path,
+            title,
+            ocr_text,
+            result,
+        });
+    });
+}
+
+/// Fetches installed TOML protocol recipes and recent persisted runs for Chat display.
+pub fn spawn_load_protocols_view(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        let (protocols, runs) = match send_ipc_request(&DaemonRequest::ListProtocols {
+            runs_limit: Some(12),
+        })
+        .await
+        {
+            Ok(DaemonResponse::ProtocolsList { protocols, runs }) => (protocols, runs),
+            _ => (omafind_core::protocols::load_all_protocols(), Vec::new()),
+        };
+        let mut raw_tomls = std::collections::HashMap::new();
+        for p in &protocols {
+            if !p.file_path.is_empty() {
+                if let Ok(raw) = std::fs::read_to_string(&p.file_path) {
+                    raw_tomls.insert(p.file_path.clone(), raw);
+                }
+            }
+        }
+        let _ = tx.send(WorkerEvent::ProtocolsLoaded {
+            protocols,
+            runs,
+            raw_tomls,
+        });
+    });
+}
+
+pub fn spawn_list_protocols(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        let (protocols, runs) = match send_ipc_request(&DaemonRequest::ListProtocols {
+            runs_limit: Some(8),
+        })
+        .await
+        {
+            Ok(DaemonResponse::ProtocolsList { protocols, runs }) => (protocols, runs),
+            _ => (omafind_core::protocols::load_all_protocols(), Vec::new()),
+        };
+        let mut body = String::new();
+        if protocols.is_empty() {
+            body.push_str(&format!(
+                "No protocol recipes installed in `{}`.\n\nCreate one with `omafind protocol new <name>`.",
+                omafind_core::paths::protocols_dir().display()
+            ));
+        } else {
+            for p in &protocols {
+                let trigs = if p.triggers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", p.triggers.join(", "))
+                };
+                body.push_str(&format!(
+                    "- **`/p {}`**{} — {} ({} steps)\n",
+                    p.name,
+                    trigs,
+                    p.description,
+                    p.steps.len()
+                ));
+            }
+            body.push_str("\nRun with `/p <name> [note]`, `/p --dry-run <name>`, or `implement protocol <name>`.");
+        }
+        if !runs.is_empty() {
+            body.push_str("\n\n**Recent Runs:**\n");
+            for r in runs.iter().take(5) {
+                let ts = omafind_core::util::format_unix_local(r.updated_at);
+                let code = r
+                    .challenge_code
+                    .as_deref()
+                    .map(|c| format!(" · `/ok {c}`"))
+                    .unwrap_or_default();
+                body.push_str(&format!(
+                    "- `{ts}` · **{}** · `{}`{code}\n",
+                    r.protocol_name, r.status
+                ));
+            }
+        }
+        let _ = tx.send(WorkerEvent::SystemNote {
+            title: format!("Protocols ({})", protocols.len()),
+            body: body.trim().to_string(),
+        });
+    });
+}
+
+/// Runs (or dry-runs) a named TOML protocol via `omafind-d` and displays its trace & outcome in Chat.
+pub fn spawn_run_protocol(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    name: String,
+    note: Option<String>,
+    dry_run: bool,
+) {
+    tokio::spawn(async move {
+        let mode_lbl = if dry_run { " (dry-run)" } else { "" };
+        let _ = tx.send(WorkerEvent::Banner(format!(
+            "Running protocol `{name}`{mode_lbl}…"
+        )));
+        match send_ipc_request(&DaemonRequest::RunProtocol {
+            name: name.clone(),
+            note,
+            dry_run,
+        })
+        .await
+        {
+            Ok(DaemonResponse::ProtocolRunOutcome { run }) => {
+                let mut body = String::new();
+                for step in &run.trace_steps {
+                    body.push_str(&format!("- {step}\n"));
+                }
+                if !run.summary.trim().is_empty() {
+                    body.push('\n');
+                    body.push_str(run.summary.trim());
+                }
+                if run.draft_id.is_some() && !dry_run {
+                    body.push_str("\n\nTip: open `/drafts` to inspect, edit in `$EDITOR`, or send.");
+                }
+                let _ = tx.send(WorkerEvent::SystemNote {
+                    title: format!("Protocol `{}` · {}", run.protocol_name, run.status),
+                    body: body.trim().to_string(),
+                });
+                spawn_status_refresh(tx);
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::SystemNote {
+                    title: format!("Protocol `{name}` · error"),
+                    body: message,
+                });
+            }
+            _ => {}
+        }
+    });
+}
+
+fn normalize_subject(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Re-links message sources saved before sources carried thread IDs (older chats) to their
+/// actual threads using a connector- and sender-scoped lookup on the exact subject/chat name,
+/// preferring an exact title match over the top-ranked hit.
+pub fn spawn_resolve_sources(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    chat_id: String,
+    turn_idx: usize,
+    open_idx: usize,
+    sources: Vec<omafind_core::sources::SourceRef>,
+) -> tokio::task::JoinHandle<()> {
+    use omafind_core::sources::SourceKind;
+    tokio::spawn(async move {
+        let mut resolved = Vec::new();
+        for (i, src) in sources.iter().enumerate() {
+            if src.is_actionable() || !src.kind.is_message() || src.title.trim().is_empty() {
+                continue;
+            }
+            let is_wa = src.kind == SourceKind::Wa;
+            let conn = if is_wa { "whatsapp" } else { "email" }.to_string();
+            let req = DaemonRequest::SearchMessages {
+                query: src.title.clone(),
+                connector: Some(conn.clone()),
+                sender: (!src.subtitle.trim().is_empty()).then(|| src.subtitle.clone()),
+                since_ts: None,
+                archived: None,
+                allow_private: true,
+                limit: 8,
+            };
+            let mut hits = match send_ipc_request(&req).await {
+                Ok(DaemonResponse::MessageResults { hits }) => hits,
+                _ => Vec::new(),
+            };
+            // Retry without the sender filter if a display name changed or missed FTS.
+            if hits.is_empty() && !src.subtitle.trim().is_empty() {
+                let retry = DaemonRequest::SearchMessages {
+                    query: src.title.clone(),
+                    connector: Some(conn),
+                    sender: None,
+                    since_ts: None,
+                    archived: None,
+                    allow_private: true,
+                    limit: 8,
+                };
+                if let Ok(DaemonResponse::MessageResults { hits: h }) = send_ipc_request(&retry).await {
+                    hits = h;
+                }
+            }
+            let want = normalize_subject(&src.title);
+            let exact = hits.iter().find(|h| {
+                let label = if is_wa { &h.chat_or_folder } else { &h.subject };
+                normalize_subject(label) == want
+            });
+            if let Some(hit) = exact.or_else(|| hits.first()) {
+                if !hit.thread_id.is_empty() {
+                    resolved.push((i, hit.thread_id.clone()));
+                }
+            }
+        }
+        let _ = tx.send(WorkerEvent::SourcesResolved {
+            chat_id,
+            turn_idx,
+            open_idx,
+            resolved,
+        });
+    })
 }

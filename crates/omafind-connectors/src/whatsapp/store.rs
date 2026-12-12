@@ -75,6 +75,27 @@ pub(crate) fn read_wa_lid_mappings(wa_db_path: &Path, key_hex: &str) -> Vec<(Str
     rows.filter_map(Result::ok).collect()
 }
 
+/// Reads the logged-in account's own `(lid, pn)` JIDs from the encrypted `whatsapp.db` `device` table.
+pub(crate) fn read_wa_own_identity(
+    wa_db_path: &Path,
+    key_hex: &str,
+) -> (Option<String>, Option<String>) {
+    if !wa_db_path.exists() {
+        return (None, None);
+    }
+    let Ok(conn) = open_encrypted_connection(wa_db_path, Some(key_hex)) else {
+        return (None, None);
+    };
+    let Ok((lid, pn)) = conn.query_row("SELECT lid, pn FROM device LIMIT 1", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return (None, None);
+    };
+    let clean_lid = (!lid.trim().is_empty()).then(|| lid.trim().to_string());
+    let clean_pn = (!pn.trim().is_empty()).then(|| pn.trim().to_string());
+    (clean_lid, clean_pn)
+}
+
 /// Resets WhatsApp AppState collection version cursors and cached `push_name` while preserving
 /// device identity, Signal sessions, and `app_state_keys` so `whatsapp-rust` performs a fresh
 /// AppState bootstrap (re-emitting `ArchiveUpdate`, `ContactUpdate`, and `push_name`).

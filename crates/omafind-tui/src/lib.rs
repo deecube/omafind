@@ -1,8 +1,11 @@
 //! Conversational Claude Code / `agy`-style Rust TUI for `omafind` (`ratatui` + `crossterm`).
 
+mod clipboard;
 mod code_render;
+mod img_render;
 mod input;
 mod render;
+mod sources_nav;
 pub mod state;
 mod theme;
 mod worker;
@@ -12,7 +15,6 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use omafind_core::db::DraftRecord;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use state::{AppAction, AppState, ChatTurn, ToolStep, TuiLaunchOptions, UiMode};
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use worker::{spawn_status_refresh, WorkerEvent};
 
-pub use state::{ScopeTab, TuiLaunchOptions as LaunchOptions};
+pub use state::{EditorOutcome, EditorTarget, ScopeTab, TuiLaunchOptions as LaunchOptions};
 
 /// Outcome returned when the user exits or hands off the session to Antigravity CLI (`agy`).
 pub enum TuiExitAction {
@@ -43,8 +45,13 @@ impl TerminalGuard {
     fn enter() -> Result<Self, String> {
         enable_raw_mode().map_err(|e| format!("Failed enabling raw mode: {e}"))?;
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
-            .map_err(|e| format!("Failed entering alternate screen: {e}"))?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        )
+        .map_err(|e| format!("Failed entering alternate screen: {e}"))?;
         let backend = CrosstermBackend::new(stdout);
         let terminal =
             Terminal::new(backend).map_err(|e| format!("Failed initializing terminal: {e}"))?;
@@ -72,6 +79,7 @@ impl TerminalGuard {
         self.terminal
             .clear()
             .map_err(|e| format!("Failed clearing terminal: {e}"))?;
+        let _ = self.terminal.hide_cursor();
         Ok(())
     }
 }
@@ -86,61 +94,139 @@ impl Drop for TerminalGuard {
 /// `edit_draft_cb` is invoked with the terminal cleanly restored so `$EDITOR` runs natively.
 pub async fn run_tui<F, Fut>(
     opts: TuiLaunchOptions,
-    mut edit_draft_cb: F,
+    mut edit_cb: F,
 ) -> Result<TuiExitAction, String>
 where
-    F: FnMut(DraftRecord) -> Fut,
-    Fut: std::future::Future<Output = Result<DraftRecord, String>>,
+    F: FnMut(EditorTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<EditorOutcome, String>>,
 {
-    let mut guard = TerminalGuard::enter()?;
     let mut app = AppState::new(opts);
     let (tx, mut rx) = mpsc::unbounded_channel::<WorkerEvent>();
 
+    // Kick off daemon status + top recent chats + optional search BEFORE entering raw mode and
+    // probing terminal graphics capabilities so IPC & keyring work overlap with startup.
     spawn_status_refresh(tx.clone());
+    worker::spawn_load_recent_chat_history(tx.clone());
     if app.mode == UiMode::Search || !app.query.trim().is_empty() {
         input::trigger_search(&mut app, &tx);
     }
 
-    let mut needs_redraw = true;
+    let mut guard = TerminalGuard::enter()?;
+    app.image_picker = img_render::init_terminal_picker();
+
+    // Coalesce initial StatusLoaded + ChatHistoryLoaded (bounded at 140ms) so Frame 1 paints
+    // all elements together in one atomic DEC Mode 2026 frame with zero pop-in jump.
+    let mut initial_paint_pending = true;
+    let initial_settle_deadline = Instant::now() + Duration::from_millis(140);
+    let mut needs_redraw = false;
+    let mut token_redraw_pending = false;
+    let mut last_draw_at = Instant::now() - Duration::from_millis(100);
     let mut last_anim_tick = Instant::now();
 
     loop {
+        while let Ok(ev) = rx.try_recv() {
+            let is_tok = matches!(ev, WorkerEvent::AiToken { .. });
+            let is_plan_milestone = matches!(
+                ev,
+                WorkerEvent::AiPlanPlanningStarted { .. }
+                    | WorkerEvent::AiPlanCreated { .. }
+                    | WorkerEvent::AiPlanAbandoned { .. }
+                    | WorkerEvent::AiPlanStepUpdated { .. }
+                    | WorkerEvent::AiPlanSynthesisUpdated { .. }
+            );
+            apply_worker_event(&mut app, ev, &tx);
+            if initial_paint_pending {
+                continue;
+            }
+            if is_tok && last_draw_at.elapsed() < Duration::from_millis(25) {
+                token_redraw_pending = true;
+            } else {
+                needs_redraw = true;
+            }
+            // Flush an immediate atomic frame on each DAG plan transition so fast local steps
+            // visibly animate `Pending -> Running -> Completed` instead of coalescing unseen.
+            if is_plan_milestone {
+                break;
+            }
+        }
+
+        if initial_paint_pending {
+            let initial_ready = app.status.loaded
+                && app.history_loaded
+                && (app.mode != UiMode::Search || !app.search_in_flight);
+            if initial_ready || Instant::now() >= initial_settle_deadline {
+                initial_paint_pending = false;
+                needs_redraw = true;
+            }
+        }
+
+        if !initial_paint_pending
+            && token_redraw_pending
+            && last_draw_at.elapsed() >= Duration::from_millis(25)
+        {
+            needs_redraw = true;
+            token_redraw_pending = false;
+        }
+
         if needs_redraw {
             // DEC Mode 2026 synchronized output: makes every frame update 100% atomic in `foot`
-            // and modern terminals, eliminating mid-frame cursor jumps and spinner flicker.
+            // and modern terminals, eliminating mid-frame cursor jumps, spinner flicker, and
+            // stale Sixel pixels when graphics scroll or load.
             let _ = io::stdout().write_all(b"\x1b[?2026h");
+            if app.sixel_dirty {
+                let _ = guard.terminal.clear();
+                app.sixel_dirty = false;
+            }
             let draw_res = guard
                 .terminal
                 .draw(|f| render::draw_ui(f, &mut app))
+                .map(|_| ())
                 .map_err(|e| format!("Render error: {e}"));
+            if draw_res.is_ok() && app.sixel_dirty {
+                let _ = guard.terminal.clear();
+                app.sixel_dirty = false;
+                let _ = guard.terminal.draw(|f| render::draw_ui(f, &mut app));
+            }
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
             draw_res?;
             needs_redraw = false;
-            last_anim_tick = Instant::now();
-        }
-
-        while let Ok(ev) = rx.try_recv() {
-            apply_worker_event(&mut app, ev, &tx);
-            needs_redraw = true;
+            token_redraw_pending = false;
+            let now = Instant::now();
+            last_draw_at = now;
+            last_anim_tick = now;
         }
 
         // Flush debounced live search after 120ms of typing quiet.
         if let Some(dirty_at) = app.search_dirty_at {
             if dirty_at.elapsed() >= Duration::from_millis(120) {
                 input::trigger_search(&mut app, &tx);
-                needs_redraw = true;
+                if !initial_paint_pending {
+                    needs_redraw = true;
+                }
             }
         }
 
         // Silky 65ms (~15 FPS) animation cadence ONLY while actively streaming (wrapped in
         // DEC Mode 2026 synchronized output for zero flicker) — 0 idle redraws.
-        if app.is_ai_streaming() && last_anim_tick.elapsed() >= Duration::from_millis(65) {
+        if !initial_paint_pending
+            && app.is_ai_streaming()
+            && last_anim_tick.elapsed() >= Duration::from_millis(65)
+        {
             needs_redraw = true;
         }
 
         let poll_ms = if needs_redraw {
             0
+        } else if initial_paint_pending {
+            initial_settle_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(5) as u64
+        } else if token_redraw_pending {
+            Duration::from_millis(25)
+                .saturating_sub(last_draw_at.elapsed())
+                .as_millis() as u64
         } else if app.is_ai_streaming() || app.search_dirty_at.is_some() {
             20
         } else {
@@ -151,22 +237,39 @@ where
             loop {
                 match event::read().map_err(|e| e.to_string())? {
                     Event::Resize(_, _) => {
-                        needs_redraw = true;
+                        if !initial_paint_pending {
+                            needs_redraw = true;
+                        }
                     }
                     Event::Mouse(mouse) => {
                         input::handle_mouse_event(&mut app, mouse, &tx);
+                        initial_paint_pending = false;
                         needs_redraw = true;
                     }
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        initial_paint_pending = false;
                         needs_redraw = true;
-                        match input::handle_key_event(&mut app, key, &tx) {
+                        let action = input::handle_key_event(&mut app, key, &tx);
+                        // The Sources inspector list only lives while Search mode shows it.
+                        if app.mode != UiMode::Search {
+                            app.sources_view = false;
+                        }
+                        match action {
                             AppAction::None => {}
-                            AppAction::Quit => return Ok(TuiExitAction::Done),
+                            AppAction::Quit => {
+                                if let Some(jh) = app.save_task.take() {
+                                    let _ = tokio::time::timeout(Duration::from_millis(500), jh).await;
+                                }
+                                return Ok(TuiExitAction::Done);
+                            }
                             AppAction::HandoffAgy {
                                 query,
                                 transcript,
                                 screen_context,
                             } => {
+                                if let Some(jh) = app.save_task.take() {
+                                    let _ = tokio::time::timeout(Duration::from_millis(500), jh).await;
+                                }
                                 return Ok(TuiExitAction::HandoffAgy {
                                     query,
                                     transcript,
@@ -175,14 +278,23 @@ where
                             }
                             AppAction::EditDraftInEditor(draft) => {
                                 guard.leave();
-                                let res = edit_draft_cb(*draft).await;
+                                let res = edit_cb(EditorTarget::Draft(draft)).await;
                                 guard.reenter()?;
                                 match res {
-                                    Ok(updated) => {
+                                    Ok(EditorOutcome::Draft(updated)) => {
+                                        let updated = *updated;
                                         for turn in &mut app.turns {
                                             if let Some(ref mut d) = turn.created_draft {
                                                 if d.draft_id == updated.draft_id {
                                                     *d = updated.clone();
+                                                    turn.invalidate_cache();
+                                                }
+                                            }
+                                        }
+                                        for item in &mut app.items {
+                                            if let state::ResultItem::Draft(ref mut entry) = item {
+                                                if entry.draft.draft_id == updated.draft_id {
+                                                    entry.draft = updated.clone();
                                                 }
                                             }
                                         }
@@ -200,6 +312,42 @@ where
                                             input::trigger_search(&mut app, &tx);
                                         }
                                     }
+                                    Ok(EditorOutcome::File { .. }) => {}
+                                    Err(err) => {
+                                        app.status_banner = Some(format!("Edit error: {err}"));
+                                    }
+                                }
+                            }
+                            AppAction::EditProtocolInEditor { name, path } => {
+                                guard.leave();
+                                let res = edit_cb(EditorTarget::File {
+                                    name: name.clone(),
+                                    path: path.clone(),
+                                })
+                                .await;
+                                guard.reenter()?;
+                                match res {
+                                    Ok(EditorOutcome::File {
+                                        name,
+                                        changed,
+                                        validation_error,
+                                        ..
+                                    }) => {
+                                        if let Some(err) = validation_error {
+                                            app.status_banner = Some(format!(
+                                                "TOML error in `{name}`: {err} (Ctrl+E to fix)"
+                                            ));
+                                        } else if changed {
+                                            app.status_banner = Some(format!(
+                                                "Saved & validated protocol `{name}`."
+                                            ));
+                                        } else {
+                                            app.status_banner =
+                                                Some(format!("Closed `{name}` (unchanged)."));
+                                        }
+                                        worker::spawn_load_protocols_view(tx.clone());
+                                    }
+                                    Ok(EditorOutcome::Draft(_)) => {}
                                     Err(err) => {
                                         app.status_banner = Some(format!("Edit error: {err}"));
                                     }
@@ -236,16 +384,55 @@ fn apply_worker_event(
             elapsed_ms,
         } => {
             if gen == app.search_gen {
+                app.search_in_flight = false;
                 app.last_search_ms = Some(elapsed_ms);
                 app.set_items(items);
+                if std::mem::take(&mut app.select_first_hit_on_results) {
+                    if let Some(i) = app
+                        .items
+                        .iter()
+                        .position(|it| !matches!(it, state::ResultItem::AskAi { .. }))
+                    {
+                        app.selected = i;
+                    }
+                }
                 if app.mode == UiMode::Search || app.is_live_recall_open() {
                     input::maybe_load_selected_preview(app, tx);
                 }
             }
         }
         WorkerEvent::PreviewLoaded { key, content } => {
+            if let state::PreviewContent::Thread {
+                thread_id,
+                messages,
+                ..
+            } = &content
+            {
+                if let Some(latest) = messages.last() {
+                    for it in &mut app.items {
+                        if let state::ResultItem::Message(m) = it {
+                            if &m.thread_id == thread_id {
+                                if m.sent_at <= 0 {
+                                    m.sent_at = latest.sent_at;
+                                }
+                                if m.sender.trim().is_empty() {
+                                    m.sender = latest.sender.clone();
+                                }
+                                if m.snippet.is_empty() {
+                                    m.snippet = latest.body_text.chars().take(240).collect();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if app.preview_key.as_deref() == Some(key.as_str()) {
+                let involves_image = matches!(app.preview, state::PreviewContent::Image { .. })
+                    || matches!(content, state::PreviewContent::Image { .. });
                 app.preview = content;
+                if involves_image {
+                    app.sixel_dirty = true;
+                }
             }
         }
         WorkerEvent::AiToolStarted { gen, id, tool, arg } => {
@@ -275,6 +462,108 @@ fn apply_worker_event(
                         step.summary = Some(summary);
                         step.elapsed_ms = Some(elapsed_ms);
                         step.ok = ok;
+                    }
+                }
+            }
+        }
+        WorkerEvent::AiPlanPlanningStarted {
+            gen,
+            planner_label,
+            zero_pii,
+            synth_model,
+            fallback_note,
+        } => {
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    turn.plan = Some(omafind_core::agent::PlanSnapshot {
+                        planner_label,
+                        zero_pii,
+                        intent_label: String::new(),
+                        compile_ms: None,
+                        compiling: true,
+                        steps: Vec::new(),
+                        blueprint: Vec::new(),
+                        synth_model,
+                        synth_status: omafind_core::agent::PlanStepStatus::Pending,
+                        fallback_note,
+                    });
+                    turn.invalidate_cache();
+                }
+            }
+        }
+        WorkerEvent::AiPlanCreated { gen, plan } => {
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    turn.plan = Some(plan);
+                    turn.invalidate_cache();
+                }
+            }
+        }
+        WorkerEvent::SourcesResolved {
+            chat_id,
+            turn_idx,
+            open_idx,
+            resolved,
+        } => {
+            if app.chat_id != chat_id {
+                return;
+            }
+            let mut changed = false;
+            if let Some(turn) = app.turns.get_mut(turn_idx) {
+                for (i, thread_id) in resolved {
+                    if let Some(src) = turn.local_sources.get_mut(i) {
+                        if !src.is_actionable() {
+                            src.target = thread_id;
+                            changed = true;
+                        }
+                    }
+                }
+                turn.invalidate_cache();
+            }
+            // Persist the upgraded links so this chat opens instantly next time.
+            if changed {
+                if let Some(snapshot) = app.build_persisted_chat_thread() {
+                    app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+                }
+            }
+            sources_nav::after_resolve(app, turn_idx, open_idx, tx);
+        }
+        WorkerEvent::AiPlanAbandoned { gen } => {
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    turn.plan = None;
+                    turn.invalidate_cache();
+                }
+            }
+        }
+        WorkerEvent::AiPlanStepUpdated {
+            gen,
+            step_id,
+            status,
+            summary,
+            elapsed_ms,
+        } => {
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    if let Some(ref mut plan) = turn.plan {
+                        if let Some(step) = plan.steps.iter_mut().find(|s| s.id == step_id) {
+                            step.status = status;
+                            if summary.is_some() {
+                                step.summary = summary;
+                            }
+                            if elapsed_ms.is_some() {
+                                step.elapsed_ms = elapsed_ms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WorkerEvent::AiPlanSynthesisUpdated { gen, status } => {
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    if let Some(ref mut plan) = turn.plan {
+                        plan.synth_status = status;
                     }
                 }
             }
@@ -312,6 +601,108 @@ fn apply_worker_event(
                 }
             }
         }
+        WorkerEvent::AiImagesAttached {
+            gen,
+            local_images,
+            web_images,
+        } => {
+            if let Some(turn) = find_turn_mut(app, gen) {
+                for p in local_images {
+                    if !turn.images.iter().any(|img| img.source == p) {
+                        let caption = std::path::Path::new(&p)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&p)
+                            .to_string();
+                        turn.images.push(state::ChatTurnImage {
+                            source: p,
+                            caption,
+                            is_remote: false,
+                            loaded: None,
+                            error: None,
+                        });
+                    }
+                }
+                for url in web_images {
+                    if !turn.images.iter().any(|img| img.source == url) {
+                        let caption = url
+                            .split('?')
+                            .next()
+                            .and_then(|u| u.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("web image")
+                            .to_string();
+                        turn.images.push(state::ChatTurnImage {
+                            source: url,
+                            caption,
+                            is_remote: true,
+                            loaded: None,
+                            error: None,
+                        });
+                    }
+                }
+                turn.invalidate_cache();
+            }
+        }
+        WorkerEvent::ChatImageLoaded {
+            gen,
+            source,
+            result,
+        } => {
+            let mut updated = false;
+            for turn in &mut app.turns {
+                if gen != 0 && turn.gen != gen {
+                    continue;
+                }
+                for img in &mut turn.images {
+                    if img.source == source {
+                        match &result {
+                            Ok(loaded) => {
+                                img.loaded = Some(loaded.clone());
+                                img.error = None;
+                            }
+                            Err(err) => {
+                                img.error = Some(err.clone());
+                            }
+                        }
+                        updated = true;
+                    }
+                }
+                if updated {
+                    turn.invalidate_cache();
+                }
+            }
+            if updated {
+                app.sixel_dirty = true;
+            }
+        }
+        WorkerEvent::ImageInspectLoaded {
+            path,
+            title,
+            ocr_text,
+            result,
+        } => {
+            let (loaded, error) = match result {
+                Ok(l) => (Some(l), None),
+                Err(e) => (None, Some(e)),
+            };
+            let img = state::ChatTurnImage {
+                source: path.clone(),
+                caption: title.clone(),
+                is_remote: false,
+                loaded,
+                error,
+            };
+            let body = if ocr_text.trim().is_empty() {
+                format!("Path: `{path}`\n\nTip: ask `/img \"{path}\" <question>` to analyze OCR text with AI.")
+            } else {
+                format!("Path: `{path}`\n\n{ocr_text}")
+            };
+            app.turns
+                .push(ChatTurn::image_note(format!("Image · {title}"), body, img));
+            app.chat_auto_scroll = true;
+            app.sixel_dirty = true;
+        }
         WorkerEvent::AiFinished {
             gen,
             elapsed_ms,
@@ -323,15 +714,19 @@ fn apply_worker_event(
                 if let Some(turn) = find_turn_mut(app, gen) {
                     turn.streaming = false;
                     turn.elapsed_ms = Some(elapsed_ms);
+                    if let Some(ref mut plan) = turn.plan {
+                        plan.synth_status = omafind_core::agent::PlanStepStatus::Completed;
+                    }
                     if created_draft.is_some() || turn.answer.contains("<omafind_draft>") {
                         turn.answer = omafind_core::ai::strip_inline_draft(&turn.answer);
                     }
                     if created_draft.is_some() {
                         turn.created_draft = created_draft;
                     }
+                    turn.invalidate_cache();
                 }
                 if let Some(snapshot) = app.build_persisted_chat_thread() {
-                    worker::spawn_save_chat_thread(snapshot);
+                    app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
                 }
             }
         }
@@ -348,11 +743,15 @@ fn apply_worker_event(
             app.chat_auto_scroll = true;
         }
         WorkerEvent::ScreenCaptured {
+            gen,
             label,
             body,
             capture_method,
             followup_query,
         } => {
+            if gen != app.screen_gen {
+                return;
+            }
             app.screen_window_label = Some(label.clone());
             app.screen_context_text = Some(body.clone());
             let mut details = Vec::new();
@@ -401,8 +800,42 @@ fn apply_worker_event(
             app.chat_auto_scroll = true;
             app.status_banner = Some(format!("Attached screen: {label}"));
             if let Some(q) = followup_query {
+                app.mode = UiMode::Chat;
                 app.record_input_history(&q);
                 input::trigger_ai(app, q, false, tx);
+            }
+        }
+        WorkerEvent::DraftResolved {
+            draft_id,
+            outcome,
+            message,
+        } => {
+            if let Some(ref status) = outcome {
+                for turn in &mut app.turns {
+                    if let Some(ref mut d) = turn.created_draft {
+                        if d.draft_id == draft_id {
+                            d.status = status.clone();
+                            turn.invalidate_cache();
+                        }
+                    }
+                }
+                app.items.retain(|it| {
+                    !matches!(it, state::ResultItem::Draft(e) if e.draft.draft_id == draft_id)
+                });
+                if app.selected >= app.items.len() {
+                    app.selected = app.items.len().saturating_sub(1);
+                }
+                if matches!(
+                    &app.preview,
+                    state::PreviewContent::Draft(e) if e.draft.draft_id == draft_id
+                ) {
+                    app.preview = state::PreviewContent::Empty;
+                    app.preview_key = None;
+                }
+            }
+            app.status_banner = Some(message);
+            if app.mode == UiMode::Search || app.is_live_recall_open() {
+                input::trigger_search(app, tx);
             }
         }
         WorkerEvent::ChatHistoryLoaded { threads } => {
@@ -415,6 +848,79 @@ fn apply_worker_event(
                 app.history_selected = app.history_selected.min(len - 1);
             }
             app.history_preview_scroll = 0;
+        }
+        WorkerEvent::RemoteAuditLoaded { entries } => {
+            let prev_id = app.selected_audit_entry().map(|e| e.id.clone());
+            app.audit_entries = entries;
+            app.audit_loaded = true;
+            let filtered = app.filtered_audit_entries();
+            if filtered.is_empty() {
+                app.audit_selected = 0;
+                app.audit_preview_scroll = 0;
+            } else if let Some(ref pid) = prev_id {
+                if let Some(pos) = filtered.iter().position(|e| &e.id == pid) {
+                    app.audit_selected = pos;
+                } else {
+                    app.audit_selected = app.audit_selected.min(filtered.len() - 1);
+                    app.audit_preview_scroll = 0;
+                }
+            } else {
+                app.audit_selected = app.audit_selected.min(filtered.len() - 1);
+            }
+        }
+        WorkerEvent::ContactsLoaded { contacts } => {
+            let prev_key = app.selected_contact().map(AppState::contact_primary_key);
+            app.contacts_list = contacts;
+            app.contacts_loaded = true;
+            let filtered = app.filtered_contacts();
+            if filtered.is_empty() {
+                app.contacts_selected = 0;
+                app.contacts_preview_scroll = 0;
+            } else if let Some(ref pk) = prev_key {
+                if let Some(pos) = filtered
+                    .iter()
+                    .position(|c| AppState::contact_primary_key(c) == *pk)
+                {
+                    app.contacts_selected = pos;
+                } else {
+                    app.contacts_selected = app.contacts_selected.min(filtered.len() - 1);
+                    app.contacts_preview_scroll = 0;
+                }
+            } else {
+                app.contacts_selected = app.contacts_selected.min(filtered.len() - 1);
+            }
+            input::maybe_load_selected_contact_messages(app, tx);
+        }
+        WorkerEvent::ContactRecentMessages { key, hits } => {
+            if app.contacts_recent_key.as_deref() == Some(key.as_str()) {
+                app.contacts_recent_messages = hits;
+                app.contacts_recent_loading = false;
+            }
+        }
+        WorkerEvent::ProtocolsLoaded {
+            protocols,
+            runs,
+            raw_tomls,
+        } => {
+            let prev_name = app.selected_protocol().map(|p| p.name.clone());
+            app.protocols_list = protocols;
+            app.protocols_runs = runs;
+            app.protocols_raw_tomls = raw_tomls;
+            app.protocols_loaded = true;
+            let filtered = app.filtered_protocols();
+            if filtered.is_empty() {
+                app.protocols_selected = 0;
+                app.protocols_preview_scroll = 0;
+            } else if let Some(ref pn) = prev_name {
+                if let Some(pos) = filtered.iter().position(|p| &p.name == pn) {
+                    app.protocols_selected = pos;
+                } else {
+                    app.protocols_selected = app.protocols_selected.min(filtered.len() - 1);
+                    app.protocols_preview_scroll = 0;
+                }
+            } else {
+                app.protocols_selected = app.protocols_selected.min(filtered.len() - 1);
+            }
         }
         WorkerEvent::Banner(msg) => {
             app.status_banner = Some(msg);

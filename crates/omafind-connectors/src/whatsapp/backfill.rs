@@ -1,6 +1,7 @@
 //! WhatsApp group metadata resolution and on-demand historical message backfill.
 
-use super::events::IngestContext;
+use super::cache::SELF_CHAT_LABEL;
+use super::events::{sync_own_identity_into_cache, IngestContext};
 use super::extract::is_excluded_chat;
 use omafind_core::db::IndexDb;
 use std::sync::Arc;
@@ -33,6 +34,42 @@ pub(crate) async fn run_wa_metadata_and_history_backfill(
     ctx: Arc<IngestContext>,
 ) {
     tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // 0. Sync live own LID/PN identity from the connected client and ensure self-chat threads
+    //    are merged and labeled `Me (Self)` even if identity changed after startup.
+    let (own_lid, own_pn) = sync_own_identity_into_cache(&client, &ctx.names);
+    if own_lid.is_some() || own_pn.is_some() {
+        let mut changed = 0usize;
+        let canonical_self = ctx.names.read().ok().and_then(|c| {
+            own_pn
+                .as_deref()
+                .or(own_lid.as_deref())
+                .map(|j| c.canonical_jid(j))
+        });
+        if let Ok(mut db) = ctx.db.lock() {
+            if let (Some(l), Some(p)) = (own_lid.as_deref(), own_pn.as_deref()) {
+                if let Ok(n) = db.merge_connector_thread_alias(
+                    "whatsapp",
+                    &format!("wa:{l}"),
+                    &format!("wa:{p}"),
+                ) {
+                    changed += n;
+                }
+            }
+            if let Some(canon) = canonical_self {
+                if let Ok(n) = db.update_connector_thread_label(
+                    "whatsapp",
+                    &format!("wa:{canon}"),
+                    SELF_CHAT_LABEL,
+                ) {
+                    changed += n;
+                }
+            }
+        }
+        if changed > 0 {
+            ctx.emit_change("whatsapp_metadata");
+        }
+    }
 
     // 1. Resolve joined/archived group subjects in a single IQ call.
     if let Ok(groups) = client.groups().get_participating().await {
@@ -101,6 +138,8 @@ pub(crate) async fn run_wa_metadata_and_history_backfill(
                 .unwrap_or(0);
 
             let notified = ctx.activity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if client
                 .fetch_message_history(&jid, &oldest_msg_id, from_me, oldest_sent_at * 1000, 50)
                 .await

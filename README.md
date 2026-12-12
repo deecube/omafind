@@ -23,14 +23,18 @@ Live-themed directly from your active Omarchy palette (`colors.toml`) with zero 
   * **Two-Phase Email Draft Gate:** Inline Draft Cards + `$EDITOR` editing (`Ctrl+E`) + out-of-band confirmation challenge before TLS/STARTTLS SMTP dispatch.
 * **Antigravity (`agy`) Integration:**
   * `Ctrl+G` / `/agy` hands off screen context, terminal `cwd`, and conversation transcript straight into `agy`.
-  * `omafind mcp` exposes hardened JSON-RPC 2.0 tools (`omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_query_private`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_send_email_draft`).
+  * `omafind mcp` exposes hardened JSON-RPC 2.0 tools (`omafind_get_screen_context`, `omafind_search_documents`, `omafind_read_document`, `omafind_search_messages`, `omafind_query_private`, `omafind_get_thread`, `omafind_create_email_draft`, `omafind_create_whatsapp_draft`, `omafind_send_email_draft`).
+* **WhatsApp Command Centre & Composable Protocols:**
+  * Opt-in `read_only = false` enables confirmed WhatsApp drafts plus authenticated `Me (Self)` remote workstation commands (`/ask`, `/agy`, `/sh`, `/run`, `/save`, `/p`) behind a 2-step `/ok <CODE>` gate and real-time `/audit` monitor.
+  * Declarative TOML protocol DAGs (`~/.config/omafind/protocols/<name>.toml`) can be scaffolded, edited in `$EDITOR` via `/protocols`, and triggered from WhatsApp or TUI.
 
 ## Quick Start
 
 ```bash
 git clone https://github.com/deecube/omafind.git
 cd omafind
-./install.sh
+./install.sh        # Installs binaries (or release archive bins), systemd service, and Hyprland bindings
+omafind setup       # Guided wizard: Ollama models, indexed folders, Email, WhatsApp, Cloud/MCP
 ```
 
 ### Shortcuts & Key Commands
@@ -42,8 +46,11 @@ cd omafind
 | `/history [q]` | Browse, filter, preview, resume, or delete previous chats |
 | `/screen [region\|clear\|q]` | Zero-flash behind-window, exact doc/tmux, or region capture |
 | `/contacts [q]` | Inspect unified cross-channel contacts & aliases |
-| `/drafts` | Review, edit (`Ctrl+E`), or send pending email drafts |
+| `/drafts` | Review, edit (`Ctrl+E`), or send pending email & WhatsApp drafts |
+| `/protocols` (`/p edit <name>`) | Browse, edit (`$EDITOR`), or run composable TOML protocol recipes |
+| `/audit` | Monitor WhatsApp Command Centre triggers, `/ok` gates & responses |
 | `/agy [task]` (`Ctrl+G`) | Hand off session & screen context to Antigravity CLI |
+| `omafind setup` | Guided interactive setup (Ollama, folders, Email, WhatsApp, MCP) |
 | `omafind doctor` | Verify daemon, Ollama, API keys, MCP, context tools, and bindings |
 | `omafind eval` | Live search latency & retrieval precision benchmark |
 
@@ -54,7 +61,7 @@ omafind/
 ├── bin/omafind               # Thin CLI wrapper & install/update/uninstall orchestrator
 ├── crates/
 │   ├── omafind-core/         # SQLCipher index, EntityIndex, contact graph, privacy router, agent
-│   ├── omafind-connectors/   # IMAP/SMTP email & read-only WhatsApp connectors
+│   ├── omafind-connectors/   # IMAP/SMTP email & WhatsApp Multi-Device + Command Centre connectors
 │   ├── omafind-daemon/       # Background indexer, WAL reader/writer, Unix-socket IPC daemon
 │   ├── omafind-tui/          # Native Ratatui TUI HUD, /history browser, shell code renderer
 │   └── omafind-cli/          # CLI, Wayland toplevel capture, MCP server, agy handoff

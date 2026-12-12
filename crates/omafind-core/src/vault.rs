@@ -225,26 +225,92 @@ impl SecretVault {
     /// Resolves AI / web-search API keys with environment variables taking precedence over
     /// Linux Secret Service entries (`TAVILY_API_KEY`, `GROQ_API_KEY`, `OPENAI_API_KEY`).
     pub async fn load_ai_credentials(&self) -> AiCredentials {
-        let env_or_vault = |env_name: &'static str, kind: &'static str| async move {
-            if let Ok(val) = std::env::var(env_name) {
-                let trimmed = val.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
-                }
-            }
-            self.get_secret("ai", "default", kind)
-                .await
+        let env_var = |name: &str| {
+            std::env::var(name)
                 .ok()
-                .flatten()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
-
-        AiCredentials {
-            tavily_api_key: env_or_vault("TAVILY_API_KEY", "tavily_api_key").await,
-            groq_api_key: env_or_vault("GROQ_API_KEY", "groq_api_key").await,
-            openai_api_key: env_or_vault("OPENAI_API_KEY", "openai_api_key").await,
+        let mut creds = AiCredentials {
+            tavily_api_key: env_var("TAVILY_API_KEY"),
+            groq_api_key: env_var("GROQ_API_KEY"),
+            openai_api_key: env_var("OPENAI_API_KEY"),
+        };
+        if creds.tavily_api_key.is_some()
+            && creds.groq_api_key.is_some()
+            && creds.openai_api_key.is_some()
+        {
+            return creds;
         }
+
+        match self {
+            Self::Memory(map) => {
+                if let Ok(guard) = map.lock() {
+                    if creds.tavily_api_key.is_none() {
+                        creds.tavily_api_key = guard
+                            .get(&("ai:default".into(), "tavily_api_key".into()))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    if creds.groq_api_key.is_none() {
+                        creds.groq_api_key = guard
+                            .get(&("ai:default".into(), "groq_api_key".into()))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                    if creds.openai_api_key.is_none() {
+                        creds.openai_api_key = guard
+                            .get(&("ai:default".into(), "openai_api_key".into()))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                    }
+                }
+            }
+            Self::Keyring => {
+                if let Ok(svc) = Self::connect_service().await {
+                    let attrs = HashMap::from([
+                        ("service", APP_LABEL_PREFIX),
+                        ("connector", "ai"),
+                        ("account", "default"),
+                    ]);
+                    if let Ok(items) = svc.search_items(attrs).await {
+                        for item in items.unlocked.into_iter().chain(items.locked) {
+                            let Ok(item_attrs) = item.get_attributes().await else {
+                                continue;
+                            };
+                            let Some(kind) = item_attrs.get("kind").map(String::as_str) else {
+                                continue;
+                            };
+                            let slot = match kind {
+                                "tavily_api_key" if creds.tavily_api_key.is_none() => {
+                                    &mut creds.tavily_api_key
+                                }
+                                "groq_api_key" if creds.groq_api_key.is_none() => {
+                                    &mut creds.groq_api_key
+                                }
+                                "openai_api_key" if creds.openai_api_key.is_none() => {
+                                    &mut creds.openai_api_key
+                                }
+                                _ => continue,
+                            };
+                            if item.is_locked().await.unwrap_or(false) && item.unlock().await.is_err()
+                            {
+                                continue;
+                            }
+                            if let Ok(raw) = item.get_secret().await {
+                                if let Ok(decoded) = String::from_utf8(raw) {
+                                    let trimmed = decoded.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        *slot = Some(trimmed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        creds
     }
 
     pub async fn get_or_create_db_key(&self) -> Result<String, String> {
@@ -260,6 +326,21 @@ impl SecretVault {
         {
             Some(existing) if is_valid_hex_key(&existing) => existing,
             _ => {
+                // Serialize first-time master-key generation across processes via `flock`
+                // so two concurrent first-run invocations never overwrite each other's key.
+                let _lock_guard = acquire_master_key_init_lock();
+                if let Some(existing) = self
+                    .get_secret("storage", "local", "sqlcipher_master_key")
+                    .await?
+                {
+                    if is_valid_hex_key(&existing) {
+                        let derived = derive_device_bound_key(&existing);
+                        if let Self::Keyring = self {
+                            let _ = KEYRING_DB_KEY_CACHE.set(derived.clone());
+                        }
+                        return Ok(derived);
+                    }
+                }
                 let hex = generate_random_hex(32);
                 self.store_secret("storage", "local", "sqlcipher_master_key", &hex)
                     .await?;
@@ -295,6 +376,27 @@ impl SecretVault {
         } else {
             run()
         }
+    }
+}
+
+fn acquire_master_key_init_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = crate::paths::data_dir();
+    let _ = crate::paths::ensure_secure_dir(&dir);
+    let lock_path = dir.join(".master-key.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
     }
 }
 

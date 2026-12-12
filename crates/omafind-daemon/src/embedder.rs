@@ -29,6 +29,30 @@ pub(crate) async fn ollama_health(state: &DaemonState) -> OllamaHealth {
     fresh
 }
 
+/// Non-blocking status helper: returns cached health immediately (kicking off a coalesced
+/// background refresh when stale) so UI launches never stall on an Ollama HTTP roundtrip.
+pub(crate) async fn ollama_health_fast(state: &Arc<DaemonState>) -> OllamaHealth {
+    if let Some((cached, fresh)) = state.cached_health_stale_ok() {
+        if !fresh && state.try_begin_health_refresh() {
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                let h = st
+                    .ollama
+                    .health_check(
+                        st.config.ollama.enabled,
+                        &st.config.ollama.chat_model,
+                        &st.config.ollama.embed_model,
+                    )
+                    .await;
+                st.store_health(&h);
+                st.finish_health_refresh();
+            });
+        }
+        return cached;
+    }
+    ollama_health(state).await
+}
+
 pub(crate) async fn embed_query_if_ready(
     state: &DaemonState,
     query: &str,
@@ -65,15 +89,19 @@ async fn embed_pending_batch<Id, FList, FSave>(
     save_fn: FSave,
 ) -> bool
 where
-    FList: FnOnce(&IndexDb, usize) -> Result<Vec<(Id, String)>, String>,
-    FSave: Fn(&IndexDb, Id, &[u8]) -> Result<(), String>,
+    Id: Send + 'static,
+    FList: FnOnce(&IndexDb, usize) -> Result<Vec<(Id, String)>, String> + Send + 'static,
+    FSave: FnOnce(&mut IndexDb, &[(Id, Vec<u8>)]) -> Result<usize, String> + Send + 'static,
 {
-    let pending = {
-        let Ok(db) = state.db.lock() else {
-            return false;
+    let reader_arc = Arc::clone(&state.db_reader);
+    let pending = tokio::task::spawn_blocking(move || {
+        let Ok(db) = reader_arc.lock() else {
+            return Vec::new();
         };
         list_fn(&db, BG_BATCH_LIMIT).unwrap_or_default()
-    };
+    })
+    .await
+    .unwrap_or_default();
     if pending.is_empty() {
         return false;
     }
@@ -93,11 +121,18 @@ where
         return false;
     }
 
-    if let Ok(db) = state.db.lock() {
-        for ((id, _), vec) in pending.into_iter().zip(vecs) {
-            let _ = save_fn(&db, id, &encode_f32_blob(&vec));
+    let items: Vec<(Id, Vec<u8>)> = pending
+        .into_iter()
+        .zip(vecs)
+        .map(|((id, _), vec)| (id, encode_f32_blob(&vec)))
+        .collect();
+    let writer_arc = Arc::clone(&state.db);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut db) = writer_arc.lock() {
+            let _ = save_fn(&mut db, &items);
         }
-    }
+    })
+    .await;
     true
 }
 
@@ -120,11 +155,11 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
     state.embedding_busy.store(true, Ordering::SeqCst);
     let _busy_guard = BusyFlagGuard(&state.embedding_busy);
 
-    // Embed one small batch per cycle (documents -> messages -> artifacts) to stay gentle on CPU.
+    // Embed one small batch per cycle (documents -> messages -> artifacts) in a single transaction.
     if embed_pending_batch(
         state,
         |db, lim| db.list_chunks_missing_embeddings(lim),
-        |db, id, blob| db.set_chunk_embedding(id, blob),
+        |db, items| db.set_chunk_embeddings_batch(items),
     )
     .await
     {
@@ -133,7 +168,7 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
     if embed_pending_batch(
         state,
         |db, lim| db.list_messages_missing_embeddings(lim),
-        |db, id, blob| db.set_message_embedding(&id, blob),
+        |db, items| db.set_message_embeddings_batch(items),
     )
     .await
     {
@@ -142,7 +177,7 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
     embed_pending_batch(
         state,
         |db, lim| db.list_artifacts_missing_embeddings(lim),
-        |db, id, blob| db.set_artifact_embedding(&id, blob),
+        |db, items| db.set_artifact_embeddings_batch(items),
     )
     .await
 }

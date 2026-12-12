@@ -4,7 +4,6 @@
 use omafind_core::paths::home_dir;
 use ratatui::style::Color;
 use std::collections::HashMap;
-use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
@@ -63,12 +62,6 @@ impl ThemePalette {
         Self::default()
     }
 
-    pub fn from_file(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .map(|raw| Self::parse_colors_toml(&raw))
-            .unwrap_or_default()
-    }
-
     pub fn parse_colors_toml(raw: &str) -> Self {
         let mut map: HashMap<String, Color> = HashMap::new();
         for line in raw.lines() {
@@ -109,6 +102,21 @@ impl ThemePalette {
             red: pick(&["red", "color1"], d.red),
             cyan: pick(&["cyan", "color6"], d.cyan),
             magenta: pick(&["magenta", "color5"], d.magenta),
+        }
+    }
+
+    pub fn lerp(a: Color, b: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        match (a, b) {
+            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+                let mix = |x: u8, y: u8| -> u8 {
+                    (x as f32 + (y as f32 - x as f32) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                Color::Rgb(mix(r1, r2), mix(g1, g2), mix(b1, b2))
+            }
+            _ => b,
         }
     }
 }

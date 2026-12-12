@@ -31,6 +31,12 @@ Runtime Commands (native Rust binary):
   roots <subcmd>   List, add, or remove indexed local folders ('list', 'add <path>', 'remove <path>').
   auth <subcmd>    Configure credentials ('add-email', 'add-whatsapp', 'add-ai', 'status', 'remove-*').
   status [--json]  Show omafind-d status, indexed counts, connectors, and Ollama health.
+  audit [--limit N] [--status S] [--follow] [--json]
+                   Monitor WhatsApp Command Centre triggers, /ok gates, traces, and replies.
+  protocol <subcmd>
+                   List, show, scaffold (`new`), edit (`$EDITOR`), or run TOML protocols.
+  setup [--non-interactive]
+                   Guided first-time setup wizard (Ollama, folders, Email, WhatsApp, MCP).
   doctor           Verify omafind-d, Ollama, AI keys, MCP wiring, context tools, and bindings.
   eval [queries]   Benchmark live search latency, contact resolution, and precision.
   reindex [--messages] [--json]
@@ -42,10 +48,10 @@ Runtime Commands (native Rust binary):
   daemon           Run the background omafind-d Unix-socket daemon.
 
 Setup & Provisioning Commands:
-  install [--dry-run] [--keep-shortcuts] [--cli-only] [--no-whatsapp] [--skip-engine] [--with-mcp]
+  install [--dry-run] [--from-source] [--keep-shortcuts] [--cli-only] [--no-whatsapp] [--skip-engine] [--with-mcp] [--setup|--no-setup]
                    Install omafind-cli, omafind-d, systemd user service, and Hyprland bindings.
-  update [--cli-only] [--no-whatsapp]
-                   Fast incremental rebuild of omafind-cli (+ omafind-d unless --cli-only) and restart services.
+  update [--cli-only|--daemon-only] [--no-whatsapp]
+                   Fast incremental rebuild & deploy of omafind-cli / omafind-d and restart daemon.
   uninstall [--dry-run]
                    Remove omafind systemd service, CLI symlinks, and managed Hyprland bindings.
 USAGE
@@ -109,13 +115,39 @@ install_systemd_unit() {
     return 0
   fi
   mkdir -p "$(dirname "$unit_dst")"
-  local content
-  content="$(<"$unit_tpl")"
-  printf '%s\n' "${content//%h\/.local\/bin\/omafind-d/$daemon_resolved}" >"$unit_dst"
-  chmod 644 "$unit_dst"
-  systemctl --user daemon-reload
-  systemctl --user enable --now omafind-d.service
-  systemctl --user restart omafind-d.service
+  local tmp_unit
+  tmp_unit="$(mktemp)"
+  python3 - "$unit_tpl" "$tmp_unit" "$daemon_resolved" <<'PY'
+import pathlib, sys
+tpl, dst, daemon_bin = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+escaped = f'"{daemon_bin}"' if (" " in daemon_bin or "\t" in daemon_bin) else daemon_bin
+dst.write_text(tpl.read_text().replace("%h/.local/bin/omafind-d", escaped))
+PY
+  if [[ -f "$unit_dst" ]] && cmp -s "$tmp_unit" "$unit_dst"; then
+    rm -f "$tmp_unit"
+    systemctl --user restart omafind-d.service
+  else
+    install -m 644 "$tmp_unit" "$unit_dst"
+    rm -f "$tmp_unit"
+    systemctl --user daemon-reload
+    systemctl --user enable --now omafind-d.service
+    systemctl --user restart omafind-d.service
+  fi
+}
+
+retire_stashed_hud() {
+  if command -v hyprctl >/dev/null 2>&1; then
+    python3 - <<'PY' >/dev/null 2>&1 || true
+import json, subprocess
+out = subprocess.check_output(["hyprctl", "clients", "-j"], text=True)
+for c in json.loads(out):
+    cls = (c.get("class") or c.get("initialClass") or "")
+    ws = (c.get("workspace") or {}).get("name") or ""
+    addr = c.get("address") or ""
+    if cls == "org.omarchy.omafind" and ws.startswith("special:") and addr:
+        subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
+PY
+  fi
 }
 
 cargo_build_fast() {
@@ -129,17 +161,50 @@ cargo_build_fast() {
   (cd "$ROOT_DIR" && (cargo build --release --locked "${extra_args[@]}" || cargo build --release "${extra_args[@]}"))
 }
 
+check_runtime_deps() {
+  local missing_sys=()
+  for bin in pdftotext tesseract slurp grim wl-paste; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+      case "$bin" in
+        pdftotext) missing_sys+=(poppler) ;;
+        tesseract) missing_sys+=(tesseract tesseract-data-eng) ;;
+        slurp) missing_sys+=(slurp) ;;
+        grim) missing_sys+=(grim) ;;
+        wl-paste) missing_sys+=(wl-clipboard) ;;
+      esac
+    fi
+  done
+  if ((${#missing_sys[@]} > 0)); then
+    log "WARN: Optional capture/PDF dependencies missing: ${missing_sys[*]}"
+    log "      Install on Arch/Omarchy: sudo pacman -S ${missing_sys[*]}"
+  fi
+  if ! command -v ollama >/dev/null 2>&1; then
+    log "Note: 'ollama' not found (required only for local private_local AI & semantic vectors)."
+    log "      Install on Arch/Omarchy: sudo pacman -S ollama && sudo systemctl enable --now ollama"
+  fi
+  if ! pgrep -x -u "$USER" 'gnome-keyring-daemon|kwalletd6|kwalletd5|keepassxc' >/dev/null 2>&1 \
+    && ! (command -v busctl >/dev/null 2>&1 && busctl --user list 2>/dev/null | grep -q 'org.freedesktop.secrets'); then
+    log "WARN: No active org.freedesktop.secrets daemon detected (needed for SQLCipher key & credential vault)."
+  fi
+}
+
 cmd_install() {
   local dry_run=false keep_shortcuts=false skip_engine=false with_mcp=false cli_only=false no_whatsapp=false
+  local from_source=false run_setup=""
+  local first_install=false
+  [[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/omafind/config.toml" ]] && first_install=true
 
   for arg in "$@"; do
     case "$arg" in
       --dry-run) dry_run=true ;;
+      --from-source) from_source=true ;;
       --keep-shortcuts) keep_shortcuts=true ;;
       --skip-engine) skip_engine=true ;;
       --cli-only) cli_only=true ;;
       --no-whatsapp) no_whatsapp=true ;;
       --with-mcp) with_mcp=true ;;
+      --setup) run_setup=true ;;
+      --no-setup) run_setup=false ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
@@ -151,14 +216,19 @@ cmd_install() {
     if $dry_run; then printf '[dry-run] %s\n' "$*"; else "$@"; fi
   }
 
+  check_runtime_deps
+
   # 1. Link CLI wrapper into ~/.local/bin (skip if already installed system-wide in /usr/bin)
   if [[ $SCRIPT_PATH != /usr/* ]]; then
     log "Linking omafind CLI -> ~/.local/bin/omafind"
     run mkdir -p "$HOME/.local/bin"
     run ln -sf "$SCRIPT_PATH" "$HOME/.local/bin/omafind"
+    if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+      log "Note: ~/.local/bin is not currently on PATH in this shell; Hyprland bindings invoke full path automatically."
+    fi
   fi
 
-  # 2. Build/install native Rust binaries (`omafind-cli` + `omafind-d`)
+  # 2. Install prebuilt binaries when bundled, or compile native Rust binaries from source
   if ! $skip_engine; then
     local targets=(omafind-cli)
     local cargo_args=(--bin omafind-cli)
@@ -171,7 +241,15 @@ cmd_install() {
       fi
     fi
 
-    if [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+    local have_prebuilt=true
+    for name in "${targets[@]}"; do
+      if [[ ! -x "$ROOT_DIR/bin/$name" ]]; then
+        have_prebuilt=false
+        break
+      fi
+    done
+
+    if ($from_source || ! $have_prebuilt) && [[ -f "$ROOT_DIR/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
       log "Building native Rust binaries (${targets[*]})..."
       if $dry_run; then
         printf '[dry-run] (cd %s && cargo build --release %s)\n' "$ROOT_DIR" "${cargo_args[*]}"
@@ -181,11 +259,15 @@ cmd_install() {
           cargo_build_fast -p omafind-daemon --no-default-features --bin omafind-d
         fi
       fi
+    elif $have_prebuilt; then
+      log "Using bundled prebuilt binaries (${targets[*]}) — pass --from-source to recompile."
     fi
 
     for name in "${targets[@]}"; do
       local src=""
-      if [[ -x "$ROOT_DIR/bin/$name" ]]; then
+      if ($from_source || [[ ! -x "$ROOT_DIR/bin/$name" ]]) && [[ -x "$ROOT_DIR/target/release/$name" ]]; then
+        src="$ROOT_DIR/target/release/$name"
+      elif [[ -x "$ROOT_DIR/bin/$name" ]]; then
         src="$ROOT_DIR/bin/$name"
       elif [[ -x "$ROOT_DIR/target/release/$name" ]]; then
         src="$ROOT_DIR/target/release/$name"
@@ -195,6 +277,11 @@ cmd_install() {
         run install -Dm755 "$src" "$HOME/.local/bin/$name"
       fi
     done
+
+    # Retire any hidden stashed HUD instance so the next Super+Space launches the updated binary.
+    if ! $dry_run; then
+      retire_stashed_hud
+    fi
   fi
 
   # 3. Install and start omafind-d systemd user service
@@ -295,19 +382,76 @@ PY
         hyprctl configerrors || true
       fi
     fi
+  elif ! $keep_shortcuts && [[ -f "$HOME/.config/hypr/hyprland.conf" ]]; then
+    local conf_file="$HOME/.config/hypr/hyprland.conf"
+    local conf_bin="${HOME}/.local/bin/omafind"
+    [[ ! -x $conf_bin && -x /usr/bin/omafind ]] && conf_bin="/usr/bin/omafind"
+    if $dry_run; then
+      printf '[dry-run] update managed omafind rules & bindings in %s\n' "$conf_file"
+    else
+      cp -f "$conf_file" "${conf_file}.bak"
+      python3 - "$conf_file" "$conf_bin" <<'PY'
+import pathlib, sys
+path, bin_path = pathlib.Path(sys.argv[1]), sys.argv[2]
+start_mark, end_mark = "# >>> omafind >>>", "# <<< omafind <<<"
+lines = path.read_text().splitlines()
+out, skip = [], False
+for line in lines:
+    s = line.strip()
+    if s == start_mark:
+        skip = True; continue
+    if skip and s == end_mark:
+        skip = False; continue
+    if not skip:
+        out.append(line)
+while out and out[-1] == "":
+    out.pop()
+block = [
+    "",
+    start_mark,
+    f"bindd = SUPER, SPACE, omafind Unified HUD, exec, {bin_path} hud",
+    f"bindd = SUPER ALT, A, Ask Screen (omafind), exec, {bin_path} ask-screen",
+    "windowrulev2 = float, class:^(org\\.omarchy\\.omafind)$",
+    "windowrulev2 = center, class:^(org\\.omarchy\\.omafind)$",
+    "windowrulev2 = size 1060 680, class:^(org\\.omarchy\\.omafind)$",
+    end_mark,
+]
+path.write_text("\n".join(out + block) + "\n")
+PY
+      if command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null || true
+      fi
+    fi
   fi
 
-  log "Install complete in $((SECONDS - t_start))s. Run 'omafind doctor' to verify or 'omafind' to launch the TUI."
+  log "Install complete in $((SECONDS - t_start))s."
+  if ! $dry_run && cli_resolved="$(find_cli_bin)"; then
+    if [[ $run_setup == true ]]; then
+      "$cli_resolved" setup || true
+      return 0
+    elif [[ -z $run_setup && $first_install == true && -t 0 && -t 1 ]]; then
+      printf '\nRun guided first-time setup wizard now (Ollama, folders, Email, WhatsApp, MCP)? [Y/n]: '
+      local ans=""
+      read -r ans || true
+      if [[ -z $ans || $ans =~ ^[Yy] ]]; then
+        "$cli_resolved" setup || true
+        return 0
+      fi
+    fi
+  fi
+  log "Next: run 'omafind setup' for guided onboarding, 'omafind doctor' to verify, or 'omafind' to launch the TUI."
 }
 
 cmd_update() {
   local cli_only=false
+  local daemon_only=false
   local no_whatsapp=false
   for arg in "$@"; do
     case "$arg" in
       --cli-only) cli_only=true ;;
+      --daemon-only) daemon_only=true ;;
       --no-whatsapp) no_whatsapp=true ;;
-      -h|--help) echo "Usage: omafind update [--cli-only] [--no-whatsapp]"; exit 0 ;;
+      -h|--help) echo "Usage: omafind update [--cli-only|--daemon-only] [--no-whatsapp]"; exit 0 ;;
       *) echo "Unknown option: $arg" >&2; exit 2 ;;
     esac
   done
@@ -318,7 +462,23 @@ cmd_update() {
     if $cli_only; then
       log "Rebuilding omafind-cli (fast CLI + TUI only)..."
       cargo_build_fast --bin omafind-cli
-      install -Dm755 "$ROOT_DIR/target/release/omafind-cli" "$HOME/.local/bin/omafind-cli"
+      if ! cmp -s "$ROOT_DIR/target/release/omafind-cli" "$HOME/.local/bin/omafind-cli" 2>/dev/null; then
+        install -Dm755 "$ROOT_DIR/target/release/omafind-cli" "$HOME/.local/bin/omafind-cli"
+        retire_stashed_hud
+      fi
+    elif $daemon_only; then
+      log "Rebuilding omafind-d (daemon only)..."
+      if $no_whatsapp; then
+        cargo_build_fast -p omafind-daemon --no-default-features --bin omafind-d
+      else
+        cargo_build_fast --bin omafind-d
+      fi
+      if ! cmp -s "$ROOT_DIR/target/release/omafind-d" "$HOME/.local/bin/omafind-d" 2>/dev/null; then
+        install -Dm755 "$ROOT_DIR/target/release/omafind-d" "$HOME/.local/bin/omafind-d"
+      fi
+      if daemon_resolved="$(find_daemon_bin)"; then
+        install_systemd_unit false "$daemon_resolved"
+      fi
     else
       log "Rebuilding omafind-cli + omafind-d (Rust)..."
       if $no_whatsapp; then
@@ -327,11 +487,18 @@ cmd_update() {
       else
         cargo_build_fast --bins
       fi
+      local cli_changed=false
       for name in omafind-cli omafind-d; do
         if [[ -x "$ROOT_DIR/target/release/$name" ]]; then
-          install -Dm755 "$ROOT_DIR/target/release/$name" "$HOME/.local/bin/$name"
+          if ! cmp -s "$ROOT_DIR/target/release/$name" "$HOME/.local/bin/$name" 2>/dev/null; then
+            install -Dm755 "$ROOT_DIR/target/release/$name" "$HOME/.local/bin/$name"
+            [[ $name == omafind-cli ]] && cli_changed=true
+          fi
         fi
       done
+      if $cli_changed; then
+        retire_stashed_hud
+      fi
       if daemon_resolved="$(find_daemon_bin)"; then
         install_systemd_unit false "$daemon_resolved"
       fi
@@ -423,6 +590,32 @@ while out and out[-1] == "":
 p.write_text("\n".join(out) + "\n")
 PY
       log "Removed Hyprland window rules block from $hyprland_file"
+      command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null || true
+    fi
+  fi
+
+  local conf_file="$HOME/.config/hypr/hyprland.conf"
+  if [[ -f $conf_file ]] && grep -Fq -e "# >>> omafind >>>" "$conf_file"; then
+    if $dry_run; then
+      printf '[dry-run] remove managed block from %s\n' "$conf_file"
+    else
+      cp -f "$conf_file" "${conf_file}.bak"
+      python3 - "$conf_file" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+out, skip = [], False
+for l in p.read_text().splitlines():
+    if l.strip() == "# >>> omafind >>>":
+        skip = True; continue
+    if skip and l.strip() == "# <<< omafind <<<":
+        skip = False; continue
+    if not skip:
+        out.append(l)
+while out and out[-1] == "":
+    out.pop()
+p.write_text("\n".join(out) + "\n")
+PY
+      log "Removed managed omafind block from $conf_file"
       command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null || true
     fi
   fi

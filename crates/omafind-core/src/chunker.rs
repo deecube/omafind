@@ -11,7 +11,11 @@ pub struct ChunkInput {
 /// Splits `content` into overlapping UTF-8 chunks bounded near `chunk_chars`,
 /// preserving 1-based `start_line` and `end_line` spans for citations.
 pub fn chunk_text(content: &str, chunk_chars: usize, overlap_chars: usize) -> Vec<ChunkInput> {
-    let normalized = content.replace("\r\n", "\n");
+    let normalized: std::borrow::Cow<'_, str> = if content.contains("\r\n") {
+        std::borrow::Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
     if normalized.trim().is_empty() {
         return Vec::new();
     }

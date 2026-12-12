@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 globset.workspace = true
+image.workspace = true
 libc.workspace = true
 rand.workspace = true
 reqwest.workspace = true

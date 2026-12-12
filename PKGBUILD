@@ -6,7 +6,7 @@ pkgdesc="Privacy-first personal knowledge engine, native Rust TUI/CLI, and MCP s
 arch=('x86_64')
 url="https://github.com/deecube/omafind"
 license=('MIT')
-depends=('poppler' 'slurp' 'grim' 'tesseract' 'wl-clipboard')
+depends=('poppler' 'slurp' 'grim' 'tesseract' 'tesseract-data-eng' 'wl-clipboard' 'libsecret')
 optdepends=(
   'ollama: Local private_local AI synthesis and dense vector embeddings'
   'python: Only required for Hyprland bindings merge during omafind install'
@@ -35,6 +35,8 @@ package() {
   install -Dm755 install.sh "$pkgdir/usr/share/omafind/install.sh"
   install -Dm755 uninstall.sh "$pkgdir/usr/share/omafind/uninstall.sh"
   install -Dm644 integration/systemd/omafind-d.service "$pkgdir/usr/share/omafind/integration/systemd/omafind-d.service"
+  install -Dm644 integration/systemd/omafind-d.service "$pkgdir/usr/lib/systemd/user/omafind-d.service"
+  sed -i 's|%h/.local/bin/omafind-d|/usr/bin/omafind-d|g' "$pkgdir/usr/lib/systemd/user/omafind-d.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
   install -d "$pkgdir/usr/bin"

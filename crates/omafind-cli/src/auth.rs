@@ -139,7 +139,7 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
     }
 }
 
-async fn add_ai(
+pub async fn add_ai(
     provider: Option<AiProviderArg>,
     model: Option<String>,
     base_url: Option<String>,

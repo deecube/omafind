@@ -5,6 +5,8 @@ use super::IndexDb;
 use crate::util::unix_secs;
 use rusqlite::{params, OptionalExtension};
 
+pub const REMOTE_ASK_RESET_KV_KEY: &str = "remote_ask_reset_at";
+
 impl IndexDb {
     pub fn get_sync_state(&self, folder_key: &str) -> Result<Option<(u32, u32)>, String> {
         self.conn
@@ -105,6 +107,120 @@ impl IndexDb {
     pub fn clear_chat_threads(&self) -> Result<usize, String> {
         self.conn
             .execute("DELETE FROM chat_threads", [])
+            .map_err(|e| e.to_string())
+    }
+
+    /// Lists WhatsApp-originated `/ask` chat threads (`id LIKE 'wa-%'`), newest first.
+    pub fn list_wa_chat_threads(&self, limit: usize) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT payload_json FROM chat_threads
+                 WHERE id LIKE 'wa-%'
+                 ORDER BY updated_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Resolves a `chat_threads` JSON payload by exact ID (`wa-9f3c12a0`, `chat-1700...`) or
+    /// unambiguous `>= 4` character prefix (`9f3c12a0`, `wa-9f3c`).
+    pub fn resolve_chat_thread_json(&self, id_or_prefix: &str) -> Result<String, String> {
+        let raw = id_or_prefix.trim().trim_matches('`').to_ascii_lowercase();
+        if raw.len() < 4 {
+            return Err(
+                "Chat session prefix must be at least 4 characters (see `/ask sessions`).".into(),
+            );
+        }
+        for exact_cand in [
+            raw.clone(),
+            format!("wa-{raw}"),
+            format!("chat-{raw}"),
+        ] {
+            if let Some(payload) = self
+                .conn
+                .query_row(
+                    "SELECT payload_json FROM chat_threads WHERE LOWER(id) = ?1",
+                    params![exact_cand],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(payload);
+            }
+        }
+
+        let escaped = escape_like(&raw);
+        let p_direct = format!("{escaped}%");
+        let p_wa = format!("wa-{escaped}%");
+        let p_chat = format!("chat-{escaped}%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, payload_json FROM chat_threads
+                 WHERE LOWER(id) LIKE ?1 ESCAPE '\\'
+                    OR LOWER(id) LIKE ?2 ESCAPE '\\'
+                    OR LOWER(id) LIKE ?3 ESCAPE '\\'
+                 ORDER BY updated_at DESC
+                 LIMIT 3",
+            )
+            .map_err(|e| e.to_string())?;
+        let matches: Vec<(String, String)> = stmt
+            .query_map(params![p_direct, p_wa, p_chat], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        match matches.len() {
+            0 => Err(format!(
+                "No saved `/ask` session matching `{raw}` (run `/ask sessions` to list)."
+            )),
+            1 => Ok(matches.into_iter().next().expect("len == 1").1),
+            _ => {
+                let ids: Vec<String> = matches.into_iter().map(|(id, _)| id).collect();
+                Err(format!(
+                    "Session prefix `{raw}` is ambiguous ({}). Specify more characters.",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// Returns the most recently updated WhatsApp `/ask` session (`id LIKE 'wa-%'`) if it was
+    /// active after any `/new` reset and within `max_idle_secs` (note: `chat_threads.updated_at`
+    /// is stored in Unix milliseconds).
+    pub fn latest_continuable_wa_chat_thread(
+        &self,
+        max_idle_secs: i64,
+    ) -> Result<Option<String>, String> {
+        let reset_secs: i64 = self
+            .get_kv(REMOTE_ASK_RESET_KV_KEY)?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let now_secs = unix_secs();
+        let min_secs = reset_secs.max(now_secs.saturating_sub(max_idle_secs.max(60)));
+        let min_ms = min_secs.saturating_mul(1000);
+        self.conn
+            .query_row(
+                "SELECT payload_json FROM chat_threads
+                 WHERE id LIKE 'wa-%'
+                   AND (
+                       (updated_at > 10000000000 AND updated_at > ?1)
+                       OR (updated_at <= 10000000000 AND updated_at > ?2)
+                   )
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                params![min_ms, min_secs],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
             .map_err(|e| e.to_string())
     }
 }

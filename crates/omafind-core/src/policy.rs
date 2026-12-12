@@ -37,18 +37,56 @@ impl Sensitivity {
 /// Hard-blocked sensitive directories & credential artifacts that must NEVER be
 /// indexed, read via MCP, or attached to outgoing emails regardless of config overrides.
 pub fn is_hard_excluded_path(path: &Path) -> bool {
+    let mut prev_comp: Option<String> = None;
     for comp in path.components() {
         if let Component::Normal(os_name) = comp {
             let s = os_name.to_string_lossy();
+            let lower = s.to_ascii_lowercase();
             if matches!(
-                s.as_ref(),
-                ".ssh" | ".gnupg" | ".aws" | ".git" | "node_modules" | ".venv" | "1password" | "bitwarden"
+                lower.as_str(),
+                ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".kube"
+                    | ".docker"
+                    | ".git"
+                    | "node_modules"
+                    | ".venv"
+                    | ".run"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+                    | "1password"
+                    | "bitwarden"
+                    | "omafind"
             ) {
                 return true;
             }
-            if s == ".env" || s.starts_with(".env.") {
+            if lower == ".env"
+                || lower.starts_with(".env.")
+                || matches!(
+                    lower.as_str(),
+                    ".netrc"
+                        | ".npmrc"
+                        | ".pypirc"
+                        | ".bash_history"
+                        | ".zsh_history"
+                        | ".python_history"
+                        | ".psql_history"
+                        | ".sqlite_history"
+                )
+            {
                 return true;
             }
+            if let Some(ref prev) = prev_comp {
+                if (prev == "gh" && lower == "hosts.yml")
+                    || (prev == ".cargo" && lower.starts_with("credentials"))
+                {
+                    return true;
+                }
+            }
+            prev_comp = Some(lower);
         }
     }
 
@@ -61,6 +99,7 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
             || lower == "id_rsa"
             || lower == "id_ed25519"
             || lower.contains("credentials.json")
+            || lower.contains("credentials.toml")
         {
             return true;
         }
@@ -110,14 +149,29 @@ impl PolicyMatcher {
         is_hard_excluded_path(path) || self.excludes.is_match(path)
     }
 
+    pub fn is_within_roots(&self, path: &Path) -> bool {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.is_canon_within_roots(&canon)
+    }
+
+    pub fn is_canon_within_roots(&self, canon: &Path) -> bool {
+        self.roots.iter().any(|(root, _)| canon.starts_with(root))
+    }
+
     pub fn sensitivity_for_path(&self, path: &Path) -> Sensitivity {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.sensitivity_for_canon(&canon)
+    }
+
+    pub fn sensitivity_for_canon(&self, canon: &Path) -> Sensitivity {
         for (root, sens) in &self.roots {
             if canon.starts_with(root) {
                 return *sens;
             }
         }
-        self.default_sensitivity
+        // Files outside configured roots are never implicitly exposed to cloud tools/MCP.
+        let _ = self.default_sensitivity;
+        Sensitivity::PrivateLocal
     }
 
     pub fn resolved_roots(&self) -> &[(PathBuf, Sensitivity)] {
@@ -152,6 +206,12 @@ pub fn validate_attachment_paths(
                 canon.display()
             ));
         }
+        if !policy.is_canon_within_roots(&canon) {
+            return Err(format!(
+                "Security block: '{}' is outside configured omafind roots and cannot be attached.",
+                canon.display()
+            ));
+        }
         let meta = fs::metadata(&canon).map_err(|e| format!("Attachment stat failed: {e}"))?;
         if max_bytes > 0 && meta.len() > max_bytes {
             return Err(format!(
@@ -175,6 +235,9 @@ mod tests {
         assert!(is_hard_excluded_path(Path::new("/home/user/.ssh/id_ed25519")));
         assert!(is_hard_excluded_path(Path::new("/home/user/proj/.env.local")));
         assert!(is_hard_excluded_path(Path::new("/home/user/cert.pem")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/.cargo/credentials.toml")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/.config/gh/hosts.yml")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/.config/omafind/config.toml")));
         assert!(!is_hard_excluded_path(Path::new(
             "/home/user/Documents/notes.md"
         )));
@@ -201,6 +264,11 @@ mod tests {
         assert_eq!(
             matcher.sensitivity_for_path(Path::new("/tmp/docs/readme.md")),
             Sensitivity::Workspace
+        );
+        // Paths outside configured roots default to PrivateLocal so cloud tools cannot read them.
+        assert_eq!(
+            matcher.sensitivity_for_path(Path::new("/etc/hosts")),
+            Sensitivity::PrivateLocal
         );
     }
 }

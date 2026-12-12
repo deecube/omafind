@@ -1,6 +1,9 @@
 //! `omafind-d`: Tokio Unix-socket knowledge daemon supervisor.
 
+pub mod agy_planner;
 pub mod approvals;
+pub mod cli;
+pub mod command_centre;
 mod embedder;
 pub mod indexer;
 mod ipc;
@@ -12,8 +15,11 @@ pub use approvals::{APPROVAL_WAIT_SECS, DRAFT_TTL_SECS};
 pub use indexer::{full_scan, full_scan_with_options};
 pub use state::DaemonState;
 
+use crate::command_centre::CommandCentre;
 use omafind_connectors::email::idle::run_email_idle_listener;
-use omafind_connectors::whatsapp::run_whatsapp_listener;
+use omafind_connectors::whatsapp::{
+    run_whatsapp_listener, SelfCommandCallback, WhatsAppListenerOptions,
+};
 use omafind_connectors::ChangeCallback;
 use omafind_core::config::OmafindConfig;
 use omafind_core::db::IndexDb;
@@ -32,6 +38,29 @@ pub async fn run_daemon(
     db_file: PathBuf,
     sock_file: PathBuf,
 ) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    if let Some(parent) = db_file.parent() {
+        ensure_secure_dir(parent).map_err(|e| e.to_string())?;
+    }
+    let lock_path = db_file.with_extension("db.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed opening daemon lockfile {}: {e}", lock_path.display()))?;
+    let lock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if lock_rc != 0 {
+        return Err(format!(
+            "Another omafind-d instance is already running (lock held on {}).",
+            lock_path.display()
+        ));
+    }
+    let _daemon_lock_guard = lock_file;
+
     let (mut db, db_reader) = IndexDb::open_pair(&db_file)?;
     if let Err(e) = db.ensure_contact_identities_populated() {
         eprintln!("[omafind-d] contact graph init warning: {e}");
@@ -56,11 +85,31 @@ pub async fn run_daemon(
         .map_err(|e| format!("Failed binding {}: {e}", sock_file.display()))?;
     let _ = fs::set_permissions(&sock_file, fs::Permissions::from_mode(0o600));
 
-    let init_state = Arc::clone(&state);
-    let init_handle = tokio::task::spawn_blocking(move || {
-        if let Err(e) = full_scan(&init_state) {
-            eprintln!("[omafind-d] initial scan warning: {e}");
+    // Pre-warm `IndexStats`, recent chat threads, and `OllamaHealth` caches immediately in
+    // background so the very first client launch returns in <1ms without SQLCipher table scans.
+    state.spawn_stats_refresh_if_needed();
+    state.spawn_ai_cred_flags_refresh();
+    let warm_threads_state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        if let Ok(db) = warm_threads_state.db_reader.lock() {
+            if let Ok(rows) = db.list_chat_threads(10) {
+                warm_threads_state.store_recent_threads(&rows);
+            }
         }
+    });
+    let warm_ollama_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = embedder::ollama_health(&warm_ollama_state).await;
+    });
+
+    let init_state = Arc::clone(&state);
+    let init_handle = tokio::task::spawn_blocking(move || match full_scan(&init_state) {
+        Ok(summary) => {
+            if summary.indexed > 0 || summary.removed > 0 {
+                init_state.notify_update("files");
+            }
+        }
+        Err(e) => eprintln!("[omafind-d] initial scan warning: {e}"),
     });
 
     let make_cb = |st: &Arc<DaemonState>| -> ChangeCallback {
@@ -84,15 +133,43 @@ pub async fn run_daemon(
     let (emb_tx, emb_rx) = oneshot::channel::<()>();
     let emb_handle = embedder::spawn_background_embedder(Arc::clone(&state), emb_rx);
 
+    // Asynchronously pre-warm the zero-PII fast `agy` planner session in the background
+    // so the user's first planned query pays 0ms cold-start latency.
+    {
+        let warm_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            warm_state
+                .agy_planner
+                .prewarm_if_enabled(&warm_state.config.planner)
+                .await;
+        });
+    }
+
     let (wa_tx, wa_rx) = oneshot::channel::<()>();
     let wa_handle = state.config.connectors.whatsapp.enabled.then(|| {
         let wa_cfg = state.config.connectors.whatsapp.clone();
         let wa_vault = state.vault.clone();
         let wa_db = whatsapp_db_path();
         let db_arc = Arc::clone(&state.db);
+        let wa_sender = state.wa_sender.clone();
         let cb = make_cb(&state);
+        let cmd_state = Arc::clone(&state);
+        let cmd_cb: SelfCommandCallback = Arc::new(move |env| {
+            CommandCentre::ingest_envelope(&cmd_state, env);
+        });
         tokio::spawn(async move {
-            run_whatsapp_listener(wa_cfg, wa_vault, wa_db, db_arc, wa_rx, Some(cb)).await;
+            run_whatsapp_listener(WhatsAppListenerOptions {
+                cfg: wa_cfg,
+                vault: wa_vault,
+                wa_db_path: wa_db,
+                db: db_arc,
+                wa_sender,
+                shutdown_rx: wa_rx,
+                on_change: Some(cb),
+                on_self_command: Some(cmd_cb),
+            })
+            .await;
         })
     });
 
@@ -101,6 +178,8 @@ pub async fn run_daemon(
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
+    let mut idle_reaper = tokio::time::interval(Duration::from_secs(120));
+    idle_reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -115,11 +194,15 @@ pub async fn run_daemon(
                     Err(e) => eprintln!("[omafind-d] accept error: {e}"),
                 }
             }
+            _ = idle_reaper.tick() => {
+                state.agy_planner.reap_if_idle(state.config.planner.idle_ttl_secs).await;
+            }
             _ = tokio::signal::ctrl_c() => break,
             _ = sigterm.recv() => break,
         }
     }
 
+    state.agy_planner.shutdown().await;
     let _ = email_tx.send(());
     let _ = emb_tx.send(());
     let _ = wa_tx.send(());

@@ -35,7 +35,9 @@ pub async fn pair_whatsapp_interactive(
             names: Arc::new(RwLock::new(WaNameCache::default())),
             ingested_count: Arc::clone(&ingested_count),
             activity: Arc::clone(&activity),
+            wa_sender: super::WaSender::new(),
             on_change: None,
+            on_self_command: None,
         })
     });
 
@@ -60,7 +62,7 @@ pub async fn pair_whatsapp_interactive(
         .on_connected(move |_client| {
             let sig = Arc::clone(&connected_sig);
             async move {
-                sig.notify_waiters();
+                sig.notify_one();
             }
         });
 
