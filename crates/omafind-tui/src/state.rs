@@ -395,6 +395,10 @@ pub struct PreviewRenderCache {
     pub preview_slots: Vec<ChatImageSlot>,
     pub preview_slot_ys: Vec<usize>,
     pub wrapped_total: usize,
+    pub dock_rows: u16,
+    pub dock_slot: Option<ChatImageSlot>,
+    pub dock_halfblock_lines: Vec<ratatui::text::Line<'static>>,
+    pub dock_caption: Option<String>,
 }
 
 /// Cached rendered lines + native graphics slots for a completed `ChatTurn`.
