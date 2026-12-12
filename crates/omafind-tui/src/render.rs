@@ -2853,10 +2853,20 @@ fn draw_slash_drawer(
     );
 }
 
-/// Sculpted inset prompt bar: aligned cleanly to the 3-cell horizontal grid with inset
-/// top/bottom hairlines and an elevated input strip.
+/// Elevated 3-row recessed input card aligned to the 3-cell horizontal grid,
+/// featuring a full-height state-colored left rail (`▎`) and uniform surface padding.
 fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let t = &app.theme;
+    let inset_x: u16 = 3;
+    if area.width <= inset_x * 2 + 12 || area.height < 3 {
+        return;
+    }
+    let inner_box = Rect {
+        x: area.x.saturating_add(inset_x),
+        y: area.y,
+        width: area.width.saturating_sub(inset_x * 2),
+        height: area.height,
+    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -2864,62 +2874,81 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-        .split(area);
+        .split(inner_box);
 
-    let top_color = if !app.query.is_empty() {
+    let is_slash = app.query.trim_start().starts_with('/');
+    let is_streaming = app.turns.iter().any(|turn| turn.streaming);
+    let rail_color = if app.screen_context_text.is_some() {
+        t.magenta
+    } else if is_slash {
+        t.cyan
+    } else if !app.query.is_empty() || is_streaming {
         t.accent
     } else {
-        t.border_muted
+        ThemePalette::lerp(t.border_muted, t.accent, 0.35)
     };
-    draw_inset_hairline(frame, rows[0], top_color, 3);
+    let surface_bg = t.bg_surface;
 
-    let right_hint = match app.mode {
-        UiMode::Chat if app.is_live_recall_open() => " ↑↓ browse · Esc fold ".to_string(),
-        UiMode::Chat if app.is_live_recall_peek() => " Enter ask ".to_string(),
-        UiMode::Chat if !app.chat_auto_scroll && app.chat_max_scroll > 0 => {
-            format!(" ↑ {}/{} · PgDn bottom ", app.chat_scroll, app.chat_max_scroll)
-        }
-        UiMode::Chat if !app.turns.is_empty() => format!(
-            " {} turn{} ",
-            app.turns.len(),
-            if app.turns.len() == 1 { "" } else { "s" }
+    let pad_row = Line::from(vec![Span::styled(
+        "▎",
+        Style::default().fg(rail_color).bg(surface_bg),
+    )]);
+    frame.render_widget(
+        Paragraph::new(pad_row.clone()).style(Style::default().bg(surface_bg)),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(pad_row).style(Style::default().bg(surface_bg)),
+        rows[2],
+    );
+
+    let (hint_dot, right_hint) = match app.mode {
+        UiMode::Chat if app.is_live_recall_open() => (None, "↑↓ browse · Esc fold  ".to_string()),
+        UiMode::Chat if app.is_live_recall_peek() => (None, "Enter ask  ".to_string()),
+        UiMode::Chat if !app.chat_auto_scroll && app.chat_max_scroll > 0 => (
+            None,
+            format!("↑ {}/{} · PgDn bottom  ", app.chat_scroll, app.chat_max_scroll),
         ),
-        UiMode::Chat => String::new(),
+        UiMode::Chat if !app.turns.is_empty() => (
+            None,
+            format!(
+                "{} turn{}  ",
+                app.turns.len(),
+                if app.turns.len() == 1 { "" } else { "s" }
+            ),
+        ),
+        UiMode::Chat => (None, String::new()),
         UiMode::Search => match app.last_search_ms {
-            Some(ms) => format!(" {} hits · {ms}ms ", app.items.len()),
-            None => format!(" {} hits ", app.items.len()),
+            Some(ms) => (None, format!("{} hits · {ms}ms  ", app.items.len())),
+            None => (None, format!("{} hits  ", app.items.len())),
         },
         UiMode::History => {
             let n = app.filtered_history_threads().len();
-            format!(" {n} chat{} ", if n == 1 { "" } else { "s" })
+            (None, format!("{n} chat{}  ", if n == 1 { "" } else { "s" }))
         }
         UiMode::Audit => {
             let n = app.filtered_audit_entries().len();
-            format!(" ● live · {n} event{} ", if n == 1 { "" } else { "s" })
+            (Some(t.green), format!("live · {n} event{}  ", if n == 1 { "" } else { "s" }))
         }
         UiMode::Contacts => {
             let n = app.filtered_contacts().len();
-            format!(" {n} contact{} ", if n == 1 { "" } else { "s" })
+            (None, format!("{n} contact{}  ", if n == 1 { "" } else { "s" }))
         }
         UiMode::Protocols => {
             let n = app.filtered_protocols().len();
-            format!(" {n} recipe{} ", if n == 1 { "" } else { "s" })
+            (None, format!("{n} recipe{}  ", if n == 1 { "" } else { "s" }))
         }
     };
-    let inset_w: u16 = 3;
-    let inner_bar = Rect {
-        x: rows[1].x.saturating_add(inset_w),
-        y: rows[1].y,
-        width: rows[1].width.saturating_sub(inset_w * 2),
-        height: 1,
-    };
-    let hint_w = (right_hint.chars().count() as u16).min(inner_bar.width / 3);
+
+    let hint_total_chars = right_hint.chars().count() + usize::from(hint_dot.is_some()) * 2;
+    let hint_w = (hint_total_chars as u16).min(rows[1].width / 3);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(12), Constraint::Length(hint_w)])
-        .split(inner_bar);
+        .split(rows[1]);
 
-    let inner_width = cols[0].width.saturating_sub(4) as usize;
+    // Prefix `"▎  ❯ "` uses 5 terminal cells (`▎` + 2 spaces + `❯` + 1 space); reserve 1 gap col on right.
+    let inner_width = cols[0].width.saturating_sub(6) as usize;
     let cursor_byte = app.query_byte_idx(app.cursor_pos);
     let prefix_before_cursor = &app.query[..cursor_byte];
     let cursor_col_total = Span::raw(prefix_before_cursor).width();
@@ -2964,43 +2993,64 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         UiMode::Protocols => "Filter recipes — or type a name + Ctrl+N to create…",
     };
 
-    let input_line = if app.query.is_empty() {
-        Line::from(vec![
-            Span::styled(
-                " ❯ ",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                truncate_line(placeholder, inner_width.max(12)),
-                Style::default().fg(t.fg_dim),
-            ),
-        ])
+    let lead_glyph = if scroll_byte > 0 { "‹" } else { "❯" };
+    let prompt_glyph_color = if scroll_byte > 0 { t.cyan } else { rail_color };
+    let mut input_spans = vec![
+        Span::styled(
+            "▎  ",
+            Style::default()
+                .fg(rail_color)
+                .bg(surface_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{lead_glyph} "),
+            Style::default()
+                .fg(prompt_glyph_color)
+                .bg(surface_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if app.query.is_empty() {
+        input_spans.push(Span::styled(
+            truncate_line(placeholder, inner_width.max(12)),
+            Style::default().fg(t.fg_dim).bg(surface_bg),
+        ));
     } else {
-        Line::from(vec![
-            Span::styled(
-                " ❯ ",
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(visible_query, Style::default().fg(t.fg_bright)),
-        ])
-    };
+        input_spans.push(Span::styled(
+            visible_query,
+            Style::default().fg(t.fg_bright).bg(surface_bg),
+        ));
+    }
 
     frame.render_widget(
-        Paragraph::new(input_line).style(Style::default().bg(t.bg_surface)),
+        Paragraph::new(Line::from(input_spans)).style(Style::default().bg(surface_bg)),
         cols[0],
     );
+
+    let mut hint_spans = Vec::new();
+    if let Some(dot_col) = hint_dot {
+        hint_spans.push(Span::styled(
+            "● ",
+            Style::default().fg(dot_col).bg(surface_bg),
+        ));
+    }
+    if !right_hint.is_empty() {
+        hint_spans.push(Span::styled(
+            right_hint,
+            Style::default().fg(t.fg_dim).bg(surface_bg),
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(Line::styled(right_hint, Style::default().fg(t.fg_dim)))
+        Paragraph::new(Line::from(hint_spans))
             .right_aligned()
-            .style(Style::default().bg(t.bg_surface)),
+            .style(Style::default().bg(surface_bg)),
         cols[1],
     );
 
-    draw_inset_hairline(frame, rows[2], t.border_muted, 3);
-
-    if !app.show_observability && cols[0].width >= 4 {
+    if !app.show_observability && cols[0].width >= 6 {
         let rel_cursor = cursor_col_total.saturating_sub(scroll_cols) as u16;
-        let x = (cols[0].x + 3 + rel_cursor).min(cols[0].x + cols[0].width.saturating_sub(1));
+        let x = (cols[0].x + 5 + rel_cursor).min(cols[0].x + cols[0].width.saturating_sub(1));
         let y = cols[0].y;
         frame.set_cursor_position((x, y));
     }
@@ -7230,5 +7280,20 @@ dest = "~/Documents/KIRAN/"
         assert!(obs_dump.contains("Observability & Health"));
         assert!(obs_dump.contains("██████████"));
         assert!(obs_dump.contains("100%"));
+
+        // 11. Prompt card renders full-height 3-row left rail on recessed surface with exact cursor alignment.
+        let mut p_app = AppState::new(TuiLaunchOptions::default());
+        p_app.mode = UiMode::Chat;
+        p_app.query = "/ask".into();
+        p_app.cursor_pos = 4;
+        term.draw(|f| draw_ui(f, &mut p_app)).unwrap();
+        let p_buf = term.backend().buffer();
+        let py = p_app.last_layout.prompt.y;
+        for row_y in py..py + 3 {
+            assert_eq!(p_buf[(3, row_y)].symbol(), "▎");
+            assert_eq!(p_buf[(3, row_y)].fg, p_app.theme.cyan);
+        }
+        assert_eq!(p_buf[(6, py + 1)].symbol(), "❯");
+        assert_eq!(p_buf[(8, py + 1)].symbol(), "/");
     }
 }
