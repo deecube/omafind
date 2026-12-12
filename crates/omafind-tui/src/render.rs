@@ -676,22 +676,49 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         .scroll((scroll_y, 0));
     frame.render_widget(para, area);
 
-    // Overlay crisp composited native Sixel/Kitty gallery strips into visible slots (with
-    // multiple-of-6 proportional vertical crop when partially scrolled so nothing clips or bleeds).
+    render_scroll_safe_sixel_slots(
+        frame,
+        app,
+        area,
+        pad_x,
+        1,
+        scroll_y,
+        visible_height,
+        slot_wrapped_ys,
+        abs_image_slots,
+        use_sixel,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scroll_safe_sixel_slots(
+    frame: &mut Frame<'_>,
+    app: &mut AppState,
+    area: Rect,
+    pad_x: u16,
+    pad_top: u16,
+    scroll_y: u16,
+    visible_height: usize,
+    slot_wrapped_ys: Vec<usize>,
+    slots: Vec<crate::state::ChatImageSlot>,
+    use_sixel: bool,
+) {
+    // Overlay crisp composited native Sixel/Kitty images into visible slots (with multiple-of-6
+    // proportional vertical crop when partially scrolled so nothing clips or bleeds).
     let mut frame_sixel_sig: u64 = 0;
-    if use_sixel && !abs_image_slots.is_empty() {
+    if use_sixel && !slots.is_empty() {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let view_top = scroll_y as usize;
         let view_bot = view_top + visible_height;
         let inner_x = area.x.saturating_add(pad_x);
-        let inner_y = area.y.saturating_add(1);
+        let inner_y = area.y.saturating_add(pad_top);
 
         if app.chat_image_protocols.len() > 24 {
             app.chat_image_protocols.clear();
         }
 
-        for (slot, slot_top) in abs_image_slots.into_iter().zip(slot_wrapped_ys) {
+        for (slot, slot_top) in slots.into_iter().zip(slot_wrapped_ys) {
             let slot_bot = slot_top + slot.slot_rows as usize;
             let vis_top = slot_top.max(view_top);
             let vis_bot = slot_bot.min(view_bot);
@@ -5918,7 +5945,23 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
             };
             let (clean_title, _) = clean_sender_parts(raw_title);
             let (sender_name, _) = clean_sender_parts(&msg.sender);
-            let excerpt = clean_preview_excerpt(&msg.snippet);
+            let excerpt = if msg.connector == "whatsapp" {
+                let urls = crate::link_preview::extract_public_https_urls(&msg.snippet);
+                if let Some(first_url) = urls.first().filter(|u| msg.snippet.trim() == u.as_str())
+                {
+                    if let Some((dom, maybe_t)) =
+                        crate::link_preview::load_cached_link_meta(first_url)
+                    {
+                        maybe_t.unwrap_or(dom)
+                    } else {
+                        crate::link_preview::clean_display_url(first_url)
+                    }
+                } else {
+                    clean_preview_excerpt(&msg.snippet)
+                }
+            } else {
+                clean_preview_excerpt(&msg.snippet)
+            };
             let mut sub = Vec::new();
             if !sender_name.is_empty() && !sender_name.eq_ignore_ascii_case(&clean_title) {
                 sub.push((sender_name, t.fg));
@@ -5990,6 +6033,10 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
     };
 
     let inner_width = body_area.width.saturating_sub(pad_x * 2).max(16) as usize;
+    let use_sixel =
+        app.image_picker.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks;
+    let font_size = app.image_picker.font_size();
+    let mut preview_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
     let mut header_kind = "INSPECTOR";
     let mut header_detail = String::new();
 
@@ -6269,8 +6316,12 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                     Span::styled(
                         sender_name,
                         Style::default()
-                            .fg(if is_latest { t.fg_bright } else { accent })
-                            .add_modifier(Modifier::BOLD),
+                            .fg(if is_latest { t.fg_bright } else { t.fg })
+                            .add_modifier(if is_latest {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                     ),
                 ];
                 if let Some(addr) = sender_addr {
@@ -6287,85 +6338,147 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                 }
                 out.push(Line::from(hdr));
 
-                for bl in m.body_text.lines() {
-                    let trimmed = bl.trim_end();
-                    if trimmed.is_empty() {
-                        out.push(Line::from(vec![Span::styled(
-                            "▎",
-                            Style::default().fg(rail_col),
-                        )]));
-                    } else {
-                        out.push(Line::from(vec![
-                            Span::styled("▎ ", Style::default().fg(rail_col)),
-                            Span::styled(trimmed.to_string(), Style::default().fg(t.fg)),
-                        ]));
-                    }
-                }
-                let mut rendered_msg_image = false;
-                for att in &m.attachments {
-                    if let Some((_, loaded)) = images.iter().find(|(p, _)| p == att) {
-                        rendered_msg_image = true;
-                        let fname = std::path::Path::new(att)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image");
-                        let detail = format!(
-                            "{}×{} · {}",
-                            loaded.orig_width,
-                            loaded.orig_height,
-                            crate::img_render::format_human_bytes(loaded.size_bytes)
-                        );
-                        let card_lines = crate::img_render::render_inline_halfblock_card(
-                            &loaded.image,
-                            fname,
-                            &detail,
-                            inner_width.saturating_sub(2),
-                            14,
-                            &t,
-                        );
-                        for cl in card_lines {
-                            let mut spans = vec![Span::styled("▎ ", Style::default().fg(rail_col))];
-                            spans.extend(cl.spans);
-                            out.push(Line::from(spans));
+                let loaded_msg_imgs: Vec<(&str, &crate::img_render::LoadedImage)> = m
+                    .attachments
+                    .iter()
+                    .filter_map(|att| {
+                        images
+                            .iter()
+                            .find(|(p, _)| p == att)
+                            .map(|(p, l)| (p.as_str(), l))
+                    })
+                    .collect();
+                let rendered_msg_image = !loaded_msg_imgs.is_empty();
+                let trimmed_body = m.body_text.trim();
+                let urls = if is_wa && !rendered_msg_image {
+                    crate::link_preview::extract_public_https_urls(&m.body_text)
+                } else {
+                    Vec::new()
+                };
+                let pure_resolved_url = urls.len() == 1
+                    && trimmed_body == urls[0]
+                    && link_thumbs.iter().any(|lt| lt.url == urls[0]);
+
+                let hide_raw_placeholder =
+                    rendered_msg_image && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]");
+                if !hide_raw_placeholder && !pure_resolved_url {
+                    for bl in m.body_text.lines() {
+                        let trimmed = bl.trim_end();
+                        if trimmed.is_empty() {
+                            out.push(Line::from(vec![Span::styled(
+                                "▎",
+                                Style::default().fg(rail_col),
+                            )]));
+                        } else {
+                            out.push(Line::from(vec![
+                                Span::styled("▎ ", Style::default().fg(rail_col)),
+                                Span::styled(trimmed.to_string(), Style::default().fg(t.fg)),
+                            ]));
                         }
                     }
                 }
-                let trimmed_body = m.body_text.trim();
-                if is_wa && !rendered_msg_image {
-                    for url in crate::link_preview::extract_public_https_urls(&m.body_text) {
-                        if let Some(lt) = link_thumbs.iter().find(|t| t.url == url) {
-                            if let Some(ref loaded) = lt.loaded {
-                                let cap = lt
-                                    .title
-                                    .as_deref()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or(&lt.domain);
-                                let detail = format!(
-                                    "{} · {}×{}",
-                                    lt.domain, loaded.orig_width, loaded.orig_height
-                                );
-                                let card_lines = crate::img_render::render_inline_halfblock_card(
-                                    &loaded.image,
-                                    cap,
-                                    &detail,
-                                    inner_width.saturating_sub(2),
-                                    11,
-                                    &t,
-                                );
-                                for cl in card_lines {
-                                    let mut spans =
-                                        vec![Span::styled("▎ ", Style::default().fg(rail_col))];
-                                    spans.extend(cl.spans);
-                                    out.push(Line::from(spans));
+
+                if rendered_msg_image {
+                    for (att_path, loaded) in loaded_msg_imgs {
+                        let fname = std::path::Path::new(att_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if !fname.is_empty() && !fname.starts_with("whatsapp_") {
+                            out.push(Line::from(vec![
+                                Span::styled("▎ ", Style::default().fg(rail_col)),
+                                Span::styled(fname.to_string(), Style::default().fg(t.fg_dim)),
+                            ]));
+                        }
+                        if use_sixel {
+                            if let Some(gallery) = crate::img_render::compose_gallery_strip(
+                                &[loaded],
+                                inner_width.saturating_sub(2),
+                                13,
+                                font_size,
+                                &t,
+                            ) {
+                                let rel_line_idx = out.len();
+                                for _ in 0..gallery.rows {
+                                    out.push(Line::from(vec![Span::styled(
+                                        "▎ ",
+                                        Style::default().fg(rail_col),
+                                    )]));
                                 }
-                            } else if let Some(ref page_title) = lt.title {
+                                preview_slots.push(crate::state::ChatImageSlot {
+                                    cache_key: format!("th:{}:{}", m.id, att_path),
+                                    image: gallery.image,
+                                    rel_line_idx,
+                                    col_offset: 2,
+                                    slot_cols: gallery.cols,
+                                    slot_rows: gallery.rows,
+                                });
+                            }
+                        } else {
+                            out.extend(crate::img_render::render_inline_halfblock_rows(
+                                &loaded.image,
+                                rail_col,
+                                inner_width.saturating_sub(2),
+                                13,
+                                bg,
+                            ));
+                        }
+                    }
+                } else if is_wa {
+                    for url in &urls {
+                        if let Some(lt) = link_thumbs.iter().find(|t| &t.url == url) {
+                            if let Some(ref page_title) = lt.title {
                                 out.push(Line::from(vec![
                                     Span::styled("▎ ", Style::default().fg(rail_col)),
                                     Span::styled(
-                                        format!("↗ {} — {}", lt.domain, page_title),
-                                        Style::default().fg(t.fg_dim),
+                                        page_title.clone(),
+                                        Style::default()
+                                            .fg(t.fg_bright)
+                                            .add_modifier(Modifier::BOLD),
                                     ),
                                 ]));
+                            }
+                            out.push(Line::from(vec![
+                                Span::styled("▎ ", Style::default().fg(rail_col)),
+                                Span::styled(
+                                    crate::link_preview::clean_display_url(&lt.url),
+                                    Style::default().fg(t.fg_dim),
+                                ),
+                            ]));
+                            if let Some(ref loaded) = lt.loaded {
+                                if use_sixel {
+                                    if let Some(gallery) = crate::img_render::compose_gallery_strip(
+                                        &[loaded],
+                                        inner_width.saturating_sub(2),
+                                        11,
+                                        font_size,
+                                        &t,
+                                    ) {
+                                        let rel_line_idx = out.len();
+                                        for _ in 0..gallery.rows {
+                                            out.push(Line::from(vec![Span::styled(
+                                                "▎ ",
+                                                Style::default().fg(rail_col),
+                                            )]));
+                                        }
+                                        preview_slots.push(crate::state::ChatImageSlot {
+                                            cache_key: format!("lt:{}:{}", m.id, lt.url),
+                                            image: gallery.image,
+                                            rel_line_idx,
+                                            col_offset: 2,
+                                            slot_cols: gallery.cols,
+                                            slot_rows: gallery.rows,
+                                        });
+                                    }
+                                } else {
+                                    out.extend(crate::img_render::render_inline_halfblock_rows(
+                                        &loaded.image,
+                                        rail_col,
+                                        inner_width.saturating_sub(2),
+                                        11,
+                                        bg,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -6373,7 +6486,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                         out.push(Line::from(vec![
                             Span::styled("▎ ", Style::default().fg(rail_col)),
                             Span::styled(
-                                "  ↳ media not cached locally yet (old history sync lacks media key)",
+                                "image unavailable locally",
                                 Style::default().fg(t.fg_dim),
                             ),
                         ]));
@@ -6585,11 +6698,42 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
         );
     }
 
+    let preview_slot_ys: Vec<usize> = preview_slots
+        .iter()
+        .map(|slot| {
+            let prefix_end = slot.rel_line_idx.min(lines.len());
+            lines[..prefix_end]
+                .iter()
+                .map(|l| {
+                    let w = l.width();
+                    if w == 0 {
+                        1
+                    } else {
+                        w.div_ceil(inner_width)
+                    }
+                })
+                .sum()
+        })
+        .collect();
+
     let para = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false })
         .scroll((app.preview_scroll, 0));
     frame.render_widget(para, body_area);
+
+    render_scroll_safe_sixel_slots(
+        frame,
+        app,
+        body_area,
+        pad_x,
+        pad_top,
+        app.preview_scroll,
+        visible_height,
+        preview_slot_ys,
+        preview_slots,
+        use_sixel,
+    );
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {

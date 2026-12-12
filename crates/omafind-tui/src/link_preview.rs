@@ -286,6 +286,55 @@ pub fn parse_opengraph_metadata(html: &str, base_url: &str) -> OpenGraphMeta {
     meta
 }
 
+/// Strips `https://`, `www.`, and noisy share/tracking query params (`si`, `mibextid`, `fbclid`,
+/// `utm_*`, `igshid`) so links read cleanly in minimal UI layouts.
+pub fn clean_display_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let (base, query_opt) = match without_www.split_once('?') {
+        Some((b, q)) => (b.trim_end_matches('/'), Some(q)),
+        None => (without_www.trim_end_matches('/'), None),
+    };
+    let Some(q) = query_opt else {
+        return base.to_string();
+    };
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|kv| {
+            let k = kv.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !k.is_empty()
+                && k != "si"
+                && k != "mibextid"
+                && k != "fbclid"
+                && k != "igshid"
+                && k != "feature"
+                && !k.starts_with("utm_")
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+/// Fast JSON-only cache lookup returning `(domain, title)` without decoding image bytes.
+pub fn load_cached_link_meta(url: &str) -> Option<(String, Option<String>)> {
+    let meta_path = cache_dir().join(format!("{}.json", url_cache_stem(url)));
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let meta: CachedLinkMeta = serde_json::from_str(&raw).ok()?;
+    if meta.url != url || now_unix_secs().saturating_sub(meta.fetched_at) > CACHE_TTL_SECS {
+        return None;
+    }
+    Some((meta.domain, meta.title))
+}
+
 /// Checks only the local disk cache (`0ms`) so frame 1 of a chat preview attaches cached link
 /// thumbnails synchronously without touching the network.
 pub fn load_cached_link_thumbnail(url: &str) -> Option<ThreadLinkThumb> {
@@ -576,6 +625,14 @@ mod tests {
             Some("dQw4w9WgXcQ")
         );
         assert_eq!(parse_youtube_video_id("https://github.com/rust-lang/rust"), None);
+        assert_eq!(
+            clean_display_url("https://youtube.com/shorts/pAHC9A6qi08?si=mLyBI_aaYqJ0esZj"),
+            "youtube.com/shorts/pAHC9A6qi08"
+        );
+        assert_eq!(
+            clean_display_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz&t=42s"),
+            "youtube.com/watch?v=dQw4w9WgXcQ&t=42s"
+        );
     }
 
     #[test]

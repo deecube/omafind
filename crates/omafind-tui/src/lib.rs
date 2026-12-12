@@ -428,8 +428,13 @@ fn apply_worker_event(
                 }
             }
             if app.preview_key.as_deref() == Some(key.as_str()) {
-                let involves_image = matches!(app.preview, state::PreviewContent::Image { .. })
-                    || matches!(content, state::PreviewContent::Image { .. });
+                let involves_image = matches!(
+                    app.preview,
+                    state::PreviewContent::Image { .. } | state::PreviewContent::Thread { .. }
+                ) || matches!(
+                    content,
+                    state::PreviewContent::Image { .. } | state::PreviewContent::Thread { .. }
+                );
                 app.preview = content;
                 if involves_image {
                     app.sixel_dirty = true;

@@ -247,7 +247,7 @@ pub fn compose_gallery_strip(
     let cell_w = font_size.0.max(6) as u32;
     let cell_h = font_size.1.max(12) as u32;
     let max_px_w = (max_cols as u32).saturating_mul(cell_w).max(cell_w * 12);
-    let raw_h = (target_rows as u32).saturating_mul(cell_h).min(260);
+    let raw_h = (target_rows as u32).saturating_mul(cell_h).min(320);
     let mut tile_h = ((raw_h / 6) * 6).max(36);
     let gap_px = (cell_w + 6).clamp(12, 20);
     let total_gaps = gap_px.saturating_mul((take_n - 1) as u32);
@@ -255,7 +255,7 @@ pub fn compose_gallery_strip(
 
     // Compute aspect-preserving target width for each image at `tile_h`.
     let per_tile_cap = if take_n == 1 {
-        usable_w.min(tile_h.saturating_mul(2))
+        usable_w.min(tile_h.saturating_mul(22) / 10)
     } else {
         (usable_w / take_n as u32).max(24)
     };
@@ -348,15 +348,14 @@ pub fn compose_gallery_strip(
     })
 }
 
-/// Renders an image as crisp 24-bit True-Color Unicode half-block (`▀`) `Line`s framed in an
-/// Omarchy-styled architectural card, safe for arbitrary line-by-line scrolling in Chat & `/history`.
-pub fn render_inline_halfblock_card(
+/// Renders crisp 24-bit half-block (`▀`) pixel rows behind a single minimal rail without
+/// adding decorative headers (used as fallback when Sixel/Kitty graphics are unavailable).
+pub fn render_inline_halfblock_rows(
     img: &DynamicImage,
-    caption: &str,
-    detail: &str,
+    rail_col: Color,
     max_cols: usize,
     max_rows: usize,
-    t: &ThemePalette,
+    bg_color: Color,
 ) -> Vec<Line<'static>> {
     let avail_cols = max_cols.saturating_sub(4).clamp(12, 54);
     let avail_rows = max_rows.clamp(4, 18);
@@ -365,7 +364,6 @@ pub fn render_inline_halfblock_card(
         return Vec::new();
     }
 
-    // Each terminal cell holds 1x2 sub-pixels (`▀`: top pixel = fg, bottom pixel = bg).
     let max_px_w = avail_cols as f64;
     let max_px_h = (avail_rows * 2) as f64;
     let scale = (max_px_w / w as f64).min(max_px_h / h as f64).min(1.0);
@@ -378,42 +376,11 @@ pub fn render_inline_halfblock_card(
     let rgba = img
         .resize_exact(target_w, target_h, FilterType::Triangle)
         .to_rgba8();
-    let bg_rgb = color_to_rgb(t.bg_surface);
-
-    let mut out = Vec::with_capacity((target_h / 2) as usize + 3);
-    let rail = Span::styled("▎ ", Style::default().fg(t.magenta));
-
-    // Compact header line: `▎ IMG  <caption · detail>`
-    let cap_budget = max_cols.saturating_sub(detail.chars().count() + 12).max(12);
-    let cap_trunc: String = if caption.chars().count() > cap_budget {
-        let mut s: String = caption
-            .chars()
-            .take(cap_budget.saturating_sub(1))
-            .collect();
-        s.push('…');
-        s
-    } else {
-        caption.to_string()
-    };
-    let mut hdr_spans = vec![
-        rail.clone(),
-        Span::styled(
-            "IMG ",
-            Style::default()
-                .fg(t.magenta)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(cap_trunc, Style::default().fg(t.fg_bright)),
-    ];
-    if !detail.is_empty() {
-        hdr_spans.push(Span::styled(
-            format!(" · {detail}"),
-            Style::default().fg(t.fg_dim),
-        ));
-    }
-    out.push(Line::from(hdr_spans));
+    let bg_rgb = color_to_rgb(bg_color);
+    let rail = Span::styled("▎ ", Style::default().fg(rail_col));
 
     let rows = (target_h / 2) as usize;
+    let mut out = Vec::with_capacity(rows);
     for row in 0..rows {
         let y_top = (row * 2) as u32;
         let y_bot = y_top + 1;
@@ -435,7 +402,63 @@ pub fn render_inline_halfblock_card(
         }
         out.push(Line::from(spans));
     }
+    out
+}
 
+/// Renders an image as crisp 24-bit True-Color Unicode half-block (`▀`) `Line`s with a compact
+/// `IMG` header for scrollable Chat & `/history` transcripts.
+pub fn render_inline_halfblock_card(
+    img: &DynamicImage,
+    caption: &str,
+    detail: &str,
+    max_cols: usize,
+    max_rows: usize,
+    t: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let rail = Span::styled("▎ ", Style::default().fg(t.magenta));
+
+    // Compact header line: `▎ IMG  <caption · detail>`
+    let cap_budget = max_cols.saturating_sub(detail.chars().count() + 12).max(12);
+    let cap_trunc: String = if caption.chars().count() > cap_budget {
+        let mut s: String = caption
+            .chars()
+            .take(cap_budget.saturating_sub(1))
+            .collect();
+        s.push('…');
+        s
+    } else {
+        caption.to_string()
+    };
+    let mut hdr_spans = vec![
+        rail,
+        Span::styled(
+            "IMG ",
+            Style::default()
+                .fg(t.magenta)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(cap_trunc, Style::default().fg(t.fg_bright)),
+    ];
+    if !detail.is_empty() {
+        hdr_spans.push(Span::styled(
+            format!(" · {detail}"),
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+    out.push(Line::from(hdr_spans));
+    out.extend(render_inline_halfblock_rows(
+        img,
+        t.magenta,
+        max_cols,
+        max_rows,
+        t.bg_surface,
+    ));
     out
 }
 
