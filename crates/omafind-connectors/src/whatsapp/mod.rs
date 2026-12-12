@@ -313,6 +313,67 @@ impl WaSender {
             Err("WhatsApp connector was not compiled in (rebuild with `--features whatsapp`).".into())
         }
     }
+
+    /// Requests the user's primary phone (`PLACEHOLDER_MESSAGE_RESEND`) to resend an exact
+    /// historical message so missing encrypted `WaMediaRef` descriptors can be recovered on demand.
+    pub async fn request_message_resend(
+        &self,
+        raw_chat_jid: &str,
+        msg_id: &str,
+        from_me: bool,
+        raw_sender_jid: Option<&str>,
+    ) -> Result<(), String> {
+        #[cfg(feature = "whatsapp")]
+        {
+            use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+            use whatsapp_rust::wacore_binary::JidExt;
+            let client = self
+                .inner
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| {
+                    "WhatsApp session is not currently connected in omafind-d.".to_string()
+                })?;
+            let clean_chat = raw_chat_jid
+                .trim()
+                .strip_prefix("wa:")
+                .unwrap_or(raw_chat_jid.trim());
+            let chat_jid: whatsapp_rust::wacore_binary::Jid = clean_chat
+                .parse()
+                .map_err(|e| format!("Invalid WhatsApp chat JID '{clean_chat}': {e}"))?;
+            let is_group = chat_jid.is_group();
+            let sender_jid: whatsapp_rust::wacore_binary::Jid = match raw_sender_jid {
+                Some(s) if !s.trim().is_empty() => {
+                    s.trim().parse().unwrap_or_else(|_| chat_jid.clone())
+                }
+                _ => chat_jid.clone(),
+            };
+            let info = std::sync::Arc::new(MessageInfo {
+                id: msg_id.trim().to_string(),
+                source: MessageSource {
+                    chat: chat_jid,
+                    sender: sender_jid,
+                    is_from_me: from_me,
+                    is_group,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                client.send_pdo_placeholder_resend_request(&info),
+            )
+            .await
+            .map_err(|_| "Timed out requesting WhatsApp message resend.".to_string())?
+            .map_err(|e| format!("WhatsApp message resend failed: {e}"))
+        }
+        #[cfg(not(feature = "whatsapp"))]
+        {
+            let _ = (raw_chat_jid, msg_id, from_me, raw_sender_jid);
+            Err("WhatsApp connector was not compiled in (rebuild with `--features whatsapp`).".into())
+        }
+    }
 }
 
 #[cfg(not(feature = "whatsapp"))]

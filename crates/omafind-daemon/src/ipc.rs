@@ -331,23 +331,31 @@ async fn dispatch_request(
             allow_private,
             max_messages,
         } => {
-            let st = Arc::clone(&state);
-            let tid_for_db = thread_id.clone();
-            let (mut messages, total_count, wa_media_refs) = tokio::task::spawn_blocking(move || {
-                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
-                let messages = db.get_thread(&tid_for_db, allow_private, max_messages)?;
-                let total_count = db.count_thread_messages(&tid_for_db, allow_private).ok();
-                let mut refs: Vec<(String, omafind_connectors::whatsapp::WaMediaRef)> = Vec::new();
-                if tid_for_db.starts_with("wa:") {
+            struct ThreadMediaSnapshot {
+                messages: Vec<omafind_core::db::MessageRecord>,
+                total_count: Option<usize>,
+                refs: Vec<(String, omafind_connectors::whatsapp::WaMediaRef)>,
+                missing_media_msgs: Vec<omafind_core::db::MessageRecord>,
+            }
+            fn load_thread_and_media(
+                db: &omafind_core::db::IndexDb,
+                tid: &str,
+                allow_private: bool,
+                max_messages: usize,
+            ) -> Result<ThreadMediaSnapshot, String> {
+                let messages = db.get_thread(tid, allow_private, max_messages)?;
+                let total_count = db.count_thread_messages(tid, allow_private).ok();
+                let mut refs = Vec::new();
+                let mut missing_media_msgs = Vec::new();
+                if tid.starts_with("wa:") {
                     for m in messages.iter().rev() {
-                        if refs.len() >= 6 {
-                            break;
-                        }
                         let already_has_img = m.attachments.iter().any(|a| {
                             let p = std::path::Path::new(a);
                             p.is_file() && omafind_core::extract::is_image_file(p)
                         });
-                        if already_has_img {
+                        if already_has_img
+                            || omafind_core::paths::find_cached_wa_media(&m.id).is_some()
+                        {
                             continue;
                         }
                         let stanza = m.id.rsplit(':').next().unwrap_or("");
@@ -361,18 +369,148 @@ async fn dispatch_request(
                                     .flatten()
                             });
                         if let Some(json_str) = raw {
-                            if let Ok(parsed) = serde_json::from_str::<omafind_connectors::whatsapp::WaMediaRef>(&json_str) {
-                                if parsed.is_previewable_image() {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<omafind_connectors::whatsapp::WaMediaRef>(
+                                    &json_str,
+                                )
+                            {
+                                if parsed.is_previewable_image() && refs.len() < 6 {
                                     refs.push((m.id.clone(), parsed));
                                 }
+                            }
+                        } else {
+                            let b = m.body_text.trim();
+                            if (b == "[Image]" || b == "[Sticker]")
+                                && missing_media_msgs.len() < 4
+                            {
+                                missing_media_msgs.push(m.clone());
                             }
                         }
                     }
                 }
-                Ok::<_, String>((messages, total_count, refs))
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+                Ok(ThreadMediaSnapshot {
+                    messages,
+                    total_count,
+                    refs,
+                    missing_media_msgs,
+                })
+            }
+
+            let st = Arc::clone(&state);
+            let tid_for_db = thread_id.clone();
+            let ThreadMediaSnapshot {
+                mut messages,
+                mut total_count,
+                refs: mut wa_media_refs,
+                missing_media_msgs,
+            } = tokio::task::spawn_blocking(move || {
+                    let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                    load_thread_and_media(&db, &tid_for_db, allow_private, max_messages)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+            if thread_id.starts_with("wa:")
+                && !missing_media_msgs.is_empty()
+                && state.wa_sender.is_connected().await
+            {
+                let pdo_key = format!("wa_pdo_resend:{thread_id}");
+                let now_unix = omafind_core::util::unix_secs();
+                let st_chk = Arc::clone(&state);
+                let key_chk = pdo_key.clone();
+                let cooldown_ok = tokio::task::spawn_blocking(move || {
+                    let Ok(db) = st_chk.db_reader.lock() else {
+                        return false;
+                    };
+                    let prev: i64 = db
+                        .get_kv(&key_chk)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    now_unix.saturating_sub(prev) >= 120
+                })
+                .await
+                .unwrap_or(false);
+
+                if cooldown_ok {
+                    let st_mark = Arc::clone(&state);
+                    let key_mark = pdo_key.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = st_mark.db.lock() {
+                            let _ = db.set_kv(&key_mark, &now_unix.to_string());
+                        }
+                    })
+                    .await;
+                    let mut rx = state.update_tx.subscribe();
+                    let mut sent_any = false;
+                    for mm in &missing_media_msgs {
+                        let stanza = mm.id.rsplit(':').next().unwrap_or("");
+                        if stanza.is_empty() {
+                            continue;
+                        }
+                        let from_me = mm.sender.trim().eq_ignore_ascii_case("me");
+                        let sender_lid: Option<String> = mm
+                            .sender
+                            .rsplit_once('(')
+                            .and_then(|(_, rest)| rest.strip_suffix(')'))
+                            .map(str::trim)
+                            .filter(|d| d.len() >= 8 && d.chars().all(|c| c.is_ascii_digit()))
+                            .map(|d| format!("{d}@lid"))
+                            .or_else(|| {
+                                mm.recipients
+                                    .iter()
+                                    .find(|r| r.contains('@'))
+                                    .cloned()
+                            });
+                        match state
+                            .wa_sender
+                            .request_message_resend(
+                                &thread_id,
+                                stanza,
+                                from_me,
+                                sender_lid.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                sent_any = true;
+                                eprintln!(
+                                    "[omafind-d] WhatsApp PDO resend sent thread={thread_id} msg={stanza}"
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[omafind-d] WhatsApp PDO resend failed thread={thread_id} msg={stanza}: {err}"
+                                );
+                            }
+                        }
+                    }
+                    if sent_any {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            while rx.changed().await.is_ok() {
+                                let (_, kind) = rx.borrow_and_update().clone();
+                                if kind == "whatsapp_media" {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                        let st_reload = Arc::clone(&state);
+                        let tid_reload = thread_id.clone();
+                        if let Ok(Ok(snap2)) = tokio::task::spawn_blocking(move || {
+                            let db = st_reload.db_reader.lock().map_err(|e| e.to_string())?;
+                            load_thread_and_media(&db, &tid_reload, allow_private, max_messages)
+                        })
+                        .await
+                        {
+                            messages = snap2.messages;
+                            total_count = snap2.total_count;
+                            wa_media_refs = snap2.refs;
+                        }
+                    }
+                }
+            }
 
             if thread_id.starts_with("wa:") {
                 let mut att_updates: Vec<(String, Vec<String>)> = Vec::new();
@@ -404,22 +542,36 @@ async fn dispatch_request(
                             && state.wa_sender.is_connected().await
                         {
                             dl_budget -= 1;
-                            if let Ok(Ok(bytes)) = tokio::time::timeout(
+                            match tokio::time::timeout(
                                 Duration::from_secs(8),
                                 state.wa_sender.download_media(media),
                             )
                             .await
                             {
-                                if let Ok(path) = omafind_core::paths::write_cached_wa_media(
-                                    &m.id,
-                                    media.mime_type.as_deref(),
-                                    &bytes,
-                                ) {
-                                    let path_str = path.to_string_lossy().into_owned();
-                                    if !m.attachments.contains(&path_str) {
-                                        m.attachments.push(path_str);
-                                        att_updates.push((m.id.clone(), m.attachments.clone()));
+                                Ok(Ok(bytes)) => {
+                                    if let Ok(path) = omafind_core::paths::write_cached_wa_media(
+                                        &m.id,
+                                        media.mime_type.as_deref(),
+                                        &bytes,
+                                    ) {
+                                        let path_str = path.to_string_lossy().into_owned();
+                                        if !m.attachments.contains(&path_str) {
+                                            m.attachments.push(path_str);
+                                            att_updates.push((m.id.clone(), m.attachments.clone()));
+                                        }
                                     }
+                                }
+                                Ok(Err(e)) => {
+                                    eprintln!(
+                                        "[omafind-d] WhatsApp media decrypt/download failed msg={}: {e}",
+                                        m.id
+                                    );
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "[omafind-d] WhatsApp media download timed out msg={}",
+                                        m.id
+                                    );
                                 }
                             }
                         }

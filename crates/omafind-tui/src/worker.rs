@@ -494,12 +494,82 @@ pub fn spawn_search(
     })
 }
 
+async fn fetch_thread_preview_content(
+    thread_id: String,
+    connector: String,
+    title: String,
+) -> (PreviewContent, bool) {
+    match send_ipc_request(&DaemonRequest::GetThread {
+        thread_id: thread_id.clone(),
+        allow_private: true,
+        max_messages: 40,
+    })
+    .await
+    {
+        Ok(DaemonResponse::ThreadMessages { messages, .. }) => {
+            let mut img_paths = Vec::new();
+            let mut has_pending_wa_media = false;
+            for m in messages.iter().rev() {
+                let mut msg_has_img = false;
+                for att in &m.attachments {
+                    let p = std::path::Path::new(att);
+                    if p.is_file() && omafind_core::extract::is_image_file(p) {
+                        msg_has_img = true;
+                        if !img_paths.contains(att) && img_paths.len() < 6 {
+                            img_paths.push(att.clone());
+                        }
+                    }
+                }
+                if connector == "whatsapp" && !msg_has_img {
+                    let b = m.body_text.trim();
+                    if b == "[Image]" || b == "[Sticker]" {
+                        has_pending_wa_media = true;
+                    }
+                }
+            }
+            let images = if img_paths.is_empty() {
+                Vec::new()
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    img_paths
+                        .into_iter()
+                        .filter_map(|p| {
+                            crate::img_render::load_local_image(std::path::Path::new(&p))
+                                .ok()
+                                .map(|loaded| (p, loaded))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default()
+            };
+            (
+                PreviewContent::Thread {
+                    thread_id,
+                    connector,
+                    title,
+                    messages,
+                    images,
+                },
+                has_pending_wa_media,
+            )
+        }
+        Ok(DaemonResponse::Error { message }) => (PreviewContent::Error(message), false),
+        Err(e) => (PreviewContent::Error(e), false),
+        _ => (
+            PreviewContent::Error("Unexpected daemon response".into()),
+            false,
+        ),
+    }
+}
+
 pub fn spawn_preview(
     tx: mpsc::UnboundedSender<WorkerEvent>,
     item: ResultItem,
 ) -> tokio::task::JoinHandle<()> {
     let key = item.key();
     tokio::spawn(async move {
+        let mut watch_wa_media: Option<(String, String, String)> = None;
         let content = match item {
             ResultItem::Draft(entry) => PreviewContent::Draft(entry),
             ResultItem::Artifact(art) => PreviewContent::Artifact(art),
@@ -575,64 +645,63 @@ pub fn spawn_preview(
                 } else {
                     msg.subject.clone()
                 };
-                match send_ipc_request(&DaemonRequest::GetThread {
-                    thread_id: msg.thread_id.clone(),
-                    allow_private: true,
-                    max_messages: 40,
-                })
-                .await
-                {
-                    Ok(DaemonResponse::ThreadMessages { messages, .. }) => {
-                        let mut img_paths = Vec::new();
-                        for m in messages.iter().rev() {
-                            for att in &m.attachments {
-                                let p = std::path::Path::new(att);
-                                if p.is_file()
-                                    && omafind_core::extract::is_image_file(p)
-                                    && !img_paths.contains(att)
-                                {
-                                    img_paths.push(att.clone());
-                                    if img_paths.len() >= 6 {
-                                        break;
-                                    }
-                                }
-                            }
-                            if img_paths.len() >= 6 {
-                                break;
-                            }
-                        }
-                        let images = if img_paths.is_empty() {
-                            Vec::new()
-                        } else {
-                            tokio::task::spawn_blocking(move || {
-                                img_paths
-                                    .into_iter()
-                                    .filter_map(|p| {
-                                        crate::img_render::load_local_image(std::path::Path::new(&p))
-                                            .ok()
-                                            .map(|loaded| (p, loaded))
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .await
-                            .unwrap_or_default()
-                        };
-                        PreviewContent::Thread {
-                            thread_id: msg.thread_id,
-                            connector: msg.connector,
-                            title,
-                            messages,
-                            images,
-                        }
-                    }
-                    Ok(DaemonResponse::Error { message }) => PreviewContent::Error(message),
-                    Err(e) => PreviewContent::Error(e),
-                    _ => PreviewContent::Error("Unexpected daemon response".into()),
+                let tid = msg.thread_id.clone();
+                let conn = msg.connector.clone();
+                let (content, pending) =
+                    fetch_thread_preview_content(tid.clone(), conn.clone(), title.clone()).await;
+                if pending && conn == "whatsapp" {
+                    watch_wa_media = Some((tid, conn, title));
                 }
+                content
             }
             ResultItem::AskAi { .. } => return,
         };
-        let _ = tx.send(WorkerEvent::PreviewLoaded { key, content });
+        let _ = tx.send(WorkerEvent::PreviewLoaded {
+            key: key.clone(),
+            content,
+        });
+        if let Some((tid, conn, title)) = watch_wa_media {
+            let mut since_seq: u64 = 0;
+            for _ in 0..3 {
+                if tx.is_closed() {
+                    break;
+                }
+                match send_ipc_request(&DaemonRequest::WaitForUpdate {
+                    since_seq,
+                    timeout_ms: Some(5_000),
+                })
+                .await
+                {
+                    Ok(DaemonResponse::UpdateNotification {
+                        seq,
+                        changed: true,
+                        kind,
+                    }) => {
+                        since_seq = seq;
+                        if kind == "whatsapp_media" || kind == "whatsapp_message" {
+                            let (updated, still_pending) =
+                                fetch_thread_preview_content(tid.clone(), conn.clone(), title.clone())
+                                    .await;
+                            let _ = tx.send(WorkerEvent::PreviewLoaded {
+                                key: key.clone(),
+                                content: updated,
+                            });
+                            if !still_pending {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(DaemonResponse::UpdateNotification { seq, .. }) => {
+                        if since_seq == 0 {
+                            since_seq = seq;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
     })
 }
 
