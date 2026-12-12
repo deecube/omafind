@@ -2,7 +2,7 @@
 //! root management, and multi-turn privacy-routed streaming AI.
 
 use crate::state::{
-    DaemonStatusSnapshot, PersistedChatThread, PreviewContent, ResultItem, ScopeTab,
+    DaemonStatusSnapshot, MailFilterTab, PersistedChatThread, PreviewContent, ResultItem, ScopeTab,
 };
 use omafind_core::agent::{
     ipc_call_resilient, run_agent_turn, AgentEvent, AgentTurnOptions, ConversationMemory,
@@ -10,7 +10,7 @@ use omafind_core::agent::{
 };
 use omafind_core::ai::WebSource;
 use omafind_core::config::{load_or_init_config, save_config, RootConfig};
-use omafind_core::db::{ContactSummary, DraftRecord, MessageHit, RemoteAuditRecord};
+use omafind_core::db::{ContactSummary, DraftRecord, MailDigest, MessageHit, RemoteAuditRecord};
 use omafind_core::ipc::{send_ipc_request, DaemonRequest, DaemonResponse};
 use omafind_core::ollama::OllamaClient;
 use omafind_core::paths::{expand_home, home_dir};
@@ -162,6 +162,9 @@ pub enum WorkerEvent {
         runs: Vec<ProtocolRunRecord>,
         raw_tomls: std::collections::HashMap<String, String>,
     },
+    MailDigestLoaded {
+        digest: MailDigest,
+    },
     Banner(String),
 }
 
@@ -251,6 +254,7 @@ pub fn spawn_search(
     gen: u64,
     query: String,
     scope: ScopeTab,
+    mail_filter: MailFilterTab,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let start = Instant::now();
@@ -319,16 +323,93 @@ pub fn spawn_search(
                     items.extend(hits.into_iter().map(ResultItem::Document));
                 }
             }
-            ScopeTab::Mail | ScopeTab::WhatsApp => {
-                let conn = if scope == ScopeTab::Mail {
-                    "email"
-                } else {
-                    "whatsapp"
-                };
+            ScopeTab::Mail => {
+                match mail_filter {
+                    MailFilterTab::AwaitReply => {
+                        if let Ok(DaemonResponse::MailAwaitReply { items: waiting }) =
+                            send_ipc_request(&DaemonRequest::MailAwaitReply {
+                                since_days: 30,
+                                limit: 30,
+                            })
+                            .await
+                        {
+                            let q_low = trimmed.to_ascii_lowercase();
+                            for w in waiting {
+                                if !q_low.is_empty()
+                                    && !w.sender.to_ascii_lowercase().contains(&q_low)
+                                    && !w.subject.to_ascii_lowercase().contains(&q_low)
+                                    && !w.snippet.to_ascii_lowercase().contains(&q_low)
+                                {
+                                    continue;
+                                }
+                                items.push(ResultItem::Message(MessageHit {
+                                    id: w.thread_id.clone(),
+                                    connector: "email".into(),
+                                    chat_or_folder: "INBOX".into(),
+                                    thread_id: w.thread_id,
+                                    sender: w.sender,
+                                    subject: w.subject,
+                                    sent_at: w.sent_at,
+                                    sensitivity: "private_local".into(),
+                                    snippet: w.snippet,
+                                    attachments: Vec::new(),
+                                    score: 10.0,
+                                    archived: false,
+                                    mail_category: "personal".into(),
+                                }));
+                            }
+                        }
+                    }
+                    MailFilterTab::Receipts if trimmed.is_empty() => {
+                        if let Ok(DaemonResponse::MessageResults { hits }) = send_ipc_request(
+                            &DaemonRequest::MailReceipts {
+                                since_days: None,
+                                limit: 30,
+                            },
+                        )
+                        .await
+                        {
+                            items.extend(hits.into_iter().map(ResultItem::Message));
+                        }
+                    }
+                    MailFilterTab::Core
+                    | MailFilterTab::Receipts
+                    | MailFilterTab::Newsletter
+                    | MailFilterTab::Promo => {
+                        if let Ok(DaemonResponse::MessageResults { hits }) =
+                            send_ipc_request(&DaemonRequest::MailSearch {
+                                query: trimmed,
+                                category: mail_filter.db_category().map(str::to_string),
+                                limit: 30,
+                            })
+                            .await
+                        {
+                            items.extend(hits.into_iter().map(ResultItem::Message));
+                        }
+                    }
+                    MailFilterTab::All => {
+                        if let Ok(DaemonResponse::MessageResults { hits }) =
+                            send_ipc_request(&DaemonRequest::SearchMessages {
+                                query: trimmed,
+                                connector: Some("email".into()),
+                                sender: None,
+                                since_ts: None,
+                                archived: None,
+                                allow_private: true,
+                                limit: 25,
+                            })
+                            .await
+                        {
+                            items.extend(hits.into_iter().map(ResultItem::Message));
+                        }
+                    }
+                }
+            }
+            ScopeTab::WhatsApp => {
                 if let Ok(DaemonResponse::MessageResults { hits }) =
                     send_ipc_request(&DaemonRequest::SearchMessages {
                         query: trimmed,
-                        connector: Some(conn.into()),
+                        connector: Some("whatsapp".into()),
                         sender: None,
                         since_ts: None,
                         archived: None,
@@ -1388,4 +1469,50 @@ pub fn spawn_resolve_sources(
             resolved,
         });
     })
+}
+
+pub fn spawn_mail_digest(tx: mpsc::UnboundedSender<WorkerEvent>, since_days: u32) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailDigest {
+            since_days,
+            limit: 6,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailDigest(digest)) => {
+                let _ = tx.send(WorkerEvent::MailDigestLoaded { digest });
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Mail digest failed: {message}")));
+            }
+            _ => {
+                let _ = tx.send(WorkerEvent::Banner("Unexpected daemon response.".into()));
+            }
+        }
+    });
+}
+
+pub fn spawn_prune_promo_emails(tx: mpsc::UnboundedSender<WorkerEvent>, older_than_days: u32) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailPrunePromo {
+            sender_filter: None,
+            older_than_days: Some(older_than_days),
+            include_automated: false,
+            dry_run: false,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailPruned(res)) => {
+                let _ = tx.send(WorkerEvent::Banner(format!(
+                    "Pruned {} local promo email(s) (>{}d; remote IMAP untouched).",
+                    res.deleted, older_than_days
+                )));
+                spawn_status_refresh(tx);
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Prune failed: {message}")));
+            }
+            _ => {}
+        }
+    });
 }

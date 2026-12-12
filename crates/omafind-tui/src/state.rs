@@ -159,6 +159,74 @@ impl ScopeTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MailFilterTab {
+    #[default]
+    All,
+    Core,
+    AwaitReply,
+    Receipts,
+    Newsletter,
+    Promo,
+}
+
+impl MailFilterTab {
+    pub const ALL: [MailFilterTab; 6] = [
+        Self::All,
+        Self::Core,
+        Self::AwaitReply,
+        Self::Receipts,
+        Self::Newsletter,
+        Self::Promo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Core => "Core",
+            Self::AwaitReply => "Await Reply",
+            Self::Receipts => "Receipts",
+            Self::Newsletter => "News",
+            Self::Promo => "Promo",
+        }
+    }
+
+    pub fn db_category(self) -> Option<&'static str> {
+        match self {
+            Self::Core => Some("personal"),
+            Self::Receipts => Some("receipt"),
+            Self::Newsletter => Some("newsletter"),
+            Self::Promo => Some("promo"),
+            Self::All | Self::AwaitReply => None,
+        }
+    }
+
+    pub fn from_arg(arg: &str) -> Option<(Self, String)> {
+        let mut parts = arg.splitn(2, char::is_whitespace);
+        let first = parts.next()?.trim().to_ascii_lowercase();
+        let rest = parts.next().unwrap_or("").trim().to_string();
+        let tab = match first.as_str() {
+            "core" | "personal" | "human" => Self::Core,
+            "reply" | "await" | "await-reply" | "awaiting" | "pending" => Self::AwaitReply,
+            "receipt" | "receipts" | "invoice" | "invoices" | "bills" => Self::Receipts,
+            "news" | "newsletter" | "newsletters" => Self::Newsletter,
+            "promo" | "promos" | "spam" => Self::Promo,
+            _ => return None,
+        };
+        Some((tab, rest))
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ResultItem {
     AskAi { query: String },
@@ -498,7 +566,9 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/docs", "Search indexed local documents & PDFs"),
     ("/images", "Browse and preview indexed local images & screenshots"),
     ("/img", "Inspect or ask about a local image (/img <path> [question])"),
-    ("/mail", "Search synced IMAP emails"),
+    ("/mail", "Search emails · filters: core, reply, receipts, promo (Ctrl+B)"),
+    ("/receipts", "Browse indexed invoices, bills, statements & bookings"),
+    ("/digest", "Zero-LLM high-signal mail digest (/digest [days])"),
     ("/wa", "Search synced WhatsApp messages"),
     ("/drafts", "Review, edit ($EDITOR), or send pending email & WhatsApp drafts"),
     ("/copy", "Copy active pane, latest answer, code block (/copy code), or chat (/copy all)"),
@@ -591,6 +661,8 @@ pub struct AppState {
     // Live Recall Peek Strip + expandable split drawer (Tab to expand, Esc to fold)
     pub recall_expanded: bool,
     pub scope: ScopeTab,
+    pub mail_filter: MailFilterTab,
+    pub confirm_prune_promo: bool,
     pub items: Vec<ResultItem>,
     pub selected: usize,
     pub preview: PreviewContent,
@@ -722,6 +794,8 @@ impl AppState {
             protocols_preview_max_scroll: 0,
             recall_expanded: false,
             scope: opts.initial_scope,
+            mail_filter: MailFilterTab::All,
+            confirm_prune_promo: false,
             items: Vec::new(),
             selected: 0,
             preview,

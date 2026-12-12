@@ -2,7 +2,8 @@
 
 use crate::db::{
     ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAwaitReplyItem,
-    MailPruneResult, MailSenderStat, MailTriageStats, MessageHit, MessageRecord, RemoteAuditRecord,
+    MailDigest, MailPruneResult, MailSenderStat, MailTriageStats, MessageHit, MessageRecord,
+    RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -210,6 +211,18 @@ pub enum DaemonRequest {
         since_days: u32,
         limit: usize,
     },
+    /// Generates an instant zero-LLM high-signal digest across awaiting replies, receipts & core mail.
+    MailDigest {
+        since_days: u32,
+        limit: usize,
+    },
+    /// Searches synced emails scoped to a triage category (`personal`, `receipt`, `newsletter`, `promo`, etc.).
+    MailSearch {
+        query: String,
+        #[serde(default)]
+        category: Option<String>,
+        limit: usize,
+    },
     /// Safely removes local promo/spam rows from `index.db` (or dry-run counts them) without touching IMAP.
     MailPrunePromo {
         sender_filter: Option<String>,
@@ -372,6 +385,7 @@ pub enum DaemonResponse {
     MailAwaitReply {
         items: Vec<MailAwaitReplyItem>,
     },
+    MailDigest(MailDigest),
     MailPruned(MailPruneResult),
     Error {
         message: String,
@@ -405,6 +419,8 @@ impl DaemonRequest {
                 | Self::MailSenders { .. }
                 | Self::MailReceipts { .. }
                 | Self::MailAwaitReply { .. }
+                | Self::MailDigest { .. }
+                | Self::MailSearch { .. }
         )
     }
 }

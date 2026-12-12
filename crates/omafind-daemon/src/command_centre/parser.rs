@@ -20,6 +20,9 @@ pub type AgySessionTarget = SessionTarget;
 pub enum RemoteCommand {
     Help,
     Status,
+    Digest {
+        since_days: u32,
+    },
     NewSession,
     Drafts,
     Jobs,
@@ -386,6 +389,15 @@ pub fn parse_remote_command(raw: &str) -> Option<RemoteCommand> {
     match verb.as_str() {
         "help" | "h" | "?" => Some(RemoteCommand::Help),
         "status" | "stat" | "ping" => Some(RemoteCommand::Status),
+        "digest" => {
+            let days = rest_raw
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.trim_end_matches('d').parse::<u32>().ok())
+                .unwrap_or(7)
+                .clamp(1, 90);
+            Some(RemoteCommand::Digest { since_days: days })
+        }
         "new" | "reset" | "clear" => Some(RemoteCommand::NewSession),
         "drafts" => Some(RemoteCommand::Drafts),
         "jobs" | "ps" => Some(RemoteCommand::Jobs),
@@ -754,6 +766,10 @@ mod tests {
         assert_eq!(
             parse_remote_command("/chats"),
             Some(RemoteCommand::AskSessions)
+        );
+        assert_eq!(
+            parse_remote_command("/digest 14d"),
+            Some(RemoteCommand::Digest { since_days: 14 })
         );
         assert_eq!(
             parse_remote_command("/run backup \"~/Documents/notes\" --fast"),

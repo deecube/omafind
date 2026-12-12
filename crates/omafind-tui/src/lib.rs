@@ -922,6 +922,38 @@ fn apply_worker_event(
                 app.protocols_selected = app.protocols_selected.min(filtered.len() - 1);
             }
         }
+        WorkerEvent::MailDigestLoaded { digest } => {
+            let hits = digest.to_message_hits();
+            let mut local_sources = Vec::new();
+            for (idx, hit) in hits.iter().take(12).enumerate() {
+                local_sources.push(omafind_core::sources::SourceRef::from_message(idx + 1, hit));
+            }
+            let turn = state::ChatTurn {
+                gen: 0,
+                query: format!("/digest {}d", digest.since_days),
+                route_label: "digest".into(),
+                model_label: "zero-llm".into(),
+                streaming: false,
+                started_at: None,
+                tool_steps: Vec::new(),
+                plan: None,
+                answer: digest.format_markdown(),
+                local_sources,
+                web_sources: Vec::new(),
+                images: Vec::new(),
+                created_draft: None,
+                elapsed_ms: Some(0),
+                error: None,
+                is_system_note: false,
+                rendered_cache: std::cell::RefCell::new(None),
+            };
+            app.mode = UiMode::Chat;
+            app.turns.push(turn);
+            app.chat_auto_scroll = true;
+            if let Some(snapshot) = app.build_persisted_chat_thread() {
+                app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
+            }
+        }
         WorkerEvent::Banner(msg) => {
             app.status_banner = Some(msg);
             if app.mode == UiMode::Search {

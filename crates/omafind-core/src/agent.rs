@@ -820,6 +820,22 @@ fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: bool) -> Vec
                 }
             }
         }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "mail_triage",
+                "description": "Zero-LLM email intelligence: generate high-signal mail digest, list human emails awaiting reply, list recent receipts/invoices, or report inbox hygiene stats.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["digest", "await_reply", "receipts", "stats"] },
+                        "since_days": { "type": "integer", "description": "Lookback window in days (default 7 for digest/receipts, 30 for await_reply)" },
+                        "limit": { "type": "integer", "description": "Max items per section (1-12)" }
+                    },
+                    "required": ["mode"]
+                }
+            }
+        }));
         if allow_draft {
             tools.push(json!({
                 "type": "function",
@@ -1289,6 +1305,33 @@ async fn execute_tool_call(
                 _ => ("Unexpected daemon response".into(), "error".into(), false),
             }
         }
+        "mail_triage" if ctx.allow_private => {
+            let mode = call
+                .arguments
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("digest");
+            let default_days = if mode == "await_reply" { 30 } else { 7 };
+            let since_days = call
+                .arguments
+                .get("since_days")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_days)
+                .clamp(1, 365) as u32;
+            let limit = call
+                .arguments
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(1, 12) as usize;
+            match run_mail_triage_query(mode, since_days, limit).await {
+                Ok((text, summary, hits)) => {
+                    append_message_sources(&mut ctx.local_sources, &hits);
+                    (wrap_untrusted("mail_triage", "index", &truncate_chars(&text, 1600)), summary, true)
+                }
+                Err(message) => (format!("Error: {message}"), "error".into(), false),
+            }
+        }
         other => (
             format!("Tool '{other}' is not permitted in this privacy scope."),
             "blocked".into(),
@@ -1500,6 +1543,72 @@ async fn run_single_dag_step(
                 }
             }
 
+            // Recency guarantee: when the user explicitly asked for the `latest`/`newest`/`most recent`
+            // email/message (e.g. "Check my latest KIRAN email and verify eligibility online"), topic
+            // words from the second clause must never eclipse the sender's chronological newest message.
+            if query_wants_latest(&original_query) {
+                let mut recency_hits: Vec<MessageHit> = Vec::new();
+                if let Some(ref s_name) = sender {
+                    if !q.is_empty() {
+                        if let Ok(DaemonResponse::MessageResults { hits: latest }) =
+                            ipc_call_resilient(&DaemonRequest::SearchMessages {
+                                query: String::new(),
+                                connector: connector.clone(),
+                                sender: Some(s_name.clone()),
+                                since_ts: None,
+                                archived: None,
+                                allow_private: true,
+                                limit: 4,
+                            })
+                            .await
+                        {
+                            recency_hits = latest;
+                        }
+                    }
+                } else {
+                    for term in extract_priority_terms(&original_query).into_iter().take(2) {
+                        if let Ok(DaemonResponse::ContactsList { contacts }) =
+                            ipc_call_resilient(&DaemonRequest::ListContacts {
+                                query: term,
+                                limit: 1,
+                            })
+                            .await
+                        {
+                            if let Some(best) = contacts.first().filter(|c| c.match_score >= 6.0) {
+                                if let Ok(DaemonResponse::MessageResults { hits: latest }) =
+                                    ipc_call_resilient(&DaemonRequest::SearchMessages {
+                                        query: String::new(),
+                                        connector: connector.clone(),
+                                        sender: Some(best.display_name.clone()),
+                                        since_ts: None,
+                                        archived: None,
+                                        allow_private: true,
+                                        limit: 4,
+                                    })
+                                    .await
+                                {
+                                    recency_hits = latest;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !recency_hits.is_empty() {
+                    let mut merged = Vec::with_capacity(limit);
+                    let mut seen_tids = std::collections::HashSet::new();
+                    for m in recency_hits.into_iter().chain(hits) {
+                        if seen_tids.insert(m.thread_id.clone()) {
+                            merged.push(m);
+                            if merged.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    hits = merged;
+                }
+            }
+
             let count = hits.len();
             let top_thread_id = hits.first().map(|m| m.thread_id.clone());
             let clues = build_web_deidentify_clues(&[], &hits);
@@ -1566,6 +1675,7 @@ async fn run_single_dag_step(
                         attachments: latest.attachments.clone(),
                         score: 100.0,
                         archived: latest.archived,
+                        mail_category: String::new(),
                     };
                     hydrate_thread_into_hit(&mut synth_hit, &thread, &own_email);
                     let clues = build_web_deidentify_clues(&[], std::slice::from_ref(&synth_hit));
@@ -1919,7 +2029,234 @@ async fn run_single_dag_step(
                 Err(e) => empty_out(&format!("web err: {}", truncate_chars(&e, 24)), false),
             }
         }
+        PlanTool::MailTriage => {
+            let mode = step
+                .args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("digest");
+            let default_days = if mode == "await_reply" { 30 } else { 7 };
+            let since_days = step
+                .args
+                .get("since_days")
+                .and_then(Value::as_u64)
+                .unwrap_or(default_days)
+                .clamp(1, 365) as u32;
+            let limit = step
+                .args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .clamp(1, 12) as usize;
+            match run_mail_triage_query(mode, since_days, limit).await {
+                Ok((text, summary, hits)) => DagStepOutcome {
+                    step_id: step.id.clone(),
+                    summary,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    ok: true,
+                    record: DagStepRecord::default(),
+                    docs: Vec::new(),
+                    messages: hits,
+                    web_sources: Vec::new(),
+                    web_images: Vec::new(),
+                    extra_evidence: Some(format!("[Step {} · Mail Triage ({mode})]\n{text}", step.id)),
+                    hydrated_thread_id: None,
+                    hydrated_doc_path: None,
+                },
+                Err(e) => empty_out(&format!("triage err: {}", truncate_chars(&e, 24)), false),
+            }
+        }
     }
+}
+
+fn append_message_sources(out: &mut Vec<SourceRef>, hits: &[MessageHit]) {
+    for h in hits.iter().take(10) {
+        let m_idx = out.iter().filter(|s| !s.kind.is_file()).count() + 1;
+        let src = SourceRef::from_message(m_idx, h);
+        if !out.iter().any(|e| e.same_item(&src)) {
+            out.push(src);
+        }
+    }
+}
+
+async fn run_mail_triage_query(
+    mode: &str,
+    since_days: u32,
+    limit: usize,
+) -> Result<(String, String, Vec<MessageHit>), String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "await_reply" | "await" | "reply" => {
+            match ipc_call_resilient(&DaemonRequest::MailAwaitReply { since_days, limit }).await {
+                Ok(DaemonResponse::MailAwaitReply { items }) => {
+                    let hits: Vec<MessageHit> = items
+                        .iter()
+                        .map(|w| MessageHit {
+                            id: w.thread_id.clone(),
+                            connector: "email".into(),
+                            chat_or_folder: "INBOX".into(),
+                            thread_id: w.thread_id.clone(),
+                            sender: w.sender.clone(),
+                            subject: w.subject.clone(),
+                            sent_at: w.sent_at,
+                            sensitivity: "private_local".into(),
+                            snippet: w.snippet.clone(),
+                            attachments: Vec::new(),
+                            score: 10.0,
+                            archived: false,
+                            mail_category: "personal".into(),
+                        })
+                        .collect();
+                    let summary = format!("{} awaiting reply", items.len());
+                    let text = if items.is_empty() {
+                        format!("No unanswered personal emails in the last {since_days} days.")
+                    } else {
+                        let mut lines = vec![format!(
+                            "### Emails Awaiting Reply *(last {since_days}d)*"
+                        )];
+                        for item in &items {
+                            let age = if item.days_waiting <= 0 {
+                                "today".to_string()
+                            } else {
+                                format!("{}d", item.days_waiting)
+                            };
+                            lines.push(format!(
+                                "• **[{age}]** {} — **{}**\n  > {}",
+                                item.sender.trim(),
+                                item.subject.trim(),
+                                truncate_chars(item.snippet.replace('\n', " ").trim(), 140),
+                            ));
+                        }
+                        lines.join("\n")
+                    };
+                    Ok((text, summary, hits))
+                }
+                Ok(DaemonResponse::Error { message }) | Err(message) => Err(message),
+                _ => Err("Unexpected daemon response for MailAwaitReply".into()),
+            }
+        }
+        "receipts" | "invoices" | "bills" => {
+            match ipc_call_resilient(&DaemonRequest::MailReceipts {
+                since_days: Some(since_days),
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MessageResults { hits }) => {
+                    let summary = format!("{} receipt(s)", hits.len());
+                    let text = if hits.is_empty() {
+                        format!("No receipts or invoices found in the last {since_days} days.")
+                    } else {
+                        let mut lines = vec![format!(
+                            "### Recent Receipts & Statements *(last {since_days}d)*"
+                        )];
+                        for r in &hits {
+                            let full_dt = format_unix_local(r.sent_at);
+                            let dt = full_dt.split_whitespace().next().unwrap_or(&full_dt);
+                            let att = if r.attachments.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" `[{}]`", r.attachments.join(", "))
+                            };
+                            lines.push(format!(
+                                "• **{dt}** · {} — {}{att}",
+                                r.sender.trim(),
+                                r.subject.trim()
+                            ));
+                        }
+                        lines.join("\n")
+                    };
+                    Ok((text, summary, hits))
+                }
+                Ok(DaemonResponse::Error { message }) | Err(message) => Err(message),
+                _ => Err("Unexpected daemon response for MailReceipts".into()),
+            }
+        }
+        "stats" | "hygiene" => {
+            match ipc_call_resilient(&DaemonRequest::MailStats).await {
+                Ok(DaemonResponse::MailStats(s)) => {
+                    let text = format!(
+                        "### Email Index Hygiene\n• **Total:** {} indexed\n• **Core (personal):** {}\n• **Receipts & bills:** {}\n• **Newsletters:** {}\n• **Automated & OTPs:** {}\n• **Promos / bulk:** {}\n• **Vectors embedded:** {} ({} high-signal remaining)",
+                        s.total_emails,
+                        s.personal,
+                        s.receipt,
+                        s.newsletter,
+                        s.automated,
+                        s.promo,
+                        s.embedded_emails,
+                        s.embed_eligible_remaining,
+                    );
+                    Ok((text, format!("{} emails", s.total_emails), Vec::new()))
+                }
+                Ok(DaemonResponse::Error { message }) | Err(message) => Err(message),
+                _ => Err("Unexpected daemon response for MailStats".into()),
+            }
+        }
+        _ => match ipc_call_resilient(&DaemonRequest::MailDigest { since_days, limit }).await {
+            Ok(DaemonResponse::MailDigest(digest)) => {
+                let hits = digest.to_message_hits();
+                let summary = format!(
+                    "{} await · {} rcpt",
+                    digest.awaiting_reply.len(),
+                    digest.recent_receipts.len()
+                );
+                let text = digest.format_markdown();
+                Ok((text, summary, hits))
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => Err(message),
+            _ => Err("Unexpected daemon response for MailDigest".into()),
+        },
+    }
+}
+
+/// Pure fast-path classifier for unambiguous zero-LLM mail triage queries (digest / awaiting reply /
+/// inbox stats). Entity-scoped requests (e.g. `"ICICI statement"` or `"KIRAN email"`) intentionally
+/// return `None` so full hybrid/thread retrieval handles them.
+fn detect_mail_triage_fastpath(query: &str) -> Option<(&'static str, u32)> {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.split_whitespace().count() > 14 {
+        return None;
+    }
+    if lower.contains("draft") || lower.contains("write a reply") || lower.contains("verify online") {
+        return None;
+    }
+    if (lower.contains("mail digest")
+        || lower.contains("email digest")
+        || lower.contains("inbox digest")
+        || lower.contains("high signal digest")
+        || lower.contains("high-signal digest")
+        || lower.contains("daily digest")
+        || lower.contains("morning digest"))
+        && !lower.contains("from ")
+    {
+        return Some(("digest", 7));
+    }
+    if (lower.contains("awaiting reply")
+        || lower.contains("need my reply")
+        || lower.contains("needs my reply")
+        || lower.contains("need a reply")
+        || lower.contains("waiting for my reply")
+        || lower.contains("waiting on my reply")
+        || lower.contains("unanswered email"))
+        && !lower.contains("from ")
+    {
+        return Some(("await_reply", 30));
+    }
+    None
+}
+
+fn query_wants_latest(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    [
+        "latest",
+        "newest",
+        "most recent",
+        "last email",
+        "last message",
+        "recent email",
+        "recent message",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
 }
 
 /// Executes a validated `ExecutionPlan` DAG in concurrent async waves (independent steps run in
@@ -2209,6 +2546,43 @@ where
         });
     }
 
+    if !opts.force_llm
+        && !opts.force_plan
+        && !opts.force_web
+        && opts.extra_context.is_none()
+        && decision.mode != DialogueMode::TransformPrevious
+    {
+        if let Some((triage_mode, since_days)) = detect_mail_triage_fastpath(&effective_query) {
+            if let Ok((text, summary, hits)) =
+                run_mail_triage_query(triage_mode, since_days, 6).await
+            {
+                let mut local_sources = Vec::new();
+                append_message_sources(&mut local_sources, &hits);
+                let route_label = PrivacyRoute::ZeroLlmLookup.label().to_string();
+                let model_label = format!("mail triage ({summary})");
+                on_event(AgentEvent::RouteSelected {
+                    route_label: route_label.clone(),
+                    model_label: model_label.clone(),
+                    local_sources: local_sources.clone(),
+                    web_sources: Vec::new(),
+                });
+                on_event(AgentEvent::Token(text.clone()));
+                memory.record_turn(&opts.query, &text);
+                return Ok(AgentTurnOutcome {
+                    answer: text,
+                    route_label,
+                    model_label,
+                    local_sources,
+                    web_sources: Vec::new(),
+                    created_draft: None,
+                    memory,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    context_continuous: false,
+                });
+            }
+        }
+    }
+
     // 2. Upfront DAG-planning check:
     //    When we ALREADY know from the query alone (`/plan`, multi-step, comparative, cross-source,
     //    or web-verify) that the DAG planner will orchestrate retrieval, SKIP blind pre-plan
@@ -2454,6 +2828,7 @@ where
                             attachments: latest.attachments.clone(),
                             score: 100.0,
                             archived: latest.archived,
+                            mail_category: String::new(),
                         };
                         hydrate_thread_into_hit(
                             &mut pinned_hit,
@@ -4095,6 +4470,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let alex_wa = MessageHit {
             id: "wa_alex".into(),
@@ -4109,6 +4485,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
 
         let mut mem = ConversationMemory::default();
@@ -4147,6 +4524,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let thread = vec![
             MessageRecord {
@@ -4198,6 +4576,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let mut mem = ConversationMemory::default();
         mem.record_entities_with_self(&[], &[wa_self], None, "me@user.example");

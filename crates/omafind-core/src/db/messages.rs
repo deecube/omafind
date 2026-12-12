@@ -245,7 +245,7 @@ impl IndexDb {
         let clamped_limit = limit.clamp(1, 50);
         let mut inner = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived, m.mail_category,
                     ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.sent_at DESC, m.rowid DESC) AS rn
              FROM messages m
              WHERE 1=1",
@@ -282,7 +282,7 @@ impl IndexDb {
         inner.push_str(&format!(" AND ({})", sender_clauses.join(" OR ")));
 
         let sql = format!(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, archived
+            "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category
              FROM ({inner})
              WHERE rn = 1
              ORDER BY sent_at DESC
@@ -310,6 +310,7 @@ impl IndexDb {
                     attachments,
                     score: 10.0,
                     archived: archived_int != 0,
+                    mail_category: row.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -470,7 +471,7 @@ impl IndexDb {
                 .conn
                 .prepare(
                     "SELECT id, connector, chat_or_folder, thread_id, sender, subject,
-                            sent_at, sensitivity, body_text, attachments_json, archived
+                            sent_at, sensitivity, body_text, attachments_json, archived, mail_category
                      FROM messages WHERE id = ?1",
                 )
                 .map_err(|e| e.to_string())?;
@@ -497,6 +498,7 @@ impl IndexDb {
                             attachments,
                             score: *sim as f64,
                             archived: row.get::<_, i64>(10)? != 0,
+                            mail_category: row.get(11)?,
                         })
                     })
                     .optional()
@@ -934,7 +936,8 @@ impl IndexDb {
         let mut sql = String::from(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity, m.body_text, m.attachments_json,
-                    EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1) AS thread_archived
+                    EXISTS(SELECT 1 FROM messages m2 WHERE m2.thread_id = m.thread_id AND m2.archived = 1) AS thread_archived,
+                    m.mail_category
              FROM messages m
              WHERE 1=1",
         );
@@ -949,10 +952,14 @@ impl IndexDb {
             ),
             None => {}
         }
-        sql.push_str(
-            " ORDER BY CASE WHEN m.connector = 'email' AND m.mail_category IN ('promo', 'automated') THEN 1 ELSE 0 END ASC,
-                       m.sent_at DESC, m.rowid DESC LIMIT ?",
-        );
+        if filter.sender.is_some() {
+            sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+        } else {
+            sql.push_str(
+                " ORDER BY CASE WHEN m.connector = 'email' AND m.mail_category IN ('promo', 'automated') THEN 1 ELSE 0 END ASC,
+                           m.sent_at DESC, m.rowid DESC LIMIT ?",
+            );
+        }
         let scan_cap = (limit * 24).clamp(160, 1200) as i64;
         bind.push(Value::Integer(scan_cap));
 
@@ -988,6 +995,7 @@ impl IndexDb {
                 attachments,
                 score: 1.0,
                 archived,
+                mail_category: row.get(11).map_err(|e| e.to_string())?,
             });
             if out.len() >= limit {
                 break;
@@ -1044,6 +1052,7 @@ impl IndexDb {
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
                     score: ((-rank) + cat_bonus).max(0.01),
                     archived: archived_int != 0,
+                    mail_category: mail_cat,
                 })
             })
             .map_err(|e| e.to_string())?;

@@ -712,17 +712,20 @@ mod tests {
         let w = AgyPlannerWorker::new();
         let cfg = PlannerConfig::default();
         let (m, fb) = w.predicted_route(&cfg, false);
-        assert_eq!(m, "gemini-4-neon-low");
+        assert_eq!(m, "Gemini 4 Hydrogen (Low)");
         assert!(fb.is_none());
 
-        w.mark_exhausted("gemini-4-neon-low", Duration::from_secs(60));
+        w.mark_exhausted("Gemini 4 Hydrogen (Low)", Duration::from_secs(60));
         let (m, fb) = w.predicted_route(&cfg, false);
-        assert_eq!(m, "claude-opus-5-5-low");
-        assert_eq!(fb, Some(("gemini-4-neon-low".to_string(), "cooldown")));
+        assert_eq!(m, "Gemini 4 Hydrogen (Medium)");
+        assert_eq!(
+            fb,
+            Some(("Gemini 4 Hydrogen (Low)".to_string(), "cooldown"))
+        );
 
         // Deep planning uses its own primary, unaffected by the fast model's cooldown.
         let (m, fb) = w.predicted_route(&cfg, true);
-        assert_eq!(m, "gemini-4-neon-high");
+        assert_eq!(m, "Gemini 4 Hydrogen (High)");
         assert!(fb.is_none());
 
         // Disabled fallback never reroutes.
@@ -730,6 +733,6 @@ mod tests {
             fallback_model: String::new(),
             ..PlannerConfig::default()
         };
-        assert_eq!(w.predicted_route(&off, false).0, "gemini-4-neon-low");
+        assert_eq!(w.predicted_route(&off, false).0, "Gemini 4 Hydrogen (Low)");
     }
 }

@@ -5,10 +5,10 @@ use super::contacts::{is_automated_email_address, parse_identity};
 use super::query::trim_snippet;
 use super::{IndexDb, MessageHit};
 use crate::redact::redact_secrets;
-use crate::util::unix_secs;
+use crate::util::{format_unix_local, unix_secs};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -310,6 +310,157 @@ pub struct MailPruneResult {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MailDigest {
+    pub since_days: u32,
+    pub generated_at: i64,
+    pub stats: MailTriageStats,
+    pub awaiting_reply: Vec<MailAwaitReplyItem>,
+    pub recent_receipts: Vec<MessageHit>,
+    pub recent_personal: Vec<MessageHit>,
+    pub notable_newsletters: Vec<MessageHit>,
+}
+
+impl MailDigest {
+    /// Returns the prioritized list of representative messages referenced by this digest
+    /// (awaiting-reply -> receipts -> recent personal) so UIs can turn them into clickable `[M#]` sources.
+    pub fn to_message_hits(&self) -> Vec<MessageHit> {
+        let mut seen_threads = HashSet::new();
+        let mut hits = Vec::new();
+        for w in &self.awaiting_reply {
+            if seen_threads.insert(w.thread_id.clone()) {
+                hits.push(MessageHit {
+                    id: w.thread_id.clone(),
+                    connector: "email".into(),
+                    chat_or_folder: "INBOX".into(),
+                    thread_id: w.thread_id.clone(),
+                    sender: w.sender.clone(),
+                    subject: w.subject.clone(),
+                    sent_at: w.sent_at,
+                    sensitivity: "private_local".into(),
+                    snippet: w.snippet.clone(),
+                    attachments: Vec::new(),
+                    score: 10.0,
+                    archived: false,
+                    mail_category: "personal".into(),
+                });
+            }
+        }
+        for r in &self.recent_receipts {
+            if seen_threads.insert(r.thread_id.clone()) {
+                hits.push(r.clone());
+            }
+        }
+        for p in &self.recent_personal {
+            if seen_threads.insert(p.thread_id.clone()) {
+                hits.push(p.clone());
+            }
+        }
+        hits
+    }
+
+    /// Concise markdown digest shared by TUI `/digest`, AI `/ask`, and WhatsApp `markdown_to_whatsapp`.
+    pub fn format_markdown(&self) -> String {
+        let mut lines = vec![
+            format!("### High-Signal Mail Digest *(last {}d)*", self.since_days.max(1)),
+            format!(
+                "**Inbox pulse:** {} total · **{} core** · {} receipts · {} newsletters · {} automated · {} promo",
+                self.stats.total_emails,
+                self.stats.personal,
+                self.stats.receipt,
+                self.stats.newsletter,
+                self.stats.automated,
+                self.stats.promo,
+            ),
+            String::new(),
+        ];
+
+        lines.push(format!("#### Awaiting Reply ({})", self.awaiting_reply.len()));
+        if self.awaiting_reply.is_empty() {
+            lines.push("• No unanswered personal email threads in this window.".into());
+        } else {
+            for item in &self.awaiting_reply {
+                let age = if item.days_waiting <= 0 {
+                    "today".to_string()
+                } else {
+                    format!("{}d", item.days_waiting)
+                };
+                let subj = if item.subject.trim().is_empty() {
+                    "(no subject)"
+                } else {
+                    item.subject.trim()
+                };
+                lines.push(format!("• **[{age}]** {} — **{}**", item.sender.trim(), subj));
+                let snip = item.snippet.replace('\n', " ");
+                let snip = snip.trim();
+                if !snip.is_empty() {
+                    lines.push(format!("  > {}", trim_snippet(snip, 140)));
+                }
+            }
+        }
+        lines.push(String::new());
+
+        lines.push(format!("#### Receipts, Bills & Bookings ({})", self.recent_receipts.len()));
+        if self.recent_receipts.is_empty() {
+            lines.push("• No recent receipts or invoices found.".into());
+        } else {
+            for r in &self.recent_receipts {
+                let att = if r.attachments.is_empty() {
+                    String::new()
+                } else {
+                    format!(" `[{}]`", r.attachments.join(", "))
+                };
+                lines.push(format!(
+                    "• **{}** · {} — {}{att}",
+                    fmt_ymd(r.sent_at),
+                    r.sender.trim(),
+                    r.subject.trim()
+                ));
+            }
+        }
+        lines.push(String::new());
+
+        if !self.recent_personal.is_empty() {
+            lines.push(format!("#### Other Human Mail ({})", self.recent_personal.len()));
+            for p in &self.recent_personal {
+                lines.push(format!(
+                    "• **{}** · {} — {}",
+                    fmt_ymd(p.sent_at),
+                    p.sender.trim(),
+                    p.subject.trim()
+                ));
+            }
+            lines.push(String::new());
+        }
+
+        if !self.notable_newsletters.is_empty() {
+            lines.push(format!("#### Notable Newsletters ({})", self.notable_newsletters.len()));
+            for n in &self.notable_newsletters {
+                lines.push(format!(
+                    "• **{}** · {} — {}",
+                    fmt_ymd(n.sent_at),
+                    n.sender.trim(),
+                    n.subject.trim()
+                ));
+            }
+        }
+
+        if self.stats.promo > 0 {
+            lines.push(String::new());
+            lines.push(format!(
+                "_Tip: {} local promo emails can be dry-run checked with `omafind mail prune-promo`._",
+                self.stats.promo
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+fn fmt_ymd(ts: i64) -> String {
+    let full = format_unix_local(ts);
+    full.split_whitespace().next().unwrap_or(&full).to_string()
+}
+
 pub(crate) fn backfill_unclassified_emails(conn: &Connection) -> Result<(), String> {
     let rows_vec: Vec<(String, String, String, String, String, String)> = {
         let mut stmt = conn
@@ -591,6 +742,7 @@ impl IndexDb {
                     attachments,
                     score: 1.0,
                     archived: r.get::<_, i64>(10)? != 0,
+                    mail_category: "receipt".into(),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -726,6 +878,156 @@ impl IndexDb {
             matched,
             deleted,
             dry_run: false,
+        })
+    }
+
+    /// Queries indexed emails filtered by `mail_category` (`personal`, `receipt`, `newsletter`,
+    /// `automated`, `promo`, or `None`/`"all"`). Empty query returns newest threads in that bucket.
+    pub fn search_emails_by_category(
+        &self,
+        query: &str,
+        category: Option<&str>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        let clamped_limit = limit.clamp(1, 50);
+        let cat = category
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty() && c != "all");
+        let q = query.trim();
+
+        let (mut sql, mut bind, is_fts) = if q.is_empty() {
+            (
+                String::from(
+                    "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                            m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
+                            m.mail_category
+                     FROM messages m
+                     WHERE m.connector = 'email'",
+                ),
+                Vec::new(),
+                false,
+            )
+        } else {
+            let Some(fts_expr) = super::query::build_fts_match(q, false) else {
+                return Ok(Vec::new());
+            };
+            (
+                String::from(
+                    "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                            m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
+                            m.mail_category
+                     FROM messages_fts
+                     JOIN messages m ON messages_fts.rowid = m.rowid
+                     WHERE messages_fts MATCH ? AND m.connector = 'email'",
+                ),
+                vec![Value::Text(fts_expr)],
+                true,
+            )
+        };
+
+        if !allow_private {
+            sql.push_str(" AND m.sensitivity != 'private_local'");
+        }
+        if let Some(ref c) = cat {
+            if c == "personal" {
+                sql.push_str(" AND (m.mail_category = 'personal' OR m.mail_category = '')");
+            } else {
+                sql.push_str(" AND m.mail_category = ?");
+                bind.push(Value::Text(c.clone()));
+            }
+        }
+        if is_fts {
+            sql.push_str(" ORDER BY bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) ASC, m.sent_at DESC LIMIT ?");
+        } else {
+            sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+        }
+        bind.push(Value::Integer((clamped_limit * 4).clamp(40, 200) as i64));
+
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params_from_iter(bind)).map_err(|e| e.to_string())?;
+        let mut seen_threads = HashSet::with_capacity(clamped_limit * 2);
+        let mut out = Vec::with_capacity(clamped_limit);
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let thread_id: String = r.get(3).map_err(|e| e.to_string())?;
+            if !seen_threads.insert(thread_id.clone()) {
+                continue;
+            }
+            let body: String = r.get(8).map_err(|e| e.to_string())?;
+            let att_raw: String = r.get(9).map_err(|e| e.to_string())?;
+            let mail_cat: String = r.get(11).map_err(|e| e.to_string())?;
+            let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
+            out.push(MessageHit {
+                id: r.get(0).map_err(|e| e.to_string())?,
+                connector: r.get(1).map_err(|e| e.to_string())?,
+                chat_or_folder: r.get(2).map_err(|e| e.to_string())?,
+                thread_id,
+                sender: r.get(4).map_err(|e| e.to_string())?,
+                subject: r.get(5).map_err(|e| e.to_string())?,
+                sent_at: r.get(6).map_err(|e| e.to_string())?,
+                sensitivity: r.get(7).map_err(|e| e.to_string())?,
+                snippet: trim_snippet(&redact_secrets(&body), 420),
+                attachments,
+                score: 1.0 + MailCategory::search_bonus(&mail_cat),
+                archived: r.get::<_, i64>(10).map_err(|e| e.to_string())? != 0,
+                mail_category: if mail_cat.is_empty() {
+                    "personal".into()
+                } else {
+                    mail_cat
+                },
+            });
+            if out.len() >= clamped_limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Generates an instant zero-LLM high-signal digest across awaiting replies, recent receipts,
+    /// other personal mail, and notable newsletters in the last `since_days`.
+    pub fn mail_digest(
+        &self,
+        user_email: &str,
+        since_days: u32,
+        limit_per_section: usize,
+    ) -> Result<MailDigest, String> {
+        let now = unix_secs();
+        let days = since_days.clamp(1, 365);
+        let cap = limit_per_section.clamp(1, 15);
+        let cutoff = now.saturating_sub((days as i64) * 86_400);
+
+        let stats = self.mail_triage_stats()?;
+        let awaiting_reply = self.mail_awaiting_reply(user_email, days, cap)?;
+        let recent_receipts = self.mail_receipts(Some(days), cap)?;
+
+        let await_threads: HashSet<&str> = awaiting_reply
+            .iter()
+            .map(|a| a.thread_id.as_str())
+            .collect();
+
+        let personal_all = self.search_emails_by_category("", Some("personal"), true, cap * 3)?;
+        let recent_personal: Vec<MessageHit> = personal_all
+            .into_iter()
+            .filter(|m| m.sent_at >= cutoff && !await_threads.contains(m.thread_id.as_str()))
+            .take(cap)
+            .collect();
+
+        let newsletters_all =
+            self.search_emails_by_category("", Some("newsletter"), true, cap * 2)?;
+        let notable_newsletters: Vec<MessageHit> = newsletters_all
+            .into_iter()
+            .filter(|m| m.sent_at >= cutoff)
+            .take(cap.min(4))
+            .collect();
+
+        Ok(MailDigest {
+            since_days: days,
+            generated_at: now,
+            stats,
+            awaiting_reply,
+            recent_receipts,
+            recent_personal,
+            notable_newsletters,
         })
     }
 }
@@ -930,5 +1232,51 @@ mod tests {
             .expect("real prune");
         assert_eq!(real.deleted, 1);
         assert_eq!(db.mail_triage_stats().unwrap().total_emails, 2);
+
+        let digest = db.mail_digest("me@acme.org", 30, 5).expect("digest");
+        assert_eq!(digest.awaiting_reply.len(), 1);
+        assert_eq!(digest.recent_receipts.len(), 1);
+        let md = digest.format_markdown();
+        assert!(md.contains("High-Signal Mail Digest"));
+        assert!(md.contains("Priya"));
+        assert!(md.contains("Stripe"));
+        assert_eq!(
+            db.search_emails_by_category("", Some("receipt"), true, 5)
+                .expect("cat search")
+                .len(),
+            1
+        );
+
+        // Sender-scoped recent lookup strictly preserves chronology even if the latest message
+        // from that sender happens to look `automated`.
+        db.upsert_messages_batch(&[MessageInput {
+            id: "m4".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t-priya-auto".into(),
+            sender: "Priya <priya@acme.org>".into(),
+            recipients: vec!["me@acme.org".into()],
+            subject: "Automatic reply: Out of office".into(),
+            sent_at: now - 60,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Unsubscribe or manage preferences.".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .expect("upsert auto");
+        let sender_recent = db
+            .search_messages_by_filter(
+                "",
+                &crate::db::MessageFilter {
+                    connector: Some("email"),
+                    sender: Some("priya@acme.org"),
+                    since_ts: None,
+                    archived: None,
+                    allow_private: true,
+                    limit: 5,
+                },
+            )
+            .expect("sender recent");
+        assert_eq!(sender_recent[0].id, "m4");
     }
 }

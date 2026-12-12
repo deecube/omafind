@@ -24,8 +24,8 @@ pub use documents::DocumentUpsert;
 pub use drafts::DRAFT_TTL_SECS;
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
 pub use mail_triage::{
-    classify_email_message, MailAwaitReplyItem, MailCategory, MailPruneResult, MailSenderStat,
-    MailTriageStats,
+    classify_email_message, MailAwaitReplyItem, MailCategory, MailDigest, MailPruneResult,
+    MailSenderStat, MailTriageStats,
 };
 pub use messages::MessageFilter;
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
@@ -132,6 +132,8 @@ pub struct MessageHit {
     pub score: f64,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub mail_category: String,
 }
 
 fn default_draft_connector() -> String {

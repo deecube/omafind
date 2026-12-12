@@ -151,6 +151,11 @@ fn to_result_item(src: &SourceRef) -> Option<ResultItem> {
             attachments: Vec::new(),
             score: 0.0,
             archived: false,
+            mail_category: if src.kind == SourceKind::Mail {
+                "personal".into()
+            } else {
+                String::new()
+            },
         })),
         SourceKind::Web => None,
     }

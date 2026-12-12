@@ -2,14 +2,15 @@
 
 use crate::clipboard::{copy_to_clipboard, expand_word_selection, extract_selected_text};
 use crate::state::{
-    new_chat_session_id, AppAction, AppState, ChatTurn, LayoutRegions, PreviewContent, ResultItem,
-    ScopeTab, TextSelection, UiMode,
+    new_chat_session_id, AppAction, AppState, ChatTurn, LayoutRegions, MailFilterTab,
+    PreviewContent, ResultItem, ScopeTab, TextSelection, UiMode,
 };
 use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
     spawn_load_contact_messages, spawn_load_contacts, spawn_load_protocols_view,
-    spawn_load_remote_audit, spawn_preview, spawn_reindex, spawn_resolve_draft,
-    spawn_roots_command, spawn_screen_capture, spawn_search, WorkerEvent,
+    spawn_load_remote_audit, spawn_mail_digest, spawn_preview, spawn_prune_promo_emails,
+    spawn_reindex, spawn_resolve_draft, spawn_roots_command, spawn_screen_capture, spawn_search,
+    WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -493,6 +494,10 @@ fn handle_chat_key(
 
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) => {
+            if app.confirm_prune_promo {
+                app.confirm_prune_promo = false;
+                return AppAction::None;
+            }
             if app.confirm_send_draft_id.is_some() {
                 app.confirm_send_draft_id = None;
                 return AppAction::None;
@@ -757,6 +762,10 @@ fn handle_search_key(
 ) -> AppAction {
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) => {
+            if app.confirm_prune_promo {
+                app.confirm_prune_promo = false;
+                return AppAction::None;
+            }
             if app.confirm_send_draft_id.is_some() {
                 app.confirm_send_draft_id = None;
                 return AppAction::None;
@@ -778,6 +787,26 @@ fn handle_search_key(
                 if matches!(entry.draft.status.as_str(), "pending" | "awaiting_ui") {
                     return AppAction::EditDraftInEditor(Box::new(entry.draft.clone()));
                 }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('b'), KeyModifiers::CONTROL) | (KeyCode::F(2), _)
+            if app.scope == ScopeTab::Mail =>
+        {
+            app.sources_view = false;
+            app.confirm_prune_promo = false;
+            app.mail_filter = app.mail_filter.next();
+            trigger_search(app, tx);
+            AppAction::None
+        }
+        (KeyCode::Char('x'), KeyModifiers::CONTROL)
+            if app.scope == ScopeTab::Mail && app.mail_filter == MailFilterTab::Promo =>
+        {
+            if app.confirm_prune_promo {
+                app.confirm_prune_promo = false;
+                spawn_prune_promo_emails(tx.clone(), 90);
+            } else {
+                app.confirm_prune_promo = true;
             }
             AppAction::None
         }
@@ -1502,7 +1531,29 @@ fn execute_slash_command(
             AppAction::None
         }
         "/mail" => {
+            if let Some((tab, q)) = MailFilterTab::from_arg(&rest) {
+                app.mail_filter = tab;
+                open_search_scope(app, ScopeTab::Mail, q, tx);
+            } else {
+                app.mail_filter = MailFilterTab::All;
+                open_search_scope(app, ScopeTab::Mail, rest, tx);
+            }
+            AppAction::None
+        }
+        "/receipts" => {
+            app.mail_filter = MailFilterTab::Receipts;
             open_search_scope(app, ScopeTab::Mail, rest, tx);
+            AppAction::None
+        }
+        "/digest" => {
+            let days = rest
+                .trim()
+                .trim_end_matches('d')
+                .parse::<u32>()
+                .unwrap_or(7)
+                .clamp(1, 90);
+            app.status_banner = Some(format!("Generating {days}d high-signal mail digest…"));
+            spawn_mail_digest(tx.clone(), days);
             AppAction::None
         }
         "/wa" => {
@@ -1573,7 +1624,8 @@ fn execute_slash_command(
                  - `/audit [q]` — live monitor of WhatsApp Command Centre triggers, `/ok` gates, traces & responses\n\
                  - `/history [q]` (`/chats`) — browse, filter, resume, or delete previous chats\n\
                  - `/screen [region|clear|question]` — zero-flash window, exact doc/tmux, or region capture\n\
-                 - `/search [q]`, `/docs`, `/mail`, `/wa`, `/drafts` — full-screen index browser (`Ctrl+F`)\n\
+                 - `/search [q]`, `/docs`, `/mail [core|reply|receipts|promo]`, `/receipts`, `/wa`, `/drafts` — full-screen index browser (`Ctrl+F`)\n\
+                 - `/digest [days]` — zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)\n\
                  - `/contacts [q]` — inspect unified Email + WhatsApp contact graph & aliases\n\
                  - `/protocols [q]` (`/p edit <name>`, `/p new <name>`) — browse, edit (`$EDITOR`), or create TOML recipes\n\
                  - `/p [--dry-run] <name> [note]` — execute or dry-run a composable TOML protocol\n\
@@ -1609,6 +1661,7 @@ fn open_search_scope(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
     app.sources_view = false;
+    app.confirm_prune_promo = false;
     app.select_first_hit_on_results = false;
     app.nav_back = Some(app.mode);
     app.mode = UiMode::Search;
@@ -1666,6 +1719,7 @@ pub fn trigger_search(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent
         app.search_gen,
         app.query.clone(),
         app.scope,
+        app.mail_filter,
     ));
 }
 

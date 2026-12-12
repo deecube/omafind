@@ -164,6 +164,7 @@ pub enum PlanTool {
     ReadDocument,
     SearchContacts,
     SearchWeb,
+    MailTriage,
 }
 
 impl PlanTool {
@@ -175,6 +176,7 @@ impl PlanTool {
             Self::ReadDocument => "read_document",
             Self::SearchContacts => "search_contacts",
             Self::SearchWeb => "search_web",
+            Self::MailTriage => "mail_triage",
         }
     }
 }
@@ -244,6 +246,15 @@ pub fn short_planner_label(model: &str) -> String {
     if let Some(rest) = m.strip_prefix("gemini-4-") {
         return rest.to_string();
     }
+    if let Some(rest) = m.strip_prefix("Gemini 4 ") {
+        // `Gemini 4 Hydrogen (Low)` -> `hydrogen-low`
+        return rest
+            .replace(['(', ')'], " ")
+            .split_whitespace()
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("-");
+    }
     if let Some(rest) = m.strip_prefix("claude-") {
         // Drop dash-separated version segments (`5-5`) while keeping family + effort.
         let parts: Vec<&str> = rest
@@ -279,7 +290,7 @@ pub fn execution_plan_from_local_query_plan(qp: &QueryPlan, model_name: &str) ->
         && (qp.entity.is_some() || !qp.search_query.is_empty())
     {
         let sid = format!("s{}", steps.len() + 1);
-        let q_arg = if qp.entity.is_some() && qp.latest_only {
+        let q_arg = if qp.entity.is_some() && (qp.latest_only || qp.action == PlannedAction::WebVerify) {
             String::new()
         } else {
             qp.search_query.clone()
@@ -552,6 +563,7 @@ Available local DAG tools (max 5 steps total; independent steps share empty `dep
 - `search_documents`: {{\"query\":\"keywords\",\"path_prefix\":\"optional [PROJECT_n] or [PATH_n] or null\",\"limit\":6}}
 - `read_document`: {{\"path\":\"$s2.top_path\",\"start_line\":1}} (depends_on a search_documents step id, or pass [PATH_1] directly)
 - `search_contacts`: {{\"query\":\"[PERSON_1]\"}}
+- `mail_triage`: {{\"mode\":\"digest|await_reply|receipts|stats\",\"since_days\":7,\"limit\":6}} (zero-LLM inbox digest, emails awaiting reply, or recent receipts)
 {web_rule}
 
 Output JSON schema:
@@ -562,7 +574,7 @@ Output JSON schema:
     {{
       \"id\": \"s1\",
       \"label\": \"short 3-6 word label\",
-      \"tool\": \"search_messages|get_thread|search_documents|read_document|search_contacts|search_web\",
+      \"tool\": \"search_messages|get_thread|search_documents|read_document|search_contacts|mail_triage|search_web\",
       \"args\": {{}},
       \"depends_on\": []
     }}

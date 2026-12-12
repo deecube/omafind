@@ -1445,6 +1445,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let (_, msgs, _, sens) = filter_context_for_query(
             "who was the first president of united states?",
@@ -1479,6 +1480,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let draft_prompt = build_user_context_prompt(draft_q, &[], &[aurora_msg], &[], &[], None);
         assert!(draft_prompt.contains("<omafind_draft>"));
@@ -1500,6 +1502,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         let em_msg = MessageHit {
             id: "em_1".into(),
@@ -1514,6 +1517,7 @@ mod tests {
             attachments: vec![],
             score: 0.9,
             archived: false,
+            mail_category: String::new(),
         };
         let msgs = vec![wa_msg, em_msg];
 
@@ -1564,6 +1568,7 @@ mod tests {
             attachments: vec![],
             score: 1.0,
             archived: false,
+            mail_category: String::new(),
         };
         assert_eq!(
             resolve_reply_target_with_wa(

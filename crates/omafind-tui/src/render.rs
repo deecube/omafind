@@ -5,8 +5,8 @@
 use omafind_core::sources::{SourceKind, SourceRef};
 use crate::clipboard::{is_cell_selected, ScreenSnapshot};
 use crate::state::{
-    AppState, ChatTurn, LayoutRegions, PreviewContent, ResultItem, ScopeTab, UiMode,
-    CONTACTS_FILTER_TABS,
+    AppState, ChatTurn, LayoutRegions, MailFilterTab, PreviewContent, ResultItem, ScopeTab,
+    UiMode, CONTACTS_FILTER_TABS,
 };
 use crate::theme::ThemePalette;
 use omafind_core::util::format_unix_local;
@@ -2693,7 +2693,8 @@ fn slash_cmd_meta(cmd: &str, t: &ThemePalette) -> (&'static str, ratatui::style:
         "/plan" | "/deep" | "/screen" => ("AI  ", t.magenta, ""),
         "/agy" => ("AI  ", t.magenta, "Ctrl+G"),
         "/search" => ("FIND", t.accent, "Ctrl+F"),
-        "/docs" | "/images" | "/img" | "/mail" | "/wa" | "/contacts" => ("FIND", t.accent, ""),
+        "/docs" | "/images" | "/img" | "/mail" | "/receipts" | "/wa" | "/contacts" => ("FIND", t.accent, ""),
+        "/digest" => ("MAIL", t.cyan, ""),
         "/copy" => ("ACT ", t.yellow, "Ctrl+Y"),
         "/p" | "/protocols" | "/drafts" | "/roots" | "/reindex" => ("ACT ", t.yellow, ""),
         "/clear" | "/new" => ("SYS ", t.cyan, "Ctrl+L"),
@@ -5477,6 +5478,52 @@ fn draw_results_list(frame: &mut Frame<'_>, app: &AppState, area: Rect, inline_r
 
     let list_area = if inline_recall {
         area
+    } else if app.scope == ScopeTab::Mail && !app.sources_view {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(2),
+            ])
+            .split(area);
+        let hit_n = app.non_ask_hits().len();
+        let right = match (app.items.is_empty(), app.last_search_ms) {
+            (false, Some(ms)) => format!("{} / {} · {ms}ms", sel_idx + 1, app.items.len()),
+            (false, _) => format!("{} / {}", sel_idx + 1, app.items.len()),
+            (true, Some(ms)) => format!("{ms}ms"),
+            (true, None) => String::new(),
+        };
+        draw_pane_micro_header(
+            frame,
+            rows[0],
+            "MAIL",
+            &format!("{} {}", hit_n, if hit_n == 1 { "match" } else { "matches" }),
+            &right,
+            3,
+            2,
+            t,
+            bg,
+        );
+        let mut f_spans = vec![Span::raw("   ")];
+        for tab in MailFilterTab::ALL {
+            let active = tab == app.mail_filter;
+            let st = if active {
+                Style::default()
+                    .fg(t.fg_bright)
+                    .bg(t.bg_selection)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.fg_dim)
+            };
+            f_spans.push(Span::styled(format!(" {} ", tab.label()), st));
+            f_spans.push(Span::raw(" "));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(f_spans)).style(Style::default().bg(bg)),
+            rows[1],
+        );
+        rows[2]
     } else {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -5571,7 +5618,14 @@ fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRo
             let (tag, col) = if msg.connector == "whatsapp" {
                 ("WA  ", t.green)
             } else {
-                ("MAIL", t.cyan)
+                match msg.mail_category.as_str() {
+                    "personal" => ("CORE", t.cyan),
+                    "receipt" => ("RCPT", t.yellow),
+                    "newsletter" => ("NEWS", t.accent),
+                    "automated" => ("AUTO", t.fg_dim),
+                    "promo" => ("PRMO", t.border_muted),
+                    _ => ("MAIL", t.cyan),
+                }
             };
             let raw_title = if msg.subject.trim().is_empty() {
                 &msg.chat_or_folder
@@ -5675,7 +5729,14 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
             let (tag, col) = if msg.connector == "whatsapp" {
                 ("WA  ", t.green)
             } else {
-                ("MAIL", t.cyan)
+                match msg.mail_category.as_str() {
+                    "personal" => ("CORE", t.cyan),
+                    "receipt" => ("RCPT", t.yellow),
+                    "newsletter" => ("NEWS", t.accent),
+                    "automated" => ("AUTO", t.fg_dim),
+                    "promo" => ("PRMO", t.border_muted),
+                    _ => ("MAIL", t.cyan),
+                }
             };
             let raw_title = if msg.subject.trim().is_empty() {
                 &msg.chat_or_folder
@@ -6365,7 +6426,14 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Esc", "chat"),
             ],
             UiMode::Search => {
-                let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope"), ("Ctrl+Y", "copy")];
+                let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope")];
+                if app.scope == ScopeTab::Mail {
+                    v.push(("Ctrl+B", "filter"));
+                    if app.mail_filter == MailFilterTab::Promo {
+                        v.push(("Ctrl+X", "prune >90d"));
+                    }
+                }
+                v.push(("Ctrl+Y", "copy"));
                 if matches!(app.selected_item(), Some(ResultItem::Draft(_))) {
                     v.push(("Ctrl+E", "edit"));
                 }
@@ -6409,6 +6477,17 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Span::raw("   "),
                 Span::styled(
                     "Press Ctrl+X again to permanently delete this saved chat, or Esc to cancel.",
+                    Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(confirm), area);
+            return;
+        }
+        if app.mode == UiMode::Search && app.confirm_prune_promo {
+            let confirm = Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    "Press Ctrl+X again to delete local >90d promo emails (IMAP untouched), or Esc to cancel.",
                     Style::default().fg(t.red).add_modifier(Modifier::BOLD),
                 ),
             ]);
@@ -6866,6 +6945,7 @@ mod tests {
                 attachments: Vec::new(),
                 score: 12.0,
                 archived: false,
+                mail_category: String::new(),
             }),
         ];
         app.selected = 0;
@@ -7332,5 +7412,53 @@ dest = "~/Documents/KIRAN/"
         assert!(spacer_row.trim().is_empty());
         let footer_row: String = (0..100).map(|x| p_buf[(x, py + 4)].symbol()).collect();
         assert!(footer_row.contains("Enter run"));
+
+        // 12. `/mail` view renders MailFilterTab sub-rail and semantic category tags (`CORE`, `RCPT`).
+        let mut m_app = AppState::new(TuiLaunchOptions::default());
+        m_app.mode = UiMode::Search;
+        m_app.scope = ScopeTab::Mail;
+        m_app.mail_filter = MailFilterTab::AwaitReply;
+        m_app.items = vec![
+            ResultItem::Message(omafind_core::db::MessageHit {
+                id: "em-core".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-core".into(),
+                sender: "Priya <priya@acme.org>".into(),
+                subject: "Updated infusion date".into(),
+                sent_at: 1_796_900_000,
+                sensitivity: "private_local".into(),
+                snippet: "Confirmed for next Tuesday.".into(),
+                attachments: Vec::new(),
+                score: 10.0,
+                archived: false,
+                mail_category: "personal".into(),
+            }),
+            ResultItem::Message(omafind_core::db::MessageHit {
+                id: "em-rcpt".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-rcpt".into(),
+                sender: "Stripe <receipts@stripe.com>".into(),
+                subject: "Receipt #441".into(),
+                sent_at: 1_796_890_000,
+                sensitivity: "private_local".into(),
+                snippet: "Amount paid $29".into(),
+                attachments: vec!["receipt.pdf".into()],
+                score: 9.0,
+                archived: false,
+                mail_category: "receipt".into(),
+            }),
+        ];
+        term.draw(|f| draw_ui(f, &mut m_app)).unwrap();
+        let m_buf = term.backend().buffer();
+        let m_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| m_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(m_dump.contains("Await Reply"));
+        assert!(m_dump.contains("Receipts"));
+        assert!(m_dump.contains("CORE"));
+        assert!(m_dump.contains("RCPT"));
     }
 }

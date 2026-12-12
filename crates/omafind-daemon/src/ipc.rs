@@ -732,6 +732,35 @@ async fn dispatch_request(
             .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::MailAwaitReply { items })
         }
+        DaemonRequest::MailDigest { since_days, limit } => {
+            let st = Arc::clone(&state);
+            let user_email = state.config.connectors.email.email_address.clone();
+            let digest = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .mail_digest(&user_email, since_days, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailDigest(digest))
+        }
+        DaemonRequest::MailSearch {
+            query,
+            category,
+            limit,
+        } => {
+            let st = Arc::clone(&state);
+            let hits = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .search_emails_by_category(&query, category.as_deref(), true, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MessageResults { hits })
+        }
         DaemonRequest::MailPrunePromo {
             sender_filter,
             older_than_days,

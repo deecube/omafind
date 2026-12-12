@@ -51,6 +51,15 @@ pub enum MailSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Generate an instant zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)
+    Digest {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove promo/spam emails from local index.db (dry-run by default; never touches IMAP)
     PrunePromo {
         #[arg(long)]
@@ -237,6 +246,96 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                     stats.automated,
                     stats.promo
                 );
+            }
+            Ok(())
+        }
+        MailSubcommand::Digest { days, limit, json } => {
+            let cfg = load_or_init_config()?;
+            let digest = match send_ipc_request(&DaemonRequest::MailDigest {
+                since_days: days,
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailDigest(d)) => d,
+                _ => IndexDb::open(&db_path())?.mail_digest(
+                    &cfg.connectors.email.email_address,
+                    days,
+                    limit,
+                )?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&digest).unwrap_or_else(|_| "{}".into())
+                );
+                return Ok(());
+            }
+            println!(
+                "{} {}",
+                bold("High-Signal Mail Digest"),
+                dim(&format!("(last {}d)", digest.since_days))
+            );
+            println!("------------------------------------------");
+            println!(
+                "  Pulse: {} core · {} receipts · {} newsletters · {} auto · {} promo",
+                green(&digest.stats.personal.to_string()),
+                cyan(&digest.stats.receipt.to_string()),
+                digest.stats.newsletter,
+                dim(&digest.stats.automated.to_string()),
+                yellow(&digest.stats.promo.to_string())
+            );
+            println!();
+            println!(
+                "{}",
+                bold(&format!("Awaiting Reply ({})", digest.awaiting_reply.len()))
+            );
+            if digest.awaiting_reply.is_empty() {
+                println!("  {}", dim("No unanswered human emails in this window."));
+            } else {
+                for item in &digest.awaiting_reply {
+                    println!(
+                        "  {}d  {} — {}",
+                        yellow(&item.days_waiting.to_string()),
+                        bold(&item.sender),
+                        item.subject
+                    );
+                }
+            }
+            println!();
+            println!(
+                "{}",
+                bold(&format!(
+                    "Receipts, Bills & Bookings ({})",
+                    digest.recent_receipts.len()
+                ))
+            );
+            if digest.recent_receipts.is_empty() {
+                println!("  {}", dim("No recent receipts or invoices found."));
+            } else {
+                for r in &digest.recent_receipts {
+                    let ts = format_unix_local(r.sent_at);
+                    let att = if r.attachments.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [att: {}]", r.attachments.join(", "))
+                    };
+                    println!("  {} · {} — {}{}", cyan(&ts), r.sender, bold(&r.subject), dim(&att));
+                }
+            }
+            if !digest.recent_personal.is_empty() {
+                println!();
+                println!(
+                    "{}",
+                    bold(&format!(
+                        "Other Human Mail ({})",
+                        digest.recent_personal.len()
+                    ))
+                );
+                for p in &digest.recent_personal {
+                    let ts = format_unix_local(p.sent_at);
+                    println!("  {} · {} — {}", dim(&ts), p.sender, p.subject);
+                }
             }
             Ok(())
         }

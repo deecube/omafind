@@ -277,6 +277,7 @@ pub(super) async fn dispatch_command(
     let verb_label = match &cmd {
         RemoteCommand::Help => "/help",
         RemoteCommand::Status => "/status",
+        RemoteCommand::Digest { .. } => "/digest",
         RemoteCommand::NewSession => "/new",
         RemoteCommand::Drafts => "/drafts",
         RemoteCommand::Jobs => "/jobs",
@@ -323,6 +324,27 @@ pub(super) async fn dispatch_command(
         RemoteCommand::Status => {
             let text = build_status_text(&state).await;
             let sent = send_cc_reply(&state, jid, "status", &text).await;
+            update_audit_entry(
+                &state,
+                &env.message_id,
+                AuditUpdate {
+                    status: "completed",
+                    response_text: Some(&sent),
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    ..Default::default()
+                },
+            );
+        }
+        RemoteCommand::Digest { since_days } => {
+            let user_email = state.config.connectors.email.email_address.clone();
+            let text = match state.db_reader.lock() {
+                Ok(db) => match db.mail_digest(&user_email, since_days, 6) {
+                    Ok(digest) => digest.format_markdown(),
+                    Err(e) => format!("Failed building mail digest: {e}"),
+                },
+                Err(e) => format!("DB reader busy: {e}"),
+            };
+            let sent = send_cc_reply(&state, jid, "mail digest", &text).await;
             update_audit_entry(
                 &state,
                 &env.message_id,
@@ -707,6 +729,7 @@ fn build_help_text(state: &DaemonState) -> String {
         "**1. Search & AI Memory**".to_string(),
         "• `/ask <question>` — search docs, emails & WhatsApp on-device and answer *(e.g. `/ask latest invoice from Kiran`)*".to_string(),
         "• `/plan <q>` or `/ask --deep --web <q>` — zero-PII cloud planning + local synthesis (`--local` forces offline, `--web` adds live web search)".to_string(),
+        "• `/digest [days]` — zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)".to_string(),
         "• **Follow-ups:** swipe-reply to continue that thread, or use `-c` (last) / `-r <id>` / `--new`".to_string(),
         "• `/ask sessions` (`/chats`) · `/ask clean <id|all>` — list or delete saved WhatsApp AI chats".to_string(),
         String::new(),
@@ -1104,6 +1127,33 @@ async fn handle_run_request(
         "doctor" => {
             let text = build_status_text(state).await;
             let sent = send_cc_reply(state, jid, "run · doctor", &text).await;
+            update_audit_entry(
+                state,
+                &env.message_id,
+                AuditUpdate {
+                    status: "completed",
+                    response_text: Some(&sent),
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        "digest" => {
+            let days = extra_args
+                .first()
+                .and_then(|a| a.trim_end_matches('d').parse::<u32>().ok())
+                .unwrap_or(7)
+                .clamp(1, 90);
+            let user_email = state.config.connectors.email.email_address.clone();
+            let text = match state.db_reader.lock() {
+                Ok(db) => match db.mail_digest(&user_email, days, 6) {
+                    Ok(d) => d.format_markdown(),
+                    Err(e) => format!("Failed building digest: {e}"),
+                },
+                Err(e) => format!("DB reader busy: {e}"),
+            };
+            let sent = send_cc_reply(state, jid, "run · digest", &text).await;
             update_audit_entry(
                 state,
                 &env.message_id,

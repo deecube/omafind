@@ -377,6 +377,7 @@ mod tests {
             attachments: vec![],
             score: 0.0,
             archived: false,
+            mail_category: String::new(),
         };
         let r = SourceRef::from_message(1, &m);
         assert_eq!((r.cite.as_str(), r.kind, r.title.as_str()), ("M1", SourceKind::Wa, "Tea Group"));
