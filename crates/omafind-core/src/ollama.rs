@@ -474,7 +474,7 @@ impl OllamaClient {
             "options": {
                 "temperature": 0.1,
                 "num_ctx": 3072,
-                "num_predict": 384
+                "num_predict": 768
             },
             "messages": messages,
         });
