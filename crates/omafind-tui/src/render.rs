@@ -422,6 +422,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
     let mut right_spans: Vec<Span<'_>> = Vec::new();
     let chip_bg = t.bg_surface;
+    let compact_pill = app.mode != UiMode::Chat || area.width < 92;
     if !app.status.loaded {
         right_spans.push(Span::styled(
             " ◌ connecting… ",
@@ -438,37 +439,57 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     } else if let Some(ref o) = app.status.ollama {
         if app.status.has_cloud_key {
             right_spans.push(Span::styled(" ● ", Style::default().fg(t.green).bg(chip_bg)));
-            right_spans.push(Span::styled(
-                "hybrid ",
-                Style::default().fg(t.fg_dim).bg(chip_bg),
-            ));
-            right_spans.push(Span::styled(
-                format!("{} ", app.status.ai_provider_label),
-                Style::default()
-                    .fg(t.fg_bright)
-                    .bg(chip_bg)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            if compact_pill {
+                right_spans.push(Span::styled(
+                    "hybrid ",
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(chip_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                right_spans.push(Span::styled(
+                    "hybrid ",
+                    Style::default().fg(t.fg_dim).bg(chip_bg),
+                ));
+                right_spans.push(Span::styled(
+                    format!("{} ", app.status.ai_provider_label),
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(chip_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
         } else if o.reachable {
             right_spans.push(Span::styled(" ● ", Style::default().fg(t.green).bg(chip_bg)));
-            right_spans.push(Span::styled(
-                "local ",
-                Style::default().fg(t.fg_dim).bg(chip_bg),
-            ));
-            right_spans.push(Span::styled(
-                format!("{} ", o.chat_model),
-                Style::default()
-                    .fg(t.fg_bright)
-                    .bg(chip_bg)
-                    .add_modifier(Modifier::BOLD),
-            ));
+            if compact_pill {
+                right_spans.push(Span::styled(
+                    "local ",
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(chip_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                right_spans.push(Span::styled(
+                    "local ",
+                    Style::default().fg(t.fg_dim).bg(chip_bg),
+                ));
+                right_spans.push(Span::styled(
+                    format!("{} ", o.chat_model),
+                    Style::default()
+                        .fg(t.fg_bright)
+                        .bg(chip_bg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
         } else {
             right_spans.push(Span::styled(
                 " ● ",
                 Style::default().fg(t.yellow).bg(chip_bg),
             ));
             right_spans.push(Span::styled(
-                "ollama offline ",
+                if compact_pill { "ollama off " } else { "ollama offline " },
                 Style::default().fg(t.yellow).bg(chip_bg),
             ));
         }
@@ -491,14 +512,18 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     }
     right_spans.push(Span::raw("   "));
 
+    let left_line = Line::from(left_spans);
     let right_line = Line::from(right_spans);
-    let right_w = (right_line.width() as u16).min(area.width.saturating_sub(16));
+    let min_left_w = (left_line.width() as u16).min(area.width.saturating_sub(12));
+    let right_w = (right_line.width() as u16)
+        .min(area.width.saturating_sub(min_left_w).max(12))
+        .min(area.width.saturating_sub(16));
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(16), Constraint::Length(right_w)])
+        .constraints([Constraint::Min(min_left_w), Constraint::Length(right_w)])
         .split(area);
 
-    frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
+    frame.render_widget(Paragraph::new(left_line), cols[0]);
     frame.render_widget(Paragraph::new(right_line).right_aligned(), cols[1]);
 }
 
@@ -2932,11 +2957,11 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 "Ask a follow-up, search live, or type /help…"
             }
         }
-        UiMode::Search => "Filter docs, emails, WhatsApp, drafts (Esc returns to Chat)…",
-        UiMode::History => "Filter previous chats by title, prompt, or answer (Enter resumes, Esc returns)…",
-        UiMode::Audit => "Filter triggers by verb, command, /ok code, trace, or reply (Tab status, Esc returns)…",
-        UiMode::Contacts => "Filter contacts by name, email, handle, or alias (Tab channel, Enter messages, Esc back)…",
-        UiMode::Protocols => "Filter protocols — or type a new name and press Ctrl+N (Enter / Ctrl+E edits in $EDITOR)…",
+        UiMode::Search => "Filter docs, mail, WhatsApp & drafts…",
+        UiMode::History => "Filter saved chats by title, prompt, or answer…",
+        UiMode::Audit => "Filter triggers by verb, command, /ok code, or trace…",
+        UiMode::Contacts => "Filter contacts by name, email, handle, or alias…",
+        UiMode::Protocols => "Filter recipes — or type a name + Ctrl+N to create…",
     };
 
     let input_line = if app.query.is_empty() {
@@ -2945,7 +2970,10 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 " ❯ ",
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(placeholder, Style::default().fg(t.fg_dim)),
+            Span::styled(
+                truncate_line(placeholder, inner_width.max(12)),
+                Style::default().fg(t.fg_dim),
+            ),
         ])
     } else {
         Line::from(vec![
@@ -6349,98 +6377,238 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
 fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let t = app.theme;
-    let popup = centered_rect(72, 70, area);
+    let popup = centered_rect(76, 74, area);
     app.last_layout.modal = popup;
     frame.render_widget(Clear, popup);
 
+    let inner_w = popup.width.saturating_sub(6) as usize;
+    let label_w = 13usize;
+    let val_w = inner_w.saturating_sub(label_w + 3).max(16);
+    let kv_row = |label: &str, spans: Vec<Span<'static>>| -> Line<'static> {
+        let mut row = vec![
+            Span::styled("▎ ", Style::default().fg(t.border_muted)),
+            Span::styled(
+                format!("{label:<label_w$}"),
+                Style::default().fg(t.fg_dim),
+            ),
+        ];
+        row.extend(spans);
+        Line::from(row)
+    };
+
     let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "✦ omafind",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
+            Span::styled(
+                "Observability & Health",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
         Line::styled(
-            "omafind Observability & Health",
-            Style::default()
-                .fg(t.accent)
-                .add_modifier(Modifier::BOLD),
+            "─".repeat(inner_w.min(72)),
+            Style::default().fg(t.border_muted),
         ),
         Line::raw(""),
     ];
 
     if app.status.running {
-        lines.push(Line::raw(format!(
-            "Daemon:     running (pid {})",
-            app.status.pid.unwrap_or(0)
-        )));
+        lines.push(kv_row(
+            "Daemon",
+            vec![
+                Span::styled("● ", Style::default().fg(t.green)),
+                Span::styled(
+                    format!("running (pid {})", app.status.pid.unwrap_or(0)),
+                    Style::default().fg(t.fg_bright),
+                ),
+            ],
+        ));
     } else {
-        lines.push(Line::styled(
-            "Daemon:     offline (start: systemctl --user start omafind-d.service)",
-            Style::default().fg(t.red),
+        lines.push(kv_row(
+            "Daemon",
+            vec![
+                Span::styled("○ ", Style::default().fg(t.red)),
+                Span::styled(
+                    "offline (systemctl --user start omafind-d.service)",
+                    Style::default().fg(t.red),
+                ),
+            ],
         ));
     }
 
     if let Some(ref s) = app.status.stats {
         let pct = (s.embedded_chunks_count * 100)
             .checked_div(s.chunk_count)
-            .unwrap_or(0);
-        lines.push(Line::raw(format!(
-            "Documents:  {} ({} chunks, {} embedded · {pct}%)",
-            s.document_count, s.chunk_count, s.embedded_chunks_count
-        )));
-        lines.push(Line::raw(format!(
-            "Messages:   {} total ({} email, {} WhatsApp)",
-            s.message_count, s.email_count, s.whatsapp_count
-        )));
-        lines.push(Line::raw(format!(
-            "Drafts:     {} pending | Artifacts: {} | DB: {} KiB",
-            s.pending_drafts_count,
-            s.artifact_count,
-            s.db_size_bytes / 1024
-        )));
+            .unwrap_or(0)
+            .min(100);
+        let filled = (pct / 10).min(10);
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+        lines.push(kv_row(
+            "Index",
+            vec![
+                Span::styled(
+                    format!(
+                        "{} docs · {} chunks · {} drafts",
+                        format_comma_usize(s.document_count),
+                        format_comma_usize(s.chunk_count),
+                        s.pending_drafts_count
+                    ),
+                    Style::default().fg(t.fg),
+                ),
+            ],
+        ));
+        lines.push(kv_row(
+            "Vectors",
+            vec![
+                Span::styled(bar, Style::default().fg(t.cyan)),
+                Span::styled(
+                    format!(
+                        "  {pct}% ({}/{})",
+                        format_comma_usize(s.embedded_chunks_count),
+                        format_comma_usize(s.chunk_count)
+                    ),
+                    Style::default().fg(t.fg_dim),
+                ),
+            ],
+        ));
+        lines.push(kv_row(
+            "Messages",
+            vec![Span::styled(
+                format!(
+                    "{} total ({} email · {} WhatsApp)",
+                    format_comma_usize(s.message_count),
+                    format_comma_usize(s.email_count),
+                    format_comma_usize(s.whatsapp_count)
+                ),
+                Style::default().fg(t.fg),
+            )],
+        ));
+        lines.push(kv_row(
+            "Storage",
+            vec![Span::styled(
+                format!(
+                    "{} artifacts · {} KiB SQLCipher",
+                    format_comma_usize(s.artifact_count),
+                    format_comma_usize((s.db_size_bytes / 1024) as usize)
+                ),
+                Style::default().fg(t.fg_dim),
+            )],
+        ));
     }
 
     if let Some(ref o) = app.status.ollama {
-        lines.push(Line::raw(format!(
-            "Ollama:     {} ({}) — chat:{} embed:{}",
-            if o.reachable { "online" } else { "offline" },
-            o.url,
-            o.chat_model,
-            o.embed_model
-        )));
+        let dot_col = if o.reachable && o.has_chat_model && o.has_embed_model {
+            t.green
+        } else if o.reachable {
+            t.yellow
+        } else {
+            t.red
+        };
+        let chat_lbl = if o.has_chat_model { "ready" } else { "missing" };
+        let emb_lbl = if o.has_embed_model { "ready" } else { "missing" };
+        lines.push(kv_row(
+            "Ollama",
+            vec![
+                Span::styled("● ", Style::default().fg(dot_col)),
+                Span::styled(
+                    truncate_line(
+                        &format!(
+                            "{} · chat {} ({chat_lbl}) · embed {} ({emb_lbl})",
+                            if o.reachable { "online" } else { "offline" },
+                            o.chat_model,
+                            o.embed_model
+                        ),
+                        val_w,
+                    ),
+                    Style::default().fg(t.fg),
+                ),
+            ],
+        ));
     }
 
-    lines.push(Line::raw(format!(
-        "Cloud AI:   {} (key={}) · Tavily web={}",
-        if app.status.ai_provider_label.is_empty() {
-            "ollama"
-        } else {
-            &app.status.ai_provider_label
-        },
-        app.status.has_cloud_key,
-        app.status.has_tavily_key
-    )));
-    lines.push(Line::raw(format!(
-        "Connectors: email={} ({}) · whatsapp={}",
-        app.status.email_enabled,
-        app.status.email_address.as_deref().unwrap_or("unset"),
-        app.status.whatsapp_enabled
-    )));
+    let cloud_lbl = if app.status.ai_provider_label.is_empty() {
+        "local only".to_string()
+    } else if app.status.has_cloud_key {
+        format!("{} (key set)", app.status.ai_provider_label)
+    } else {
+        format!("{} (no key)", app.status.ai_provider_label)
+    };
+    lines.push(kv_row(
+        "Cloud AI",
+        vec![
+            Span::styled(
+                if app.status.has_cloud_key { "● " } else { "· " },
+                Style::default().fg(if app.status.has_cloud_key { t.green } else { t.fg_dim }),
+            ),
+            Span::styled(truncate_line(&cloud_lbl, val_w), Style::default().fg(t.fg)),
+        ],
+    ));
+    lines.push(kv_row(
+        "Tavily Web",
+        vec![
+            Span::styled(
+                if app.status.has_tavily_key { "● " } else { "· " },
+                Style::default().fg(if app.status.has_tavily_key { t.cyan } else { t.fg_dim }),
+            ),
+            Span::styled(
+                if app.status.has_tavily_key { "enabled" } else { "disabled" },
+                Style::default().fg(t.fg),
+            ),
+        ],
+    ));
+    lines.push(kv_row(
+        "Connectors",
+        vec![Span::styled(
+            truncate_line(
+                &format!(
+                    "email: {} ({}) · whatsapp: {}",
+                    if app.status.email_enabled { "on" } else { "off" },
+                    app.status.email_address.as_deref().unwrap_or("unset"),
+                    if app.status.whatsapp_enabled { "on" } else { "off" }
+                ),
+                val_w,
+            ),
+            Style::default().fg(t.fg),
+        )],
+    ));
     if !app.status.roots.is_empty() {
-        lines.push(Line::raw(format!("Roots:      {}", app.status.roots.join(", "))));
+        lines.push(kv_row(
+            "Roots",
+            vec![Span::styled(
+                truncate_line(&app.status.roots.join(" · "), val_w),
+                Style::default().fg(t.fg_dim),
+            )],
+        ));
     }
     if let Some(ms) = app.last_search_ms {
-        lines.push(Line::raw(format!("Last query: {ms} ms")));
+        lines.push(kv_row(
+            "Last Query",
+            vec![Span::styled(
+                format!("{ms} ms"),
+                Style::default().fg(t.accent),
+            )],
+        ));
     }
 
     lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        "Press Ctrl+O or Esc to close.",
-        Style::default().fg(t.fg_dim),
-    ));
+    lines.push(Line::from(vec![
+        Span::styled("Ctrl+O", Style::default().fg(t.fg)),
+        Span::styled(" / ", Style::default().fg(t.border_muted)),
+        Span::styled("Esc", Style::default().fg(t.fg)),
+        Span::styled(" close", Style::default().fg(t.fg_dim)),
+    ]));
 
     let block = Block::default()
-        .title(Span::styled(" Observability ", Style::default().fg(t.fg_dim)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(t.accent))
         .style(Style::default().bg(t.bg_surface).fg(t.fg))
-        .padding(Padding::uniform(1));
+        .padding(Padding::new(2, 2, 1, 1));
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -7024,5 +7192,43 @@ dest = "~/Documents/KIRAN/"
             .join("\n");
         assert!(fresh_dump.contains("GETTING STARTED"));
         assert!(fresh_dump.contains("omafind setup"));
+
+        // 9. Compact Search top bar preserves all scope tabs cleanly alongside condensed status pill.
+        let mut search_app = AppState::new(TuiLaunchOptions::default());
+        search_app.mode = UiMode::Search;
+        search_app.status.loaded = true;
+        search_app.status.running = true;
+        search_app.status.has_cloud_key = true;
+        search_app.status.has_tavily_key = true;
+        search_app.status.ai_provider_label = "groq/llama-3.3-70b-versatile".into();
+        search_app.status.ollama = Some(omafind_core::ollama::OllamaHealth {
+            enabled: true,
+            url: "http://127.0.0.1:11434".into(),
+            reachable: true,
+            chat_model: "qwen3.5:2b".into(),
+            embed_model: "nomic-embed-text".into(),
+            has_chat_model: true,
+            has_embed_model: true,
+            available_models: Vec::new(),
+        });
+        small_term.draw(|f| draw_ui(f, &mut search_app)).unwrap();
+        let sr_buf = small_term.backend().buffer();
+        let top_row: String = (0..80).map(|x| sr_buf[(x, 1)].symbol()).collect();
+        assert!(top_row.contains("Drafts"));
+        assert!(top_row.contains("hybrid"));
+        assert!(top_row.contains("web"));
+
+        // 10. Observability modal renders vector progress bar and structured status rows.
+        search_app.status.stats = land_app.status.stats.clone();
+        search_app.show_observability = true;
+        term.draw(|f| draw_ui(f, &mut search_app)).unwrap();
+        let obs_buf = term.backend().buffer();
+        let obs_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| obs_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(obs_dump.contains("Observability & Health"));
+        assert!(obs_dump.contains("██████████"));
+        assert!(obs_dump.contains("100%"));
     }
 }
