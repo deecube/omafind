@@ -1529,3 +1529,36 @@ pub fn spawn_prune_promo_emails(tx: mpsc::UnboundedSender<WorkerEvent>, older_th
         }
     });
 }
+
+pub fn spawn_mail_feedback(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    target: String,
+    positive: bool,
+    forced_category: &'static str,
+) {
+    tokio::spawn(async move {
+        let reason = if positive { "tui_boost" } else { "tui_mute" };
+        match send_ipc_request(&DaemonRequest::MailFeedback {
+            target: target.clone(),
+            positive,
+            delta: 10.0,
+            forced_category: Some(forced_category.to_string()),
+            reason: reason.to_string(),
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailAffinity(rec)) => {
+                let verb = if positive { "VIP boosted" } else { "Muted" };
+                let _ = tx.send(WorkerEvent::Banner(format!(
+                    "Learned: {verb} {} -> {} (score {:+.1})",
+                    rec.target_key, rec.forced_category, rec.affinity_score
+                )));
+                spawn_status_refresh(tx);
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Feedback failed: {message}")));
+            }
+            _ => {}
+        }
+    });
+}

@@ -395,7 +395,16 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_messages_sender_lower ON messages(LOWER(sender));
          CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));
          CREATE INDEX IF NOT EXISTS idx_messages_thread_archived ON messages(thread_id, archived);
-         CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;",
+         CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS mail_affinity (
+             target_key TEXT PRIMARY KEY,
+             affinity_score REAL NOT NULL DEFAULT 0.0,
+             forced_category TEXT NOT NULL DEFAULT '',
+             positive_events INTEGER NOT NULL DEFAULT 0,
+             negative_events INTEGER NOT NULL DEFAULT 0,
+             last_event_at INTEGER NOT NULL DEFAULT 0,
+             last_reason TEXT NOT NULL DEFAULT ''
+         );",
     )
     .map_err(|e| format!("Failed creating performance indexes: {e}"))?;
 

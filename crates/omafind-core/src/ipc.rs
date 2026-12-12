@@ -1,9 +1,9 @@
 //! Unix-socket NDJSON IPC protocol DTOs, same-UID peer authentication, and client transport.
 
 use crate::db::{
-    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAwaitReplyItem,
-    MailDigest, MailPruneResult, MailSenderStat, MailTriageStats, MessageHit, MessageRecord,
-    RemoteAuditRecord,
+    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAffinityRecord,
+    MailAwaitReplyItem, MailDigest, MailPruneResult, MailSenderStat, MailTriageStats, MessageHit,
+    MessageRecord, RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -232,6 +232,23 @@ pub enum DaemonRequest {
         #[serde(default)]
         dry_run: bool,
     },
+    /// Records explicit or implicit preference feedback (`boost` VIP / `mute` promo) on a sender/domain.
+    MailFeedback {
+        target: String,
+        positive: bool,
+        delta: f64,
+        #[serde(default)]
+        forced_category: Option<String>,
+        reason: String,
+    },
+    /// Lists learned sender & domain affinities (VIPs, muted promos, behavioral engagement scores).
+    MailAffinities {
+        limit: usize,
+    },
+    /// Clears any learned override/affinity entry for a sender or domain and re-triages cleanly.
+    MailClearFeedback {
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +404,13 @@ pub enum DaemonResponse {
     },
     MailDigest(MailDigest),
     MailPruned(MailPruneResult),
+    MailAffinity(MailAffinityRecord),
+    MailAffinities {
+        items: Vec<MailAffinityRecord>,
+    },
+    MailFeedbackCleared {
+        removed: bool,
+    },
     Error {
         message: String,
     },
@@ -421,6 +445,7 @@ impl DaemonRequest {
                 | Self::MailAwaitReply { .. }
                 | Self::MailDigest { .. }
                 | Self::MailSearch { .. }
+                | Self::MailAffinities { .. }
         )
     }
 }

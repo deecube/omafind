@@ -90,6 +90,7 @@ impl IndexDb {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        let affinities = super::mail_triage::load_affinity_map_conn(&tx);
         let mut count = 0usize;
         let mut newly_inserted_contacts: Vec<(String, String, i64)> = Vec::new();
         {
@@ -141,7 +142,8 @@ impl IndexDb {
                 let attachments_json =
                     serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
                 let mail_cat = if m.connector == "email" {
-                    super::mail_triage::classify_email_message(
+                    super::mail_triage::classify_email_with_learned_overrides(
+                        &affinities,
                         &clean_sender,
                         &clean_subject,
                         &clean_body,
@@ -1025,10 +1027,12 @@ impl IndexDb {
         sql.push_str(" ORDER BY rank ASC, m.sent_at DESC LIMIT ?");
         bind.push(Value::Integer((limit * 3) as i64));
 
+        let affinities = super::mail_triage::load_affinity_map_conn(&self.conn);
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
                 let conn_kind: String = row.get(1)?;
+                let sender: String = row.get(4)?;
                 let body: String = row.get(8)?;
                 let att_raw: String = row.get(9)?;
                 let rank: f64 = row.get(10)?;
@@ -1036,6 +1040,7 @@ impl IndexDb {
                 let mail_cat: String = row.get(12)?;
                 let cat_bonus = if conn_kind == "email" {
                     super::mail_triage::MailCategory::search_bonus(&mail_cat)
+                        + super::mail_triage::affinity_bonus_for_sender(&affinities, &sender)
                 } else {
                     0.0
                 };
@@ -1044,7 +1049,7 @@ impl IndexDb {
                     connector: conn_kind,
                     chat_or_folder: row.get(2)?,
                     thread_id: row.get(3)?,
-                    sender: row.get(4)?,
+                    sender,
                     subject: row.get(5)?,
                     sent_at: row.get(6)?,
                     sensitivity: row.get(7)?,

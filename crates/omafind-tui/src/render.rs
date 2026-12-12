@@ -6537,6 +6537,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
                     v.push(("←→/Ctrl+B", "filter"));
+                    if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email") {
+                        v.push(("Alt+M/V", "mute/vip"));
+                    }
                     if app.mail_filter == MailFilterTab::Promo {
                         v.push(("Ctrl+X", "prune >90d"));
                     }
@@ -7594,6 +7597,7 @@ dest = "~/Documents/KIRAN/"
                 days_waiting: 2,
                 snippet: "Share form.".into(),
                 category: "personal".into(),
+                ..Default::default()
             }],
             recent_receipts: Vec::new(),
             recent_personal: Vec::new(),

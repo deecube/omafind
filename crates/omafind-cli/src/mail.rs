@@ -74,6 +74,31 @@ pub enum MailSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Teach omafind to mute a sender or domain as promo/noise (lowers affinity & updates index)
+    Mute {
+        /// Sender email address or domain (e.g. talk@tickertape.in or tickertape.in)
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Teach omafind that a sender or domain is high-signal VIP (boosts search & Await Reply)
+    Boost {
+        /// Sender email address or domain (e.g. kiranpapv3@medybizpharma.com)
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect learned sender/domain preferences & adaptive engagement scores
+    Prefs {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reset learned preference overrides for a sender or domain
+    Forget {
+        target: String,
+    },
 }
 
 pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
@@ -378,6 +403,126 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                     "[omafind] Deleted {} promo/noise email(s) from local index.db (remote IMAP untouched).",
                     res.deleted
                 );
+            }
+            Ok(())
+        }
+        MailSubcommand::Mute { target, json } => {
+            let rec = match send_ipc_request(&DaemonRequest::MailFeedback {
+                target: target.clone(),
+                positive: false,
+                delta: 10.0,
+                forced_category: Some("promo".into()),
+                reason: "cli_mute".into(),
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailAffinity(r)) => r,
+                _ => IndexDb::open(&db_path())?.record_mail_feedback(
+                    &target,
+                    false,
+                    10.0,
+                    Some("promo"),
+                    "cli_mute",
+                )?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "[omafind] Learned mute for {} -> category={} (score: {:.1})",
+                    bold(&rec.target_key),
+                    yellow(&rec.forced_category),
+                    rec.affinity_score
+                );
+            }
+            Ok(())
+        }
+        MailSubcommand::Boost { target, json } => {
+            let rec = match send_ipc_request(&DaemonRequest::MailFeedback {
+                target: target.clone(),
+                positive: true,
+                delta: 10.0,
+                forced_category: Some("personal".into()),
+                reason: "cli_boost".into(),
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailAffinity(r)) => r,
+                _ => IndexDb::open(&db_path())?.record_mail_feedback(
+                    &target,
+                    true,
+                    10.0,
+                    Some("personal"),
+                    "cli_boost",
+                )?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rec).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "[omafind] Learned VIP boost for {} -> category={} (score: +{:.1})",
+                    bold(&rec.target_key),
+                    green(&rec.forced_category),
+                    rec.affinity_score
+                );
+            }
+            Ok(())
+        }
+        MailSubcommand::Prefs { limit, json } => {
+            let items = match send_ipc_request(&DaemonRequest::MailAffinities { limit }).await {
+                Ok(DaemonResponse::MailAffinities { items }) => items,
+                _ => IndexDb::open(&db_path())?.list_mail_affinities(limit)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                );
+                return Ok(());
+            }
+            if items.is_empty() {
+                println!("No learned sender preferences yet (omafind learns from opens, drafts & mute/boost).");
+                return Ok(());
+            }
+            println!("{}", bold("Learned Mail Preferences & Behavioral Affinity"));
+            println!("------------------------------------------------");
+            for it in items {
+                let cat = if it.forced_category.is_empty() {
+                    "auto".into()
+                } else {
+                    it.forced_category.clone()
+                };
+                println!(
+                    "  {:>+6.1}  [{:<8}]  +{} -{}  {}  {}",
+                    it.affinity_score,
+                    cat,
+                    it.positive_events,
+                    it.negative_events,
+                    bold(&it.target_key),
+                    dim(&format!("({})", it.last_reason))
+                );
+            }
+            Ok(())
+        }
+        MailSubcommand::Forget { target } => {
+            let removed = match send_ipc_request(&DaemonRequest::MailClearFeedback {
+                target: target.clone(),
+            })
+            .await
+            {
+                Ok(DaemonResponse::MailFeedbackCleared { removed }) => removed,
+                _ => IndexDb::open(&db_path())?.clear_mail_feedback(&target)?,
+            };
+            if removed {
+                println!("[omafind] Forgot learned affinity override for {target}.");
+            } else {
+                println!("No learned preference entry matched '{target}'.");
             }
             Ok(())
         }

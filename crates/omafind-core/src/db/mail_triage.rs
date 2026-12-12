@@ -67,8 +67,25 @@ pub fn classify_email_message(
     let sender_l = sender.trim().to_ascii_lowercase();
     let subj_l = subject.trim().to_ascii_lowercase();
     let folder_l = folder.trim().to_ascii_lowercase();
-    let body_head: String = body.chars().take(4000).collect();
-    let body_l = body_head.to_ascii_lowercase();
+    let body_head: String = body.chars().take(3500).collect();
+    let total_chars = body.chars().count();
+    let body_tail: String = if total_chars > 3500 {
+        body.chars()
+            .skip(total_chars.saturating_sub(2800))
+            .collect()
+    } else {
+        String::new()
+    };
+    let has_preheader_pad = body_head.contains("            ");
+    let body_l = if body_tail.is_empty() {
+        body_head.to_ascii_lowercase()
+    } else {
+        format!(
+            "{}\n{}",
+            body_head.to_ascii_lowercase(),
+            body_tail.to_ascii_lowercase()
+        )
+    };
     let att_l = attachments_json.to_ascii_lowercase();
 
     let id = parse_identity(sender);
@@ -81,12 +98,17 @@ pub fn classify_email_message(
     let has_unsubscribe = body_l.contains("unsubscribe")
         || body_l.contains("manage preferences")
         || body_l.contains("update your preferences")
+        || body_l.contains("update preferences")
         || body_l.contains("email preferences")
+        || body_l.contains("subscription preferences")
+        || body_l.contains("you are receiving this")
+        || body_l.contains("you're receiving this")
         || body_l.contains("do not wish to receive")
         || body_l.contains("don't wish to receive")
         || body_l.contains("no longer wish to receive")
         || body_l.contains("stop receiving")
         || body_l.contains("opt out")
+        || body_l.contains("opt-out")
         || body_l.contains("view in browser")
         || body_l.contains("view in web browser")
         || body_l.contains("view this email in your browser")
@@ -188,6 +210,13 @@ pub fn classify_email_message(
         || sender_l.contains("sales@")
         || (sender_l.contains("newsletter@") && has_promo_subj);
 
+    let is_role_blast = (addr.starts_with("talk@")
+        || addr.starts_with("hello@")
+        || addr.starts_with("updates@")
+        || addr.starts_with("team@")
+        || addr.starts_with("digest@"))
+        && (has_unsubscribe || has_preheader_pad || has_esp_tracking);
+
     if folder_l.contains("spam") || folder_l.contains("junk") {
         return MailCategory::Promo;
     }
@@ -197,7 +226,11 @@ pub fn classify_email_message(
         return MailCategory::Receipt;
     }
 
-    if promo_sender || has_promo_subj || (has_unsubscribe && has_promo_body) {
+    if promo_sender
+        || has_promo_subj
+        || (has_unsubscribe && has_promo_body)
+        || (has_preheader_pad && has_promo_body)
+    {
         return MailCategory::Promo;
     }
 
@@ -262,7 +295,7 @@ pub fn classify_email_message(
         return MailCategory::Newsletter;
     }
 
-    if auto_addr || has_unsubscribe {
+    if auto_addr || has_unsubscribe || is_role_blast || (has_preheader_pad && !subj_l.starts_with("re:")) {
         return MailCategory::Automated;
     }
 
@@ -292,7 +325,7 @@ pub struct MailSenderStat {
     pub last_sent_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailAwaitReplyItem {
     pub thread_id: String,
     pub sender: String,
@@ -301,6 +334,21 @@ pub struct MailAwaitReplyItem {
     pub days_waiting: i64,
     pub snippet: String,
     pub category: String,
+    #[serde(default)]
+    pub signal_score: f64,
+    #[serde(default)]
+    pub signal_reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MailAffinityRecord {
+    pub target_key: String,
+    pub affinity_score: f64,
+    pub forced_category: String,
+    pub positive_events: usize,
+    pub negative_events: usize,
+    pub last_event_at: i64,
+    pub last_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,7 +509,131 @@ fn fmt_ymd(ts: i64) -> String {
     full.split_whitespace().next().unwrap_or(&full).to_string()
 }
 
+pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let tl = t.to_ascii_lowercase();
+    if let Some(addr) = tl.strip_prefix("addr:") {
+        let addr = addr.trim();
+        return (!addr.is_empty()).then(|| (format!("addr:{addr}"), false));
+    }
+    if let Some(dom) = tl.strip_prefix("domain:") {
+        let dom = dom.trim().trim_start_matches('@');
+        return (!dom.is_empty() && dom.contains('.')).then(|| (format!("domain:{dom}"), true));
+    }
+    let id = parse_identity(t);
+    if !id.email_addr.is_empty() && id.email_addr.contains('@') {
+        return Some((format!("addr:{}", id.email_addr), false));
+    }
+    let dom = tl.trim_start_matches('@');
+    if dom.contains('.') && !dom.contains(char::is_whitespace) && !dom.contains('@') {
+        return Some((format!("domain:{dom}"), true));
+    }
+    None
+}
+
+fn email_domain_of(addr: &str) -> &str {
+    addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("")
+}
+
+fn is_shared_webmail_domain(dom: &str) -> bool {
+    matches!(
+        dom,
+        "gmail.com"
+            | "googlemail.com"
+            | "icloud.com"
+            | "me.com"
+            | "mac.com"
+            | "outlook.com"
+            | "hotmail.com"
+            | "live.com"
+            | "yahoo.com"
+            | "yahoo.co.in"
+            | "proton.me"
+            | "protonmail.com"
+    )
+}
+
+pub(crate) fn load_affinity_map_conn(conn: &Connection) -> HashMap<String, (f64, String)> {
+    let mut out = HashMap::new();
+    let Ok(mut stmt) =
+        conn.prepare("SELECT target_key, affinity_score, forced_category FROM mail_affinity")
+    else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        out.insert(row.0, (row.1, row.2));
+    }
+    out
+}
+
+pub(crate) fn affinity_bonus_for_sender(
+    affinities: &HashMap<String, (f64, String)>,
+    sender: &str,
+) -> f64 {
+    if affinities.is_empty() {
+        return 0.0;
+    }
+    let id = parse_identity(sender);
+    if id.email_addr.is_empty() {
+        return 0.0;
+    }
+    let addr_score = affinities
+        .get(&format!("addr:{}", id.email_addr))
+        .map(|(s, _)| *s)
+        .unwrap_or(0.0);
+    let dom = email_domain_of(&id.email_addr);
+    let dom_score = if dom.is_empty() {
+        0.0
+    } else {
+        affinities
+            .get(&format!("domain:{dom}"))
+            .map(|(s, _)| *s)
+            .unwrap_or(0.0)
+    };
+    (addr_score + 0.4 * dom_score).clamp(-12.0, 12.0) * 0.25
+}
+
+pub(crate) fn classify_email_with_learned_overrides(
+    affinities: &HashMap<String, (f64, String)>,
+    sender: &str,
+    subject: &str,
+    body: &str,
+    attachments_json: &str,
+    folder: &str,
+) -> MailCategory {
+    let id = parse_identity(sender);
+    if !id.email_addr.is_empty() {
+        if let Some((_, forced)) = affinities.get(&format!("addr:{}", id.email_addr)) {
+            if !forced.is_empty() {
+                return MailCategory::from_str_loose(forced);
+            }
+        }
+        let dom = email_domain_of(&id.email_addr);
+        if !dom.is_empty() {
+            if let Some((_, forced)) = affinities.get(&format!("domain:{dom}")) {
+                if !forced.is_empty() {
+                    return MailCategory::from_str_loose(forced);
+                }
+            }
+        }
+    }
+    classify_email_message(sender, subject, body, attachments_json, folder)
+}
+
 pub(crate) fn backfill_unclassified_emails(conn: &Connection) -> Result<(), String> {
+    let affinities = load_affinity_map_conn(conn);
     let rows_vec: Vec<(String, String, String, String, String, String)> = {
         let mut stmt = conn
             .prepare(
@@ -495,7 +667,8 @@ pub(crate) fn backfill_unclassified_emails(conn: &Connection) -> Result<(), Stri
             .prepare("UPDATE messages SET mail_category = ?1 WHERE id = ?2")
             .map_err(|e| e.to_string())?;
         for (id, sender, subj, body, att, folder) in rows_vec {
-            let cat = classify_email_message(&sender, &subj, &body, &att, &folder);
+            let cat =
+                classify_email_with_learned_overrides(&affinities, &sender, &subj, &body, &att, &folder);
             upd.execute(params![cat.as_str(), &id])
                 .map_err(|e| e.to_string())?;
         }
@@ -555,6 +728,7 @@ impl IndexDb {
     /// or all (`force_all = true`) email rows inside a single transaction, and strips unneeded
     /// embeddings from `promo` / `automated` noise to keep vector sweeps lean.
     pub fn triage_all_emails(&mut self, force_all: bool) -> Result<MailTriageStats, String> {
+        let affinities = load_affinity_map_conn(&self.conn);
         let items: Vec<(String, String, String, String, String, String, String)> = {
             let sql = if force_all {
                 "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category
@@ -591,7 +765,14 @@ impl IndexDb {
                     .prepare("UPDATE messages SET mail_category = ?1 WHERE id = ?2")
                     .map_err(|e| e.to_string())?;
                 for (id, sender, subj, body, att, folder, old_cat) in items {
-                    let new_cat = classify_email_message(&sender, &subj, &body, &att, &folder);
+                    let new_cat = classify_email_with_learned_overrides(
+                        &affinities,
+                        &sender,
+                        &subj,
+                        &body,
+                        &att,
+                        &folder,
+                    );
                     if new_cat.as_str() != old_cat {
                         upd.execute(params![new_cat.as_str(), &id])
                             .map_err(|e| e.to_string())?;
@@ -749,8 +930,177 @@ impl IndexDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Finds active personal email threads within `since_days` where the newest message came from
-    /// someone else (neither `user_email` nor a Sent folder), indicating you may owe a reply.
+    /// Records explicit or implicit behavioral feedback on a sender address or domain, updating
+    /// `mail_affinity` (`-12.0 ..= 12.0`) and immediately re-tagging matching indexed emails when
+    /// `forced_category` (`"personal" | "receipt" | "newsletter" | "automated" | "promo"`) is set.
+    pub fn record_mail_feedback(
+        &mut self,
+        target: &str,
+        positive: bool,
+        delta: f64,
+        forced_category: Option<&str>,
+        reason: &str,
+    ) -> Result<MailAffinityRecord, String> {
+        let (target_key, is_domain) = normalize_affinity_key(target)
+            .ok_or_else(|| format!("Invalid sender or domain for feedback: '{target}'"))?;
+        let now = unix_secs();
+        let clean_forced = forced_category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| MailCategory::from_str_loose(s).as_str().to_string())
+            .unwrap_or_default();
+
+        let prev: Option<(f64, String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT affinity_score, forced_category, positive_events, negative_events
+                 FROM mail_affinity WHERE target_key = ?1",
+                params![&target_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+
+        let signed_delta = if positive { delta.abs() } else { -delta.abs() };
+        let (prev_score, prev_forced, prev_pos, prev_neg) = prev.unwrap_or((0.0, String::new(), 0, 0));
+        // Passive opens cap out at +6.0 so browsing never swamps an explicit +10 VIP or -10 mute.
+        let new_score = if clean_forced.is_empty() && signed_delta.abs() < 1.5 {
+            (prev_score + signed_delta).clamp(-8.0, 6.0)
+        } else {
+            (prev_score + signed_delta).clamp(-12.0, 12.0)
+        };
+        let new_forced = if !clean_forced.is_empty() {
+            clean_forced.clone()
+        } else {
+            prev_forced
+        };
+        let new_pos = prev_pos + i64::from(positive);
+        let new_neg = prev_neg + i64::from(!positive);
+
+        self.conn
+            .execute(
+                "INSERT INTO mail_affinity
+                    (target_key, affinity_score, forced_category, positive_events, negative_events, last_event_at, last_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(target_key) DO UPDATE SET
+                    affinity_score = excluded.affinity_score,
+                    forced_category = excluded.forced_category,
+                    positive_events = excluded.positive_events,
+                    negative_events = excluded.negative_events,
+                    last_event_at = excluded.last_event_at,
+                    last_reason = excluded.last_reason",
+                params![&target_key, new_score, &new_forced, new_pos, new_neg, now, reason],
+            )
+            .map_err(|e| e.to_string())?;
+
+        // Propagate partial domain affinity on non-webmail domains for explicit feedback so future
+        // aliases from the same marketing domain inherit the signal automatically.
+        if !is_domain && delta.abs() >= 2.5 {
+            if let Some(addr) = target_key.strip_prefix("addr:") {
+                let dom = email_domain_of(addr);
+                if !dom.is_empty() && !is_shared_webmail_domain(dom) {
+                    let dom_key = format!("domain:{dom}");
+                    let dom_delta = if positive { 2.5 } else { -3.5 };
+                    let _ = self.conn.execute(
+                        "INSERT INTO mail_affinity
+                            (target_key, affinity_score, forced_category, positive_events, negative_events, last_event_at, last_reason)
+                         VALUES (?1, ?2, '', ?3, ?4, ?5, ?6)
+                         ON CONFLICT(target_key) DO UPDATE SET
+                            affinity_score = MAX(-12.0, MIN(12.0, mail_affinity.affinity_score + ?2)),
+                            positive_events = mail_affinity.positive_events + ?3,
+                            negative_events = mail_affinity.negative_events + ?4,
+                            last_event_at = ?5,
+                            last_reason = ?6",
+                        params![
+                            &dom_key,
+                            dom_delta,
+                            i64::from(positive),
+                            i64::from(!positive),
+                            now,
+                            reason
+                        ],
+                    );
+                }
+            }
+        }
+
+        // Apply explicit forced category immediately across existing emails from this target.
+        if !clean_forced.is_empty() {
+            if is_domain {
+                if let Some(dom) = target_key.strip_prefix("domain:") {
+                    let pat = format!("%@{dom}%");
+                    let _ = self.conn.execute(
+                        "UPDATE messages SET mail_category = ?1
+                         WHERE connector = 'email' AND LOWER(sender) LIKE ?2",
+                        params![&clean_forced, &pat],
+                    );
+                }
+            } else if let Some(addr) = target_key.strip_prefix("addr:") {
+                let pat = format!("%{addr}%");
+                let _ = self.conn.execute(
+                    "UPDATE messages SET mail_category = ?1
+                     WHERE connector = 'email' AND LOWER(sender) LIKE ?2",
+                    params![&clean_forced, &pat],
+                );
+            }
+        }
+
+        Ok(MailAffinityRecord {
+            target_key,
+            affinity_score: new_score,
+            forced_category: new_forced,
+            positive_events: new_pos as usize,
+            negative_events: new_neg as usize,
+            last_event_at: now,
+            last_reason: reason.to_string(),
+        })
+    }
+
+    pub fn list_mail_affinities(&self, limit: usize) -> Result<Vec<MailAffinityRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT target_key, affinity_score, forced_category, positive_events, negative_events, last_event_at, last_reason
+                 FROM mail_affinity
+                 ORDER BY ABS(affinity_score) DESC, last_event_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| {
+                Ok(MailAffinityRecord {
+                    target_key: r.get(0)?,
+                    affinity_score: r.get(1)?,
+                    forced_category: r.get(2)?,
+                    positive_events: r.get::<_, i64>(3).unwrap_or(0) as usize,
+                    negative_events: r.get::<_, i64>(4).unwrap_or(0) as usize,
+                    last_event_at: r.get(5)?,
+                    last_reason: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn clear_mail_feedback(&mut self, target: &str) -> Result<bool, String> {
+        let Some((target_key, _)) = normalize_affinity_key(target) else {
+            return Ok(false);
+        };
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM mail_affinity WHERE target_key = ?1",
+                params![&target_key],
+            )
+            .map_err(|e| e.to_string())?;
+        if n > 0 {
+            let _ = self.triage_all_emails(true);
+        }
+        Ok(n > 0)
+    }
+
+    /// Behavioral Relationship & Signal Intelligence across email history, drafts, and learned
+    /// `mail_affinity` — scores true bilateral correspondents (e.g. active threads you reply to)
+    /// high while automatically suppressing one-way broadcast blasts.
     pub fn mail_awaiting_reply(
         &self,
         user_email: &str,
@@ -758,9 +1108,91 @@ impl IndexDb {
         limit: usize,
     ) -> Result<Vec<MailAwaitReplyItem>, String> {
         let now = unix_secs();
-        let cutoff = now.saturating_sub((since_days.max(1) as i64) * 86_400);
+        let days = since_days.max(1);
+        let cutoff = now.saturating_sub((days as i64) * 86_400);
         let user_email_l = user_email.trim().to_ascii_lowercase();
 
+        // 1. Build behavioral graph across sent mail, drafts, and inbound sender volume.
+        let mut replied_addrs: HashSet<String> = HashSet::new();
+        let mut replied_domains: HashSet<String> = HashSet::new();
+        let mut bilateral_threads: HashSet<String> = HashSet::new();
+        let mut inbound_addr_counts: HashMap<String, usize> = HashMap::new();
+        let mut inbound_dom_counts: HashMap<String, usize> = HashMap::new();
+
+        {
+            let mut graph_stmt = self
+                .conn
+                .prepare(
+                    "SELECT thread_id, chat_or_folder, sender, recipients_json
+                     FROM messages WHERE connector = 'email'",
+                )
+                .map_err(|e| e.to_string())?;
+            let grows = graph_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in grows {
+                let (tid, folder, sender, recips_json) = r.map_err(|e| e.to_string())?;
+                let folder_l = folder.to_ascii_lowercase();
+                let s_id = parse_identity(&sender);
+                let is_user_msg = folder_l.contains("sent")
+                    || (!user_email_l.is_empty() && s_id.email_addr == user_email_l);
+                if is_user_msg {
+                    bilateral_threads.insert(tid);
+                    if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
+                        for rec in recips {
+                            let rid = parse_identity(&rec);
+                            if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
+                                let dom = email_domain_of(&rid.email_addr).to_string();
+                                replied_addrs.insert(rid.email_addr);
+                                if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
+                                    replied_domains.insert(dom);
+                                }
+                            }
+                        }
+                    }
+                } else if !s_id.email_addr.is_empty() {
+                    let dom = email_domain_of(&s_id.email_addr).to_string();
+                    *inbound_addr_counts.entry(s_id.email_addr).or_insert(0) += 1;
+                    if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
+                        *inbound_dom_counts.entry(dom).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Draft recipients are also explicit user engagement signals.
+        if let Ok(mut dstmt) = self
+            .conn
+            .prepare("SELECT to_json FROM drafts WHERE connector = 'email'")
+        {
+            if let Ok(drows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in drows.flatten() {
+                    if let Ok(tos) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for to in tos {
+                            let rid = parse_identity(&to);
+                            if !rid.email_addr.is_empty() {
+                                let dom = email_domain_of(&rid.email_addr).to_string();
+                                replied_addrs.insert(rid.email_addr);
+                                if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
+                                    replied_domains.insert(dom);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let affinities = load_affinity_map_conn(&self.conn);
+
+        // 2. Gather recent latest-per-thread candidates and rank by composite signal strength.
         let mut stmt = self
             .conn
             .prepare(
@@ -785,8 +1217,8 @@ impl IndexDb {
             })
             .map_err(|e| e.to_string())?;
 
-        let mut seen_threads = std::collections::HashSet::new();
-        let mut out = Vec::new();
+        let mut seen_threads = HashSet::new();
+        let mut scored_out = Vec::new();
         for row in rows {
             let (thread_id, folder, sender, subject, sent_at, body, cat) =
                 row.map_err(|e| e.to_string())?;
@@ -807,7 +1239,105 @@ impl IndexDb {
             if is_automated_email_address(&sender_id.email_addr) {
                 continue;
             }
-            out.push(MailAwaitReplyItem {
+
+            let dom = email_domain_of(&sender_id.email_addr);
+            let (addr_aff, addr_forced) = affinities
+                .get(&format!("addr:{}", sender_id.email_addr))
+                .cloned()
+                .unwrap_or((0.0, String::new()));
+            let (dom_aff, dom_forced) = if !dom.is_empty() {
+                affinities
+                    .get(&format!("domain:{dom}"))
+                    .cloned()
+                    .unwrap_or((0.0, String::new()))
+            } else {
+                (0.0, String::new())
+            };
+
+            let effective_forced = if !addr_forced.is_empty() {
+                addr_forced.as_str()
+            } else {
+                dom_forced.as_str()
+            };
+            if matches!(
+                effective_forced,
+                "promo" | "automated" | "newsletter" | "receipt"
+            ) {
+                continue;
+            }
+            let combined_aff = addr_aff + 0.5 * dom_aff;
+            if combined_aff <= -3.0 {
+                continue;
+            }
+
+            let replied_addr = replied_addrs.contains(&sender_id.email_addr);
+            let replied_dom = !dom.is_empty() && replied_domains.contains(dom);
+            let is_bilateral = bilateral_threads.contains(&thread_id);
+            let inbound_addr = inbound_addr_counts
+                .get(&sender_id.email_addr)
+                .copied()
+                .unwrap_or(1);
+            let inbound_dom = inbound_dom_counts.get(dom).copied().unwrap_or(1);
+
+            let subj_l = subject.trim().to_ascii_lowercase();
+            let is_re_thread = subj_l.starts_with("re:")
+                || subj_l.starts_with("re :")
+                || subj_l.starts_with("fwd:")
+                || subj_l.contains("[ticket");
+
+            // One-way bulk broadcast guard: repeated inbound messages from a sender/domain the
+            // user has NEVER emailed or replied to (and isn't a Re: thread or VIP) are blasts, not
+            // human emails waiting for a reply.
+            if !replied_addr
+                && !replied_dom
+                && !is_bilateral
+                && !is_re_thread
+                && addr_aff < 1.5
+                && (inbound_addr >= 3 || inbound_dom >= 4)
+            {
+                continue;
+            }
+
+            let mut score = 0.0_f64;
+            let mut reasons: Vec<&str> = Vec::new();
+            if replied_addr {
+                score += 6.0;
+                reasons.push("correspondent");
+            } else if replied_dom {
+                score += 3.0;
+                reasons.push("known domain");
+            }
+            if is_bilateral {
+                score += 3.5;
+                reasons.push("replied thread");
+            } else if is_re_thread {
+                score += 2.5;
+                reasons.push("reply thread");
+            }
+            let body_l: String = body.chars().take(1200).collect::<String>().to_ascii_lowercase();
+            let has_ask = body_l.contains('?')
+                || body_l.contains("please share")
+                || body_l.contains("kindly ")
+                || body_l.contains("awaiting")
+                || body_l.contains("reminder")
+                || body_l.contains("confirm");
+            if has_ask {
+                score += 2.0;
+                reasons.push("direct ask");
+            }
+            if combined_aff.abs() >= 0.2 {
+                score += combined_aff;
+                if combined_aff >= 3.0 {
+                    reasons.push("learned interest");
+                }
+            }
+            if inbound_addr >= 2 && !replied_addr && !is_re_thread {
+                score -= 2.0;
+            }
+            let age_days = ((now - sent_at).max(0) as f64) / 86_400.0;
+            score += (2.0 * (1.0 - (age_days / (days as f64))).clamp(0.0, 1.0)).max(0.0);
+
+            scored_out.push(MailAwaitReplyItem {
                 thread_id,
                 sender,
                 subject,
@@ -819,12 +1349,19 @@ impl IndexDb {
                 } else {
                     cat
                 },
+                signal_score: (score * 10.0).round() / 10.0,
+                signal_reason: reasons.join(" · "),
             });
-            if out.len() >= limit.clamp(1, 100) {
-                break;
-            }
         }
-        Ok(out)
+
+        scored_out.sort_by(|a, b| {
+            b.signal_score
+                .partial_cmp(&a.signal_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.sent_at.cmp(&a.sent_at))
+        });
+        scored_out.truncate(limit.clamp(1, 100));
+        Ok(scored_out)
     }
 
     /// Safely deletes matching `promo` (and optionally `automated`) email rows from local `index.db`
@@ -1278,5 +1815,159 @@ mod tests {
             )
             .expect("sender recent");
         assert_eq!(sender_recent[0].id, "m4");
+    }
+
+    #[test]
+    fn behavioral_graph_and_adaptive_feedback_suppress_blasts_and_rank_signal() {
+        // 1. Preheader space padding + footer unsubscribe past char 4000 is caught automatically.
+        let padded_body = format!(
+            "Place orders, set trading rules.{}Copy, paste, done. {} Click here to unsubscribe.",
+            " ".repeat(40),
+            "word ".repeat(900)
+        );
+        assert_ne!(
+            classify_email_message(
+                "Tickertape Global <talk@tickertape.example>",
+                "5 ways to put your AI to work",
+                &padded_body,
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Personal
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_file = dir.path().join("adapt.db");
+        let mut db = IndexDb::open_with_key(
+            &db_file,
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        )
+        .expect("test db");
+        let now = unix_secs();
+
+        db.upsert_messages_batch(&[
+            // Unsolicited one-way sender with >=3 inbound mails & 0 user replies
+            MessageInput {
+                id: "b1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-blast-1".into(),
+                sender: "Marketing Bot <news@blast.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "AI stocks today".into(),
+                sent_at: now - 300,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Read our latest note on markets.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "b2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-blast-2".into(),
+                sender: "Marketing Bot <news@blast.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Why rupee moved".into(),
+                sent_at: now - 600,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Markets note.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "b3".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-blast-3".into(),
+                sender: "Marketing Bot <news@blast.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "US portfolio ideas".into(),
+                sent_at: now - 900,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Explore stocks.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            // User previously sent an email to Kiran -> proven bilateral correspondent!
+            MessageInput {
+                id: "k_sent".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent".into(),
+                thread_id: "t-kiran".into(),
+                sender: "Me <me@acme.org>".into(),
+                recipients: vec!["kiranpapv3@medybiz.example".into()],
+                subject: "Re: Keytruda PAP".into(),
+                sent_at: now - 5 * 86_400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Sharing details.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "k_in".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-kiran".into(),
+                sender: "kiran papv3 <kiranpapv3@medybiz.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "RE: Keytruda PAP".into(),
+                sent_at: now - 2 * 86_400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Kindly share the Infusion Confirmation Form.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            // Cold one-off human email (only 1 inbound, newer timestamp than Kiran)
+            MessageInput {
+                id: "c1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-cold".into(),
+                sender: "Alex <alex@partner.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Quick question".into(),
+                sent_at: now - 3600,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Can we meet Friday?".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .expect("upsert");
+
+        let waiting = db
+            .mail_awaiting_reply("me@acme.org", 30, 10)
+            .expect("awaiting");
+        let tids: Vec<&str> = waiting.iter().map(|w| w.thread_id.as_str()).collect();
+        // Proven correspondent Kiran outranks cold Alex despite being older; 3-email one-way blast is suppressed!
+        assert_eq!(tids, vec!["t-kiran", "t-cold"]);
+        assert!(waiting[0].signal_score > waiting[1].signal_score);
+        assert!(waiting[0].signal_reason.contains("correspondent"));
+
+        // Explicit negative feedback muting Alex immediately drops Alex from Awaiting Reply & sets promo!
+        let rec = db
+            .record_mail_feedback("alex@partner.example", false, 10.0, Some("promo"), "tui_mute")
+            .expect("mute");
+        assert_eq!(rec.forced_category, "promo");
+        let waiting2 = db
+            .mail_awaiting_reply("me@acme.org", 30, 10)
+            .expect("awaiting after mute");
+        assert_eq!(waiting2.len(), 1);
+        assert_eq!(waiting2[0].thread_id, "t-kiran");
+
+        // Re-triaging all emails preserves learned override!
+        db.triage_all_emails(true).expect("retriage");
+        let promos = db
+            .search_emails_by_category("", Some("promo"), true, 10)
+            .expect("promo search");
+        assert!(promos.iter().any(|m| m.thread_id == "t-cold"));
+
+        // Forget restores cleanly.
+        assert!(db.clear_mail_feedback("alex@partner.example").expect("forget"));
+        let waiting3 = db
+            .mail_awaiting_reply("me@acme.org", 30, 10)
+            .expect("awaiting restored");
+        assert_eq!(waiting3.len(), 2);
     }
 }

@@ -8,9 +8,9 @@ use crate::state::{
 use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
     spawn_load_contact_messages, spawn_load_contacts, spawn_load_protocols_view,
-    spawn_load_remote_audit, spawn_mail_digest, spawn_preview, spawn_prune_promo_emails,
-    spawn_reindex, spawn_resolve_draft, spawn_roots_command, spawn_screen_capture, spawn_search,
-    WorkerEvent,
+    spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback, spawn_preview,
+    spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft, spawn_roots_command,
+    spawn_screen_capture, spawn_search, WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -840,6 +840,22 @@ fn handle_search_key(
                 spawn_prune_promo_emails(tx.clone(), 90);
             } else {
                 app.confirm_prune_promo = true;
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('m'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item() {
+                if msg.connector == "email" && !msg.sender.trim().is_empty() {
+                    spawn_mail_feedback(tx.clone(), msg.sender.clone(), false, "promo");
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('v'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item() {
+                if msg.connector == "email" && !msg.sender.trim().is_empty() {
+                    spawn_mail_feedback(tx.clone(), msg.sender.clone(), true, "personal");
+                }
             }
             AppAction::None
         }

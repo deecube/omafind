@@ -340,6 +340,39 @@ async fn dispatch_request(
             })
             .await
             .map_err(|e| e.to_string())??;
+
+            // Quietly reinforce engagement when opening a non-automated email thread.
+            let own_email = state
+                .config
+                .connectors
+                .email
+                .email_address
+                .trim()
+                .to_ascii_lowercase();
+            if let Some(target_sender) = messages
+                .iter()
+                .rev()
+                .find(|m| {
+                    m.connector == "email"
+                        && !m.chat_or_folder.to_ascii_lowercase().contains("sent")
+                        && (own_email.is_empty() || !m.sender.to_ascii_lowercase().contains(&own_email))
+                })
+                .map(|m| m.sender.clone())
+            {
+                let bg = Arc::clone(&state);
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(mut db) = bg.db.try_lock() {
+                        let _ = db.record_mail_feedback(
+                            &target_sender,
+                            true,
+                            0.25,
+                            None,
+                            "thread_opened",
+                        );
+                    }
+                });
+            }
+
             Ok(DaemonResponse::ThreadMessages {
                 messages,
                 total_count,
@@ -419,10 +452,10 @@ async fn dispatch_request(
                     (to, cc, atts)
                 };
                 let db = st.db.lock().map_err(|e| e.to_string())?;
-                db.create_draft(
+                let created = db.create_draft(
                     &DraftInput {
-                        connector: conn,
-                        to: clean_to,
+                        connector: conn.clone(),
+                        to: clean_to.clone(),
                         cc: clean_cc,
                         subject,
                         body,
@@ -430,7 +463,22 @@ async fn dispatch_request(
                         reply_to_message_id,
                     },
                     DRAFT_TTL_SECS,
-                )
+                )?;
+                drop(db);
+                if conn == "email" {
+                    if let Ok(mut wdb) = st.db.lock() {
+                        for rec in &clean_to {
+                            let _ = wdb.record_mail_feedback(
+                                rec,
+                                true,
+                                3.0,
+                                Some("personal"),
+                                "draft_composed",
+                            );
+                        }
+                    }
+                }
+                Ok(created)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -783,6 +831,54 @@ async fn dispatch_request(
                 state.notify_update("email");
             }
             Ok(DaemonResponse::MailPruned(result))
+        }
+        DaemonRequest::MailFeedback {
+            target,
+            positive,
+            delta,
+            forced_category,
+            reason,
+        } => {
+            let st = Arc::clone(&state);
+            let rec = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.record_mail_feedback(
+                    &target,
+                    positive,
+                    delta,
+                    forced_category.as_deref(),
+                    &reason,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("email");
+            Ok(DaemonResponse::MailAffinity(rec))
+        }
+        DaemonRequest::MailAffinities { limit } => {
+            let st = Arc::clone(&state);
+            let items = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .list_mail_affinities(limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailAffinities { items })
+        }
+        DaemonRequest::MailClearFeedback { target } => {
+            let st = Arc::clone(&state);
+            let removed = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.clear_mail_feedback(&target)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if removed {
+                state.notify_update("email");
+            }
+            Ok(DaemonResponse::MailFeedbackCleared { removed })
         }
     }
 }
