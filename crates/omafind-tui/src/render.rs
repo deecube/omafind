@@ -105,8 +105,9 @@ fn draw_chat_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             Constraint::Length(1),                            // Subtle inset hairline
             Constraint::Min(5),                               // Padded transcript / welcome
             Constraint::Length(slash_height + recall_height), // Slash menu OR Live Recall Peek / Drawer
-            Constraint::Length(3),                            // Sculpted prompt bar
-            Constraint::Length(1),                            // Minimal footer
+            Constraint::Length(3),                            // Recessed 3-row prompt card
+            Constraint::Length(1),                            // Breathing space above command hints
+            Constraint::Length(1),                            // Minimal footer command hints
             Constraint::Length(1),                            // Bottom breathing space
         ])
         .split(area);
@@ -124,117 +125,56 @@ fn draw_chat_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     }
     app.last_layout.prompt = outer[5];
     draw_prompt_bar(frame, app, outer[5]);
-    draw_footer(frame, app, outer[6]);
+    draw_footer(frame, app, outer[7]);
+}
+
+/// Shared layout skeleton for all split-pane views (`Search`, `History`, `Audit`, `Contacts`, `Protocols`)
+/// with uniform breathing gaps above the split panes and above the footer command hints.
+fn draw_split_mode_layout<F>(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, draw_split: F)
+where
+    F: FnOnce(&mut Frame<'_>, &mut AppState, Rect),
+{
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Top breathing space
+            Constraint::Length(1), // Top header & scope bar
+            Constraint::Length(1), // Inset hairline
+            Constraint::Length(3), // Recessed 3-row filter card
+            Constraint::Length(1), // Breathing space between filter card & panes
+            Constraint::Min(6),    // Split results / list | preview
+            Constraint::Length(1), // Breathing space above command hints
+            Constraint::Length(1), // Footer command hints
+            Constraint::Length(1), // Bottom breathing space
+        ])
+        .split(area);
+
+    draw_top_bar(frame, app, outer[1]);
+    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
+    app.last_layout.prompt = outer[3];
+    draw_prompt_bar(frame, app, outer[3]);
+    draw_split(frame, app, outer[5]);
+    draw_footer(frame, app, outer[7]);
 }
 
 fn draw_search_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top breathing space
-            Constraint::Length(1), // Top scope & status bar
-            Constraint::Length(1), // Inset hairline
-            Constraint::Length(3), // Open-sided search bar
-            Constraint::Min(6),    // Clean split results | preview
-            Constraint::Length(1), // Footer
-            Constraint::Length(1), // Bottom breathing space
-        ])
-        .split(area);
-
-    draw_top_bar(frame, app, outer[1]);
-    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
-    app.last_layout.prompt = outer[3];
-    draw_prompt_bar(frame, app, outer[3]);
-    draw_main_split(frame, app, outer[4]);
-    draw_footer(frame, app, outer[5]);
+    draw_split_mode_layout(frame, app, area, draw_main_split);
 }
 
 fn draw_history_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top breathing space
-            Constraint::Length(1), // Top header bar
-            Constraint::Length(1), // Inset hairline
-            Constraint::Length(3), // Filter bar
-            Constraint::Min(6),    // Split: sessions list | live chat preview
-            Constraint::Length(1), // Footer
-            Constraint::Length(1), // Bottom breathing space
-        ])
-        .split(area);
-
-    draw_top_bar(frame, app, outer[1]);
-    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
-    app.last_layout.prompt = outer[3];
-    draw_prompt_bar(frame, app, outer[3]);
-    draw_history_split(frame, app, outer[4]);
-    draw_footer(frame, app, outer[5]);
+    draw_split_mode_layout(frame, app, area, draw_history_split);
 }
 
 fn draw_audit_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top breathing space
-            Constraint::Length(1), // Top header bar with status filter pills
-            Constraint::Length(1), // Inset hairline
-            Constraint::Length(3), // Filter bar
-            Constraint::Min(6),    // Split: WhatsApp triggers | execution trace & response
-            Constraint::Length(1), // Footer
-            Constraint::Length(1), // Bottom breathing space
-        ])
-        .split(area);
-
-    draw_top_bar(frame, app, outer[1]);
-    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
-    app.last_layout.prompt = outer[3];
-    draw_prompt_bar(frame, app, outer[3]);
-    draw_audit_split(frame, app, outer[4]);
-    draw_footer(frame, app, outer[5]);
+    draw_split_mode_layout(frame, app, area, draw_audit_split);
 }
 
 fn draw_contacts_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top breathing space
-            Constraint::Length(1), // Top header bar with channel filter pills
-            Constraint::Length(1), // Inset hairline
-            Constraint::Length(3), // Filter bar
-            Constraint::Min(6),    // Split: contacts list | contact card & recent messages
-            Constraint::Length(1), // Footer
-            Constraint::Length(1), // Bottom breathing space
-        ])
-        .split(area);
-
-    draw_top_bar(frame, app, outer[1]);
-    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
-    app.last_layout.prompt = outer[3];
-    draw_prompt_bar(frame, app, outer[3]);
-    draw_contacts_split(frame, app, outer[4]);
-    draw_footer(frame, app, outer[5]);
+    draw_split_mode_layout(frame, app, area, draw_contacts_split);
 }
 
 fn draw_protocols_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Top breathing space
-            Constraint::Length(1), // Top header bar
-            Constraint::Length(1), // Inset hairline
-            Constraint::Length(3), // Filter / new-protocol bar
-            Constraint::Min(6),    // Split: recipes list | steps + TOML inspector
-            Constraint::Length(1), // Footer
-            Constraint::Length(1), // Bottom breathing space
-        ])
-        .split(area);
-
-    draw_top_bar(frame, app, outer[1]);
-    draw_inset_hairline(frame, outer[2], app.theme.border_muted, 3);
-    app.last_layout.prompt = outer[3];
-    draw_prompt_bar(frame, app, outer[3]);
-    draw_protocols_split(frame, app, outer[4]);
-    draw_footer(frame, app, outer[5]);
+    draw_split_mode_layout(frame, app, area, draw_protocols_split);
 }
 
 fn draw_inset_hairline(
@@ -7284,8 +7224,8 @@ dest = "~/Documents/KIRAN/"
         // 11. Prompt card renders full-height 3-row left rail on recessed surface with exact cursor alignment.
         let mut p_app = AppState::new(TuiLaunchOptions::default());
         p_app.mode = UiMode::Chat;
-        p_app.query = "/ask".into();
-        p_app.cursor_pos = 4;
+        p_app.query = "/pr".into();
+        p_app.cursor_pos = 3;
         term.draw(|f| draw_ui(f, &mut p_app)).unwrap();
         let p_buf = term.backend().buffer();
         let py = p_app.last_layout.prompt.y;
@@ -7295,5 +7235,10 @@ dest = "~/Documents/KIRAN/"
         }
         assert_eq!(p_buf[(6, py + 1)].symbol(), "❯");
         assert_eq!(p_buf[(8, py + 1)].symbol(), "/");
+        // Spacer row directly below prompt card is blank before footer command hints (`py + 4`).
+        let spacer_row: String = (0..100).map(|x| p_buf[(x, py + 3)].symbol()).collect();
+        assert!(spacer_row.trim().is_empty());
+        let footer_row: String = (0..100).map(|x| p_buf[(x, py + 4)].symbol()).collect();
+        assert!(footer_row.contains("Enter run"));
     }
 }
