@@ -341,38 +341,6 @@ async fn dispatch_request(
             .await
             .map_err(|e| e.to_string())??;
 
-            // Quietly reinforce engagement when opening a non-automated email thread.
-            let own_email = state
-                .config
-                .connectors
-                .email
-                .email_address
-                .trim()
-                .to_ascii_lowercase();
-            if let Some(target_sender) = messages
-                .iter()
-                .rev()
-                .find(|m| {
-                    m.connector == "email"
-                        && !m.chat_or_folder.to_ascii_lowercase().contains("sent")
-                        && (own_email.is_empty() || !m.sender.to_ascii_lowercase().contains(&own_email))
-                })
-                .map(|m| m.sender.clone())
-            {
-                let bg = Arc::clone(&state);
-                tokio::task::spawn_blocking(move || {
-                    if let Ok(mut db) = bg.db.try_lock() {
-                        let _ = db.record_mail_feedback(
-                            &target_sender,
-                            true,
-                            0.25,
-                            None,
-                            "thread_opened",
-                        );
-                    }
-                });
-            }
-
             Ok(DaemonResponse::ThreadMessages {
                 messages,
                 total_count,
@@ -879,6 +847,20 @@ async fn dispatch_request(
                 state.notify_update("email");
             }
             Ok(DaemonResponse::MailFeedbackCleared { removed })
+        }
+        DaemonRequest::MailLearnEngagement {
+            topic_text,
+            senders,
+            weight,
+            reason,
+        } => {
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut db) = st.db.try_lock() {
+                    db.record_engagement_signal(&topic_text, &senders, weight, &reason);
+                }
+            });
+            Ok(DaemonResponse::MailEngagementRecorded)
         }
     }
 }

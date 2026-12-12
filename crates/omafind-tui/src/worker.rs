@@ -194,7 +194,7 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
         let (status_res, digest_res) = tokio::join!(
             send_ipc_request(&DaemonRequest::Status),
             send_ipc_request(&DaemonRequest::MailDigest {
-                since_days: 7,
+                since_days: 14,
                 limit: 3,
             }),
         );
@@ -1560,5 +1560,17 @@ pub fn spawn_mail_feedback(
             }
             _ => {}
         }
+    });
+}
+
+pub fn spawn_learn_engagement(topic_text: String, senders: Vec<String>, reason: &'static str) {
+    tokio::spawn(async move {
+        let _ = send_ipc_request(&DaemonRequest::MailLearnEngagement {
+            topic_text,
+            senders,
+            weight: 0.45,
+            reason: reason.to_string(),
+        })
+        .await;
     });
 }

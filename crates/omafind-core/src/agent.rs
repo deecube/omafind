@@ -2502,6 +2502,43 @@ pub async fn run_agent_turn<F>(
     cfg: &OmafindConfig,
     ai_creds: &AiCredentials,
     opts: AgentTurnOptions,
+    memory: ConversationMemory,
+    on_event: F,
+) -> Result<AgentTurnOutcome, String>
+where
+    F: FnMut(AgentEvent) + Send,
+{
+    let q_for_learn = opts.query.clone();
+    let res = run_agent_turn_inner(cfg, ai_creds, opts, memory, on_event).await;
+    if let Ok(ref outcome) = res {
+        if !outcome.local_sources.is_empty() && outcome.route_label != "digest" {
+            let mail_senders: Vec<String> = outcome
+                .local_sources
+                .iter()
+                .filter(|s| s.kind == crate::sources::SourceKind::Mail && !s.subtitle.is_empty())
+                .map(|s| s.subtitle.clone())
+                .collect();
+            let topic_text = q_for_learn;
+            if !topic_text.trim().is_empty() || !mail_senders.is_empty() {
+                tokio::spawn(async move {
+                    let _ = send_ipc_request(&DaemonRequest::MailLearnEngagement {
+                        topic_text,
+                        senders: mail_senders,
+                        weight: 0.75,
+                        reason: "ask_query".into(),
+                    })
+                    .await;
+                });
+            }
+        }
+    }
+    res
+}
+
+async fn run_agent_turn_inner<F>(
+    cfg: &OmafindConfig,
+    ai_creds: &AiCredentials,
+    opts: AgentTurnOptions,
     mut memory: ConversationMemory,
     mut on_event: F,
 ) -> Result<AgentTurnOutcome, String>

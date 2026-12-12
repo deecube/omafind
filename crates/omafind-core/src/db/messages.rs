@@ -1038,9 +1038,16 @@ impl IndexDb {
                 let rank: f64 = row.get(10)?;
                 let archived_int: i64 = row.get(11)?;
                 let mail_cat: String = row.get(12)?;
+                let subj: String = row.get(5)?;
+                let snippet = center_snippet(&redact_secrets(&body), terms, 1000);
                 let cat_bonus = if conn_kind == "email" {
                     super::mail_triage::MailCategory::search_bonus(&mail_cat)
-                        + super::mail_triage::affinity_bonus_for_sender(&affinities, &sender)
+                        + super::mail_triage::affinity_bonus_for_message(
+                            &affinities,
+                            &sender,
+                            &subj,
+                            &snippet,
+                        )
                 } else {
                     0.0
                 };
@@ -1050,10 +1057,10 @@ impl IndexDb {
                     chat_or_folder: row.get(2)?,
                     thread_id: row.get(3)?,
                     sender,
-                    subject: row.get(5)?,
+                    subject: subj,
                     sent_at: row.get(6)?,
                     sensitivity: row.get(7)?,
-                    snippet: center_snippet(&redact_secrets(&body), terms, 1000),
+                    snippet,
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
                     score: ((-rank) + cat_bonus).max(0.01),
                     archived: archived_int != 0,

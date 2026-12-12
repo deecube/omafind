@@ -5,8 +5,8 @@
 use omafind_core::sources::{SourceKind, SourceRef};
 use crate::clipboard::{is_cell_selected, ScreenSnapshot};
 use crate::state::{
-    AppState, ChatTurn, LayoutRegions, MailFilterTab, PreviewContent, ResultItem, ScopeTab,
-    UiMode, CONTACTS_FILTER_TABS,
+    AppState, ChatTurn, LandingJumpAction, LayoutRegions, MailFilterTab, PreviewContent,
+    ResultItem, ScopeTab, UiMode, CONTACTS_FILTER_TABS,
 };
 use crate::theme::ThemePalette;
 use omafind_core::util::format_unix_local;
@@ -480,9 +480,12 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     let mut abs_image_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
     // `(absolute line index, turn index, source index)` for every rendered Sources row.
     let mut abs_source_rows: Vec<(usize, usize, usize)> = Vec::new();
+    let mut abs_landing_rows: Vec<(usize, LandingJumpAction)> = Vec::new();
 
     if app.turns.is_empty() {
-        lines.extend(build_welcome_lines(app, inner_width));
+        let (welcome, welcome_hits) = build_welcome_lines(app, inner_width);
+        lines.extend(welcome);
+        abs_landing_rows = welcome_hits;
     } else {
         let show_tools = app.show_tool_details;
         let show_sources = app.show_sources;
@@ -645,6 +648,16 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 .then(|| (content_top.saturating_add((y - top) as u16), ti, si))
         })
         .collect();
+    app.landing_hitboxes = abs_landing_rows
+        .iter()
+        .filter_map(|&(abs, action)| {
+            let prefix_end = abs.min(lines.len());
+            let y: usize = lines[..prefix_end].iter().map(line_visual_rows).sum();
+            let top = scroll_y as usize;
+            (y >= top && y < top + visible_height)
+                .then(|| (content_top.saturating_add((y - top) as u16), action))
+        })
+        .collect();
 
     // Pre-compute visual Y coordinates for any native Sixel image slots before moving `lines`.
     let slot_wrapped_ys: Vec<usize> = abs_image_slots
@@ -785,9 +798,13 @@ fn format_compact_root_label(raw: &str) -> (String, Option<&'static str>) {
     (short_path_display(trimmed), None)
 }
 
-fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
+fn build_welcome_lines(
+    app: &AppState,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<(usize, LandingJumpAction)>) {
     let t = &app.theme;
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut hits: Vec<(usize, LandingJumpAction)> = Vec::new();
     let usable_w = width.clamp(36, 104);
 
     // 1. Live Workspace Pulse (real index state — zero marketing slogans).
@@ -964,8 +981,9 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         if !dig.awaiting_reply.is_empty() || !dig.recent_receipts.is_empty() || pending_drafts > 0 {
             out.push(Line::raw(""));
             out.push(Line::raw(""));
-            let hdr_right = "/digest  ·  /mail reply";
+            let hdr_right = "Alt+D digest  ·  /mail reply";
             let hdr_gap = usable_w.saturating_sub(9 + hdr_right.chars().count()).max(2);
+            hits.push((out.len(), LandingJumpAction::Digest));
             out.push(Line::from(vec![
                 Span::styled(
                     "ATTENTION",
@@ -985,10 +1003,16 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                 } else {
                     format!("{}d", first.days_waiting)
                 };
+                let reason_tag = if first.signal_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", first.signal_reason)
+                };
                 let summary = format!(
-                    "{n} awaiting reply · {sender_name} ({age}) — {}",
+                    "{n} awaiting reply · {sender_name} ({age}) — {}{reason_tag}",
                     first.subject.trim()
                 );
+                hits.push((out.len(), LandingJumpAction::MailAwaitReply));
                 out.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(t.yellow)),
                     Span::styled(
@@ -1005,10 +1029,12 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                 let n = dig.recent_receipts.len();
                 let (sender_name, _) = clean_sender_parts(&r.sender);
                 let summary = format!(
-                    "{n} receipt{} (7d) · {sender_name} — {}",
+                    "{n} receipt{} ({}d) · {sender_name} — {}",
                     if n == 1 { "" } else { "s" },
+                    dig.since_days.max(1),
                     r.subject.trim()
                 );
+                hits.push((out.len(), LandingJumpAction::MailReceipts));
                 out.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(t.cyan)),
                     Span::styled(
@@ -1022,6 +1048,7 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                 ]));
             }
             if pending_drafts > 0 {
+                hits.push((out.len(), LandingJumpAction::Drafts));
                 out.push(Line::from(vec![
                     Span::styled("▎ ", Style::default().fg(t.accent)),
                     Span::styled(
@@ -1206,7 +1233,7 @@ fn build_welcome_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
         }
     }
 
-    out
+    (out, hits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7612,6 +7639,7 @@ dest = "~/Documents/KIRAN/"
         assert!(a_dump.contains("ATTENTION"));
         assert!(a_dump.contains("1 awaiting reply"));
         assert!(a_dump.contains("Kiran PAP"));
-        assert!(a_dump.contains("/digest"));
+        assert!(a_dump.contains("Alt+D digest"));
+        assert!(!att_app.landing_hitboxes.is_empty());
     }
 }

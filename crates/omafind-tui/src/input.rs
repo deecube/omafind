@@ -2,15 +2,15 @@
 
 use crate::clipboard::{copy_to_clipboard, expand_word_selection, extract_selected_text};
 use crate::state::{
-    new_chat_session_id, AppAction, AppState, ChatTurn, LayoutRegions, MailFilterTab,
-    PreviewContent, ResultItem, ScopeTab, TextSelection, UiMode,
+    new_chat_session_id, AppAction, AppState, ChatTurn, LandingJumpAction, LayoutRegions,
+    MailFilterTab, PreviewContent, ResultItem, ScopeTab, TextSelection, UiMode,
 };
 use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
     spawn_load_contact_messages, spawn_load_contacts, spawn_load_protocols_view,
     spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback, spawn_preview,
     spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft, spawn_roots_command,
-    spawn_screen_capture, spawn_search, WorkerEvent,
+    spawn_screen_capture, spawn_search, spawn_learn_engagement, WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -137,6 +137,31 @@ pub fn handle_mouse_event(
                             }
                         }
                         if app.mode == UiMode::Chat && !app.show_observability {
+                            if app.turns.is_empty() {
+                                if let Some(&(_, action)) =
+                                    app.landing_hitboxes.iter().find(|&&(r, _)| r == mouse.row)
+                                {
+                                    match action {
+                                        LandingJumpAction::Digest => {
+                                            app.status_banner =
+                                                Some("Generating 14d high-signal mail digest…".into());
+                                            spawn_mail_digest(tx.clone(), 14);
+                                        }
+                                        LandingJumpAction::MailAwaitReply => {
+                                            app.mail_filter = MailFilterTab::AwaitReply;
+                                            open_search_scope(app, ScopeTab::Mail, String::new(), tx);
+                                        }
+                                        LandingJumpAction::MailReceipts => {
+                                            app.mail_filter = MailFilterTab::Receipts;
+                                            open_search_scope(app, ScopeTab::Mail, String::new(), tx);
+                                        }
+                                        LandingJumpAction::Drafts => {
+                                            open_search_scope(app, ScopeTab::Drafts, String::new(), tx);
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
                             crate::sources_nav::click(app, mouse.row, tx);
                         }
                     }
@@ -642,6 +667,13 @@ fn handle_chat_key(
             }
             AppAction::None
         }
+        (KeyCode::Char('d'), KeyModifiers::ALT)
+            if !recall_open && slash_matches.is_empty() =>
+        {
+            app.status_banner = Some("Generating 14d high-signal mail digest…".into());
+            spawn_mail_digest(tx.clone(), 14);
+            AppAction::None
+        }
         (KeyCode::Up, KeyModifiers::SHIFT | KeyModifiers::ALT) => {
             app.scroll_chat_up(3);
             AppAction::None
@@ -909,6 +941,15 @@ fn handle_search_key(
                         }
                     }
                     other => {
+                        if let ResultItem::Message(ref msg) = other {
+                            if msg.connector == "email" && msg.mail_category != "promo" {
+                                spawn_learn_engagement(
+                                    msg.subject.clone(),
+                                    vec![msg.sender.clone()],
+                                    "tui_open",
+                                );
+                            }
+                        }
                         app.cancel_preview();
                         app.preview_key = Some(other.key());
                         app.preview = PreviewContent::Loading(other.key());

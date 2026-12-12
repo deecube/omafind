@@ -523,6 +523,14 @@ pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
         let dom = dom.trim().trim_start_matches('@');
         return (!dom.is_empty() && dom.contains('.')).then(|| (format!("domain:{dom}"), true));
     }
+    if let Some(tok) = tl.strip_prefix("topic:") {
+        let clean: String = tok
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        return (clean.len() >= 3).then(|| (format!("topic:{clean}"), false));
+    }
     let id = parse_identity(t);
     if !id.email_addr.is_empty() && id.email_addr.contains('@') {
         return Some((format!("addr:{}", id.email_addr), false));
@@ -532,6 +540,30 @@ pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
         return Some((format!("domain:{dom}"), true));
     }
     None
+}
+
+/// Extracts clean, non-stopword interest topic tokens (`>= 4` chars, max 5) reusing FTS search tokenization.
+pub(crate) fn extract_interest_topics(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for term in super::query::extract_search_terms(text) {
+        if term.len() < 4 || term.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if matches!(
+            term.as_str(),
+            "dear" | "sir" | "madam" | "greetings" | "kindly" | "please" | "regards" | "thanks"
+                | "ticket" | "order" | "details" | "form" | "subject" | "gmail" | "icloud"
+        ) {
+            continue;
+        }
+        if !out.contains(&term) {
+            out.push(term);
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn email_domain_of(addr: &str) -> &str {
@@ -578,31 +610,49 @@ pub(crate) fn load_affinity_map_conn(conn: &Connection) -> HashMap<String, (f64,
     out
 }
 
-pub(crate) fn affinity_bonus_for_sender(
+pub(crate) fn affinity_bonus_for_message(
     affinities: &HashMap<String, (f64, String)>,
     sender: &str,
+    subject: &str,
+    body_snippet: &str,
 ) -> f64 {
     if affinities.is_empty() {
         return 0.0;
     }
     let id = parse_identity(sender);
-    if id.email_addr.is_empty() {
-        return 0.0;
-    }
-    let addr_score = affinities
-        .get(&format!("addr:{}", id.email_addr))
-        .map(|(s, _)| *s)
-        .unwrap_or(0.0);
-    let dom = email_domain_of(&id.email_addr);
-    let dom_score = if dom.is_empty() {
+    let sender_bonus = if id.email_addr.is_empty() {
         0.0
     } else {
-        affinities
-            .get(&format!("domain:{dom}"))
+        let addr_score = affinities
+            .get(&format!("addr:{}", id.email_addr))
             .map(|(s, _)| *s)
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        let dom = email_domain_of(&id.email_addr);
+        let dom_score = if dom.is_empty() {
+            0.0
+        } else {
+            affinities
+                .get(&format!("domain:{dom}"))
+                .map(|(s, _)| *s)
+                .unwrap_or(0.0)
+        };
+        (addr_score + 0.4 * dom_score).clamp(-12.0, 12.0) * 0.25
     };
-    (addr_score + 0.4 * dom_score).clamp(-12.0, 12.0) * 0.25
+    let mut topic_bonus = 0.0_f64;
+    let hay = format!("{subject} {body_snippet}").to_ascii_lowercase();
+    let mut hits = 0usize;
+    for (k, (sc, _)) in affinities {
+        if let Some(tok) = k.strip_prefix("topic:") {
+            if sc.abs() >= 0.5 && hay.contains(tok) {
+                topic_bonus += sc.clamp(-4.0, 5.0) * 0.15;
+                hits += 1;
+                if hits >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    sender_bonus + topic_bonus.clamp(-1.5, 2.0)
 }
 
 pub(crate) fn classify_email_with_learned_overrides(
@@ -728,7 +778,43 @@ impl IndexDb {
     /// or all (`force_all = true`) email rows inside a single transaction, and strips unneeded
     /// embeddings from `promo` / `automated` noise to keep vector sweeps lean.
     pub fn triage_all_emails(&mut self, force_all: bool) -> Result<MailTriageStats, String> {
+        let _ = self.bootstrap_affinity_from_history();
         let affinities = load_affinity_map_conn(&self.conn);
+        // Quick behavioral counts per email address so repeated 0-reply blasts refine cleanly.
+        let mut outbound_addrs: HashSet<String> = HashSet::new();
+        let mut inbound_counts: HashMap<String, usize> = HashMap::new();
+        if force_all {
+            if let Ok(mut gstmt) = self
+                .conn
+                .prepare("SELECT chat_or_folder, sender, recipients_json FROM messages WHERE connector = 'email'")
+            {
+                if let Ok(grows) = gstmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (folder, sender, recips_json) in grows.flatten() {
+                        if folder.to_ascii_lowercase().contains("sent") {
+                            if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
+                                for rec in recips {
+                                    let rid = parse_identity(&rec);
+                                    if !rid.email_addr.is_empty() {
+                                        outbound_addrs.insert(rid.email_addr);
+                                    }
+                                }
+                            }
+                        } else {
+                            let sid = parse_identity(&sender);
+                            if !sid.email_addr.is_empty() {
+                                *inbound_counts.entry(sid.email_addr).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let items: Vec<(String, String, String, String, String, String, String)> = {
             let sql = if force_all {
                 "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category
@@ -765,7 +851,7 @@ impl IndexDb {
                     .prepare("UPDATE messages SET mail_category = ?1 WHERE id = ?2")
                     .map_err(|e| e.to_string())?;
                 for (id, sender, subj, body, att, folder, old_cat) in items {
-                    let new_cat = classify_email_with_learned_overrides(
+                    let mut new_cat = classify_email_with_learned_overrides(
                         &affinities,
                         &sender,
                         &subj,
@@ -773,6 +859,22 @@ impl IndexDb {
                         &att,
                         &folder,
                     );
+                    if force_all && new_cat == MailCategory::Personal {
+                        let sid = parse_identity(&sender);
+                        let subj_l = subj.trim().to_ascii_lowercase();
+                        let has_explicit_override = affinities
+                            .get(&format!("addr:{}", sid.email_addr))
+                            .is_some_and(|(s, f)| !f.is_empty() || *s >= 1.5);
+                        if !has_explicit_override
+                            && !folder.to_ascii_lowercase().contains("sent")
+                            && !subj_l.starts_with("re:")
+                            && !subj_l.starts_with("re :")
+                            && !outbound_addrs.contains(&sid.email_addr)
+                            && inbound_counts.get(&sid.email_addr).copied().unwrap_or(0) >= 4
+                        {
+                            new_cat = MailCategory::Newsletter;
+                        }
+                    }
                     if new_cat.as_str() != old_cat {
                         upd.execute(params![new_cat.as_str(), &id])
                             .map_err(|e| e.to_string())?;
@@ -1098,6 +1200,98 @@ impl IndexDb {
         Ok(n > 0)
     }
 
+    /// Smoothly updates learned affinity on both engaged senders (`addr:` / `domain:`) and
+    /// meaningful topic keywords (`topic:<kw>`) from intentional user queries, opens, or drafts.
+    pub fn record_engagement_signal(
+        &mut self,
+        topic_text: &str,
+        senders: &[String],
+        weight: f64,
+        reason: &str,
+    ) {
+        let w = weight.clamp(0.05, 4.0);
+        for s in senders.iter().take(6) {
+            let _ = self.record_mail_feedback(s, true, w, None, reason);
+        }
+        let now = unix_secs();
+        for tok in extract_interest_topics(topic_text) {
+            let key = format!("topic:{tok}");
+            let delta = (w * 0.6).min(1.5);
+            let _ = self.conn.execute(
+                "INSERT INTO mail_affinity
+                    (target_key, affinity_score, forced_category, positive_events, negative_events, last_event_at, last_reason)
+                 VALUES (?1, ?2, '', 1, 0, ?3, ?4)
+                 ON CONFLICT(target_key) DO UPDATE SET
+                    affinity_score = MIN(5.0, mail_affinity.affinity_score + ?2),
+                    positive_events = mail_affinity.positive_events + 1,
+                    last_event_at = ?3,
+                    last_reason = ?4",
+                params![&key, delta, now, reason],
+            );
+        }
+    }
+
+    /// Cold-start bootstrap: runs once when `mail_affinity` is empty to seed real correspondents
+    /// and topic interests directly from existing `Sent` mail, `drafts`, and saved `chat_threads`.
+    pub fn bootstrap_affinity_from_history(&mut self) -> Result<usize, String> {
+        let existing: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM mail_affinity", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing > 0 {
+            return Ok(0);
+        }
+        let mut added = 0usize;
+
+        // 1. Correspondents you've already emailed in Sent folders.
+        let mut sent_counts: HashMap<String, usize> = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT recipients_json FROM messages WHERE connector = 'email' AND LOWER(chat_or_folder) LIKE '%sent%'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(recips) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for rec in recips {
+                            let id = parse_identity(&rec);
+                            if !id.email_addr.is_empty() && !is_automated_email_address(&id.email_addr) {
+                                *sent_counts.entry(id.email_addr).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (addr, cnt) in sent_counts {
+            let delta = (2.5 + (cnt.min(5) as f64) * 0.6).min(6.0);
+            if self
+                .record_mail_feedback(&addr, true, delta, Some("personal"), "sent_history")
+                .is_ok()
+            {
+                added += 1;
+            }
+        }
+
+        // 2. Topics from recent AI chat history titles (excluding default scratch chats).
+        let titles: Vec<String> = {
+            if let Ok(mut cstmt) = self
+                .conn
+                .prepare("SELECT title FROM chat_threads ORDER BY updated_at DESC LIMIT 30")
+            {
+                cstmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        for t in titles {
+            self.record_engagement_signal(&t, &[], 0.9, "chat_history");
+            added += 1;
+        }
+        Ok(added)
+    }
+
     /// Behavioral Relationship & Signal Intelligence across email history, drafts, and learned
     /// `mail_affinity` — scores true bilateral correspondents (e.g. active threads you reply to)
     /// high while automatically suppressing one-way broadcast blasts.
@@ -1330,6 +1524,20 @@ impl IndexDb {
                 if combined_aff >= 3.0 {
                     reasons.push("learned interest");
                 }
+            }
+            let hay_l = format!("{} {}", subject, body.chars().take(400).collect::<String>())
+                .to_ascii_lowercase();
+            let mut topic_boost = 0.0_f64;
+            for (k, (sc, _)) in &affinities {
+                if let Some(tok) = k.strip_prefix("topic:") {
+                    if *sc >= 0.6 && hay_l.contains(tok) {
+                        topic_boost += (*sc).min(4.0) * 0.4;
+                    }
+                }
+            }
+            if topic_boost >= 0.5 {
+                score += topic_boost.min(3.5);
+                reasons.push("topic interest");
             }
             if inbound_addr >= 2 && !replied_addr && !is_re_thread {
                 score -= 2.0;
@@ -1969,5 +2177,31 @@ mod tests {
             .mail_awaiting_reply("me@acme.org", 30, 10)
             .expect("awaiting restored");
         assert_eq!(waiting3.len(), 2);
+
+        // Topic interest learning boosts emails from unseen senders matching the user's interests.
+        db.record_engagement_signal("Keytruda infusion schedule", &[], 2.5, "ask_query");
+        db.upsert_messages_batch(&[MessageInput {
+            id: "doc_new".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t-doc-new".into(),
+            sender: "Dr Sharma <sharma@hospital.example>".into(),
+            recipients: vec!["me@acme.org".into()],
+            subject: "Updated Keytruda infusion timing".into(),
+            sent_at: now - 7200,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Confirmed infusion slot for Monday.".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .expect("upsert topic");
+        let waiting4 = db
+            .mail_awaiting_reply("me@acme.org", 30, 10)
+            .expect("awaiting with topic");
+        let doc_item = waiting4
+            .iter()
+            .find(|w| w.thread_id == "t-doc-new")
+            .expect("topic match");
+        assert!(doc_item.signal_reason.contains("topic interest"));
     }
 }

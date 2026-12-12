@@ -93,6 +93,14 @@ pub enum UiMode {
     Protocols,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandingJumpAction {
+    Digest,
+    MailAwaitReply,
+    MailReceipts,
+    Drafts,
+}
+
 pub const CONTACTS_FILTER_TABS: &[&str] = &["All", "People", "Mail", "WA", "Both"];
 
 pub const AUDIT_STATUS_FILTERS: &[Option<&str>] = &[
@@ -606,6 +614,8 @@ pub struct AppState {
     pub source_scroll_pending: bool,
     /// Screen click targets for visible Sources rows: `(row, turn index, source index)`.
     pub source_hitboxes: Vec<(u16, usize, usize)>,
+    /// Screen click targets on Landing `ATTENTION` rows: `(row, action)`.
+    pub landing_hitboxes: Vec<(u16, LandingJumpAction)>,
     /// Search split-pane is showing a turn's sources (suppresses background re-search).
     pub sources_view: bool,
     /// Select the first real hit (skipping the `Ask AI` row) when the next results arrive.
@@ -757,6 +767,7 @@ impl AppState {
             source_focus: None,
             source_scroll_pending: false,
             source_hitboxes: Vec::new(),
+            landing_hitboxes: Vec::new(),
             sources_view: false,
             select_first_hit_on_results: false,
             nav_back: None,

@@ -249,6 +249,13 @@ pub enum DaemonRequest {
     MailClearFeedback {
         target: String,
     },
+    /// Records implicit topic + sender engagement from intentional user `/ask` queries or explicit `Enter` opens.
+    MailLearnEngagement {
+        topic_text: String,
+        senders: Vec<String>,
+        weight: f64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +418,7 @@ pub enum DaemonResponse {
     MailFeedbackCleared {
         removed: bool,
     },
+    MailEngagementRecorded,
     Error {
         message: String,
     },
