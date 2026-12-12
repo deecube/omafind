@@ -150,6 +150,33 @@ where
                 break;
             }
         }
+        while let Ok((cache_key, proto)) = app.sixel_rx.try_recv() {
+            app.pending_sixel_keys.remove(&cache_key);
+            if !app.chat_image_protocols.contains_key(&cache_key) {
+                if app.chat_image_protocols.len() >= 128 {
+                    let mut evicted = false;
+                    for _ in 0..app.chat_image_order.len() {
+                        if let Some(old) = app.chat_image_order.pop_front() {
+                            if !app.active_sixel_keys.contains(&old) {
+                                app.chat_image_protocols.remove(&old);
+                                evicted = true;
+                                break;
+                            }
+                            app.chat_image_order.push_back(old);
+                        }
+                    }
+                    if !evicted {
+                        app.chat_image_protocols.clear();
+                        app.chat_image_order.clear();
+                    }
+                }
+                app.chat_image_order.push_back(cache_key.clone());
+            }
+            app.chat_image_protocols.insert(cache_key.clone(), proto);
+            if !initial_paint_pending && app.active_sixel_keys.contains(&cache_key) {
+                needs_redraw = true;
+            }
+        }
 
         if initial_paint_pending {
             let initial_ready = app.status.loaded
@@ -228,8 +255,8 @@ where
             Duration::from_millis(25)
                 .saturating_sub(last_draw_at.elapsed())
                 .as_millis() as u64
-        } else if app.is_ai_streaming() || app.search_dirty_at.is_some() {
-            20
+        } else if app.is_ai_streaming() || app.search_dirty_at.is_some() || !app.pending_sixel_keys.is_empty() {
+            16
         } else {
             60
         };
@@ -428,17 +455,7 @@ fn apply_worker_event(
                 }
             }
             if app.preview_key.as_deref() == Some(key.as_str()) {
-                let involves_image = matches!(
-                    app.preview,
-                    state::PreviewContent::Image { .. } | state::PreviewContent::Thread { .. }
-                ) || matches!(
-                    content,
-                    state::PreviewContent::Image { .. } | state::PreviewContent::Thread { .. }
-                );
-                app.preview = content;
-                if involves_image {
-                    app.sixel_dirty = true;
-                }
+                app.set_preview(content);
             }
         }
         WorkerEvent::AiToolStarted { gen, id, tool, arg } => {

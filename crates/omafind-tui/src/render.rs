@@ -705,7 +705,17 @@ fn render_scroll_safe_sixel_slots(
 ) {
     // Overlay crisp composited native Sixel/Kitty images into visible slots (with multiple-of-6
     // proportional vertical crop when partially scrolled so nothing clips or bleeds).
+    app.active_sixel_keys.clear();
     let mut frame_sixel_sig: u64 = 0;
+    struct PendingSlotDraw {
+        target_rect: Rect,
+        full_cache_key: String,
+        image: std::sync::Arc<image::DynamicImage>,
+        iw: u32,
+        crop_opt: Option<(u32, u32)>,
+    }
+    let mut visible_slots: Vec<PendingSlotDraw> = Vec::new();
+
     if use_sixel && !slots.is_empty() {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -713,10 +723,6 @@ fn render_scroll_safe_sixel_slots(
         let view_bot = view_top + visible_height;
         let inner_x = area.x.saturating_add(pad_x);
         let inner_y = area.y.saturating_add(pad_top);
-
-        if app.chat_image_protocols.len() > 24 {
-            app.chat_image_protocols.clear();
-        }
 
         for (slot, slot_top) in slots.into_iter().zip(slot_wrapped_ys) {
             let slot_bot = slot_top + slot.slot_rows as usize;
@@ -765,35 +771,87 @@ fn render_scroll_safe_sixel_slots(
                 )
             };
 
-            proto_key.hash(&mut hasher);
+            let full_cache_key = format!("{proto_key}@{draw_w}x{vis_rows}");
+            full_cache_key.hash(&mut hasher);
             screen_x.hash(&mut hasher);
             screen_y.hash(&mut hasher);
-            draw_w.hash(&mut hasher);
-            vis_rows.hash(&mut hasher);
-
-            let proto = app
-                .chat_image_protocols
-                .entry(proto_key)
-                .or_insert_with(|| {
-                    if let Some((cy, ch)) = crop_opt {
-                        let cropped = slot.image.crop_imm(0, cy, iw, ch);
-                        app.image_picker.new_resize_protocol(cropped)
-                    } else {
-                        app.image_picker.new_resize_protocol((*slot.image).clone())
-                    }
-                });
-            let widget = ratatui_image::StatefulImage::default().resize(
-                ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle)),
-            );
-            frame.render_stateful_widget(widget, target_rect, proto);
+            app.active_sixel_keys.insert(full_cache_key.clone());
+            visible_slots.push(PendingSlotDraw {
+                target_rect,
+                full_cache_key,
+                image: slot.image,
+                iw,
+                crop_opt,
+            });
         }
         frame_sixel_sig = hasher.finish();
     }
+
     if frame_sixel_sig != app.last_sixel_signature {
-        if app.last_sixel_signature != 0 {
-            app.sixel_dirty = true;
-        }
+        let had_prev = app.last_sixel_signature != 0;
         app.last_sixel_signature = frame_sixel_sig;
+        if had_prev && !app.sixel_dirty {
+            // Defer emitting Sixel bytes until after `terminal.clear()` in `run_tui` so Sixels
+            // are never quantized or transmitted twice on the same scroll step.
+            app.sixel_dirty = true;
+            return;
+        }
+    }
+
+    for slot in visible_slots {
+        if let Some(proto) = app.chat_image_protocols.get_mut(&slot.full_cache_key) {
+            let widget = ratatui_image::StatefulImage::default().resize(
+                ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle)),
+            );
+            frame.render_stateful_widget(widget, slot.target_rect, proto);
+            continue;
+        }
+
+        // Encode missing Sixel/Kitty protocols off the UI thread so keyboard & scroll never hitch.
+        if !app.pending_sixel_keys.contains(&slot.full_cache_key)
+            && app.pending_sixel_keys.len() < 8
+        {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                app.pending_sixel_keys.insert(slot.full_cache_key.clone());
+                let key_owned = slot.full_cache_key;
+                let tx = app.sixel_tx.clone();
+                let picker = app.image_picker.clone();
+                let img = slot.image;
+                let (iw, crop_opt, target_rect) = (slot.iw, slot.crop_opt, slot.target_rect);
+                rt.spawn_blocking(move || {
+                    let src = if let Some((cy, ch)) = crop_opt {
+                        img.crop_imm(0, cy, iw, ch)
+                    } else {
+                        (*img).clone()
+                    };
+                    let mut proto = picker.new_resize_protocol(src);
+                    let resize_mode =
+                        ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle));
+                    ratatui_image::ResizeEncodeRender::resize_encode(
+                        &mut proto,
+                        &resize_mode,
+                        target_rect,
+                    );
+                    let _ = tx.send((key_owned, proto));
+                });
+            } else {
+                let src = if let Some((cy, ch)) = slot.crop_opt {
+                    slot.image.crop_imm(0, cy, slot.iw, ch)
+                } else {
+                    (*slot.image).clone()
+                };
+                let proto = app.image_picker.new_resize_protocol(src);
+                app.chat_image_order.push_back(slot.full_cache_key.clone());
+                let entry = app
+                    .chat_image_protocols
+                    .entry(slot.full_cache_key)
+                    .or_insert(proto);
+                let widget = ratatui_image::StatefulImage::default().resize(
+                    ratatui_image::Resize::Fit(Some(ratatui_image::FilterType::Triangle)),
+                );
+                frame.render_stateful_widget(widget, slot.target_rect, entry);
+            }
+        }
     }
 }
 
@@ -5945,7 +6003,7 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
             };
             let (clean_title, _) = clean_sender_parts(raw_title);
             let (sender_name, _) = clean_sender_parts(&msg.sender);
-            let excerpt = if msg.connector == "whatsapp" {
+            let excerpt = if msg.connector == "whatsapp" && msg.snippet.contains("https://") {
                 let urls = crate::link_preview::extract_public_https_urls(&msg.snippet);
                 if let Some(first_url) = urls.first().filter(|u| msg.snippet.trim() == u.as_str())
                 {
@@ -6036,9 +6094,6 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
     let use_sixel =
         app.image_picker.protocol_type() != ratatui_image::picker::ProtocolType::Halfblocks;
     let font_size = app.image_picker.font_size();
-    let mut preview_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
-    let mut header_kind = "INSPECTOR";
-    let mut header_detail = String::new();
 
     // Dedicated native-graphics inspector path (Sixel in `foot`, automatic Halfblocks fallback)
     // so the graphical image stays pinned cleanly above scrollable OCR metadata without clipping.
@@ -6179,7 +6234,260 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
         return;
     }
 
-    let lines: Vec<Line<'_>> = match &app.preview {
+    let pad_top: u16 = if inline_recall { 0 } else { 1 };
+    let fast_sig = preview_fast_sig(&app.preview, app.confirm_send_draft_id.as_deref());
+    let cache_hit = app.preview_render_cache.as_ref().is_some_and(|c| {
+        c.seq == app.preview_seq
+            && c.fast_sig == fast_sig
+            && c.inner_width == inner_width
+            && c.use_sixel == use_sixel
+            && c.font_size == font_size
+            && c.bg == bg
+    });
+    if !cache_hit {
+        let built = build_preview_lines(
+            &app.preview,
+            &mut app.composed_galleries,
+            app.confirm_send_draft_id.as_deref(),
+            inner_width,
+            use_sixel,
+            font_size,
+            bg,
+            &t,
+        );
+        let wrapped_total: usize = built
+            .lines
+            .iter()
+            .map(|l| {
+                let w = l.width();
+                if w == 0 {
+                    1
+                } else {
+                    w.div_ceil(inner_width)
+                }
+            })
+            .sum();
+        let preview_slot_ys: Vec<usize> = built
+            .preview_slots
+            .iter()
+            .map(|slot| {
+                let prefix_end = slot.rel_line_idx.min(built.lines.len());
+                built.lines[..prefix_end]
+                    .iter()
+                    .map(|l| {
+                        let w = l.width();
+                        if w == 0 {
+                            1
+                        } else {
+                            w.div_ceil(inner_width)
+                        }
+                    })
+                    .sum()
+            })
+            .collect();
+        app.preview_render_cache = Some(crate::state::PreviewRenderCache {
+            seq: app.preview_seq,
+            fast_sig,
+            inner_width,
+            use_sixel,
+            font_size,
+            bg,
+            header_kind: built.header_kind,
+            header_detail: built.header_detail,
+            lines: built.lines,
+            preview_slots: built.preview_slots,
+            preview_slot_ys,
+            wrapped_total,
+        });
+    }
+
+    let cached = app
+        .preview_render_cache
+        .as_ref()
+        .expect("preview render cache populated");
+    let header_kind = cached.header_kind;
+    let header_detail = cached.header_detail.clone();
+    let wrapped_total = cached.wrapped_total;
+    let lines = cached.lines.clone();
+    let preview_slots = cached.preview_slots.clone();
+    let preview_slot_ys = cached.preview_slot_ys.clone();
+
+    let block = Block::default()
+        .style(Style::default().bg(bg))
+        .padding(Padding::new(pad_x, pad_x, pad_top, 1));
+    let visible_height = body_area
+        .height
+        .saturating_sub(pad_top + 1)
+        .max(1) as usize;
+    app.preview_max_scroll = wrapped_total
+        .saturating_sub(visible_height)
+        .min(u16::MAX as usize) as u16;
+    app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
+
+    if let Some(h_area) = header_area {
+        let scroll_badge = format_scroll_badge(app.preview_scroll, app.preview_max_scroll);
+        draw_pane_micro_header(
+            frame,
+            h_area,
+            header_kind,
+            &header_detail,
+            &scroll_badge,
+            3,
+            3,
+            &t,
+            bg,
+        );
+    }
+
+    let para = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false })
+        .scroll((app.preview_scroll, 0));
+    frame.render_widget(para, body_area);
+
+    render_scroll_safe_sixel_slots(
+        frame,
+        app,
+        body_area,
+        pad_x,
+        pad_top,
+        app.preview_scroll,
+        visible_height,
+        preview_slot_ys,
+        preview_slots,
+        use_sixel,
+    );
+}
+
+struct BuiltPreviewLines {
+    header_kind: &'static str,
+    header_detail: String,
+    lines: Vec<Line<'static>>,
+    preview_slots: Vec<crate::state::ChatImageSlot>,
+}
+
+fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    confirm_send_draft_id.hash(&mut h);
+    match preview {
+        PreviewContent::Empty => 0u8.hash(&mut h),
+        PreviewContent::Loading(s) => {
+            1u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        PreviewContent::Document {
+            title,
+            path,
+            start_line,
+            end_line,
+            total_lines,
+            body,
+            ..
+        } => {
+            2u8.hash(&mut h);
+            title.hash(&mut h);
+            path.hash(&mut h);
+            start_line.hash(&mut h);
+            end_line.hash(&mut h);
+            total_lines.hash(&mut h);
+            body.len().hash(&mut h);
+        }
+        PreviewContent::Image { path, .. } => {
+            3u8.hash(&mut h);
+            path.hash(&mut h);
+        }
+        PreviewContent::Thread {
+            thread_id,
+            connector,
+            title,
+            messages,
+            images,
+            link_thumbs,
+        } => {
+            4u8.hash(&mut h);
+            thread_id.hash(&mut h);
+            connector.hash(&mut h);
+            title.hash(&mut h);
+            messages.len().hash(&mut h);
+            if let Some(last) = messages.last() {
+                last.id.hash(&mut h);
+                last.sent_at.hash(&mut h);
+            }
+            images.len().hash(&mut h);
+            link_thumbs.len().hash(&mut h);
+            for lt in link_thumbs {
+                lt.url.hash(&mut h);
+                lt.loaded.is_some().hash(&mut h);
+            }
+        }
+        PreviewContent::Draft(e) => {
+            5u8.hash(&mut h);
+            e.draft.draft_id.hash(&mut h);
+            e.draft.created_at.hash(&mut h);
+            e.draft.status.hash(&mut h);
+            e.draft.to.len().hash(&mut h);
+            e.draft.attachments.len().hash(&mut h);
+            e.draft.body.len().hash(&mut h);
+        }
+        PreviewContent::Artifact(a) => {
+            6u8.hash(&mut h);
+            a.id.hash(&mut h);
+            a.updated_at.hash(&mut h);
+            a.snippet.len().hash(&mut h);
+        }
+        PreviewContent::ScreenContext { label, body } => {
+            7u8.hash(&mut h);
+            label.hash(&mut h);
+            body.len().hash(&mut h);
+        }
+        PreviewContent::Error(err) => {
+            8u8.hash(&mut h);
+            err.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn cached_gallery_strip(
+    cache: &mut std::collections::HashMap<String, crate::img_render::ComposedGallery>,
+    key: String,
+    imgs: &[&crate::img_render::LoadedImage],
+    max_cols: usize,
+    target_rows: u16,
+    font_size: (u16, u16),
+    t: &ThemePalette,
+) -> Option<crate::img_render::ComposedGallery> {
+    let full_key = format!(
+        "{key}:{}x{}:{}:{}",
+        max_cols, target_rows, font_size.0, font_size.1
+    );
+    if let Some(hit) = cache.get(&full_key) {
+        return Some(hit.clone());
+    }
+    let gallery = crate::img_render::compose_gallery_strip(imgs, max_cols, target_rows, font_size, t)?;
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(full_key, gallery.clone());
+    Some(gallery)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_preview_lines(
+    preview: &PreviewContent,
+    composed_galleries: &mut std::collections::HashMap<String, crate::img_render::ComposedGallery>,
+    confirm_send_draft_id: Option<&str>,
+    inner_width: usize,
+    use_sixel: bool,
+    font_size: (u16, u16),
+    bg: ratatui::style::Color,
+    t: &ThemePalette,
+) -> BuiltPreviewLines {
+    let mut header_kind = "INSPECTOR";
+    let mut header_detail = String::new();
+    let mut preview_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
+    let lines: Vec<Line<'static>> = match preview {
         PreviewContent::Empty => vec![
             Line::raw(""),
             Line::styled(
@@ -6236,7 +6544,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
 
             let is_markdown = path.ends_with(".md") || path.ends_with(".markdown");
             if is_markdown {
-                render_markdown_lines(&mut out, body, &t, inner_width);
+                render_markdown_lines(&mut out, body, t, inner_width);
             } else {
                 let gutter_bar = lerp_color(bg, t.border_muted, 0.55);
                 for (i, l) in body.lines().enumerate() {
@@ -6247,7 +6555,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                         ),
                         Span::styled("│ ", Style::default().fg(gutter_bar)),
                     ];
-                    if let Some(hl) = crate::code_render::highlight_line_for_path(path, l, &t) {
+                    if let Some(hl) = crate::code_render::highlight_line_for_path(path, l, t) {
                         for (tok, st) in hl {
                             spans.push(Span::styled(tok, st));
                         }
@@ -6350,7 +6658,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                     .collect();
                 let rendered_msg_image = !loaded_msg_imgs.is_empty();
                 let trimmed_body = m.body_text.trim();
-                let urls = if is_wa && !rendered_msg_image {
+                let urls = if is_wa && !rendered_msg_image && m.body_text.contains("https://") {
                     crate::link_preview::extract_public_https_urls(&m.body_text)
                 } else {
                     Vec::new()
@@ -6391,12 +6699,15 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                             ]));
                         }
                         if use_sixel {
-                            if let Some(gallery) = crate::img_render::compose_gallery_strip(
+                            let ckey = format!("th:{}:{}", m.id, att_path);
+                            if let Some(gallery) = cached_gallery_strip(
+                                composed_galleries,
+                                ckey.clone(),
                                 &[loaded],
                                 inner_width.saturating_sub(2),
                                 13,
                                 font_size,
-                                &t,
+                                t,
                             ) {
                                 let rel_line_idx = out.len();
                                 for _ in 0..gallery.rows {
@@ -6406,7 +6717,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                                     )]));
                                 }
                                 preview_slots.push(crate::state::ChatImageSlot {
-                                    cache_key: format!("th:{}:{}", m.id, att_path),
+                                    cache_key: ckey,
                                     image: gallery.image,
                                     rel_line_idx,
                                     col_offset: 2,
@@ -6447,12 +6758,15 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                             ]));
                             if let Some(ref loaded) = lt.loaded {
                                 if use_sixel {
-                                    if let Some(gallery) = crate::img_render::compose_gallery_strip(
+                                    let ckey = format!("lt:{}:{}", m.id, lt.url);
+                                    if let Some(gallery) = cached_gallery_strip(
+                                        composed_galleries,
+                                        ckey.clone(),
                                         &[loaded],
                                         inner_width.saturating_sub(2),
                                         11,
                                         font_size,
-                                        &t,
+                                        t,
                                     ) {
                                         let rel_line_idx = out.len();
                                         for _ in 0..gallery.rows {
@@ -6462,7 +6776,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                                             )]));
                                         }
                                         preview_slots.push(crate::state::ChatImageSlot {
-                                            cache_key: format!("lt:{}:{}", m.id, lt.url),
+                                            cache_key: ckey,
                                             image: gallery.image,
                                             rel_line_idx,
                                             col_offset: 2,
@@ -6560,7 +6874,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                 "─".repeat(inner_width.min(96)),
                 Style::default().fg(t.border_muted),
             ));
-            if app.confirm_send_draft_id.as_deref() == Some(d.draft_id.as_str()) {
+            if confirm_send_draft_id == Some(d.draft_id.as_str()) {
                 let confirm_msg = if is_wa {
                     "Press Ctrl+S again to CONFIRM WhatsApp send, or Esc to cancel."
                 } else {
@@ -6613,7 +6927,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                 ),
                 Line::raw(""),
             ];
-            render_markdown_lines(&mut out, &art.snippet, &t, inner_width);
+            render_markdown_lines(&mut out, &art.snippet, t, inner_width);
             out
         }
         PreviewContent::ScreenContext { label, body } => {
@@ -6657,83 +6971,12 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             ]
         }
     };
-
-    let pad_top: u16 = if inline_recall { 0 } else { 1 };
-    let block = Block::default()
-        .style(Style::default().bg(bg))
-        .padding(Padding::new(pad_x, pad_x, pad_top, 1));
-
-    let wrapped_total: usize = lines
-        .iter()
-        .map(|l| {
-            let w = l.width();
-            if w == 0 {
-                1
-            } else {
-                w.div_ceil(inner_width)
-            }
-        })
-        .sum();
-    let visible_height = body_area
-        .height
-        .saturating_sub(pad_top + 1)
-        .max(1) as usize;
-    app.preview_max_scroll = wrapped_total
-        .saturating_sub(visible_height)
-        .min(u16::MAX as usize) as u16;
-    app.preview_scroll = app.preview_scroll.min(app.preview_max_scroll);
-
-    if let Some(h_area) = header_area {
-        let scroll_badge = format_scroll_badge(app.preview_scroll, app.preview_max_scroll);
-        draw_pane_micro_header(
-            frame,
-            h_area,
-            header_kind,
-            &header_detail,
-            &scroll_badge,
-            3,
-            3,
-            &t,
-            bg,
-        );
-    }
-
-    let preview_slot_ys: Vec<usize> = preview_slots
-        .iter()
-        .map(|slot| {
-            let prefix_end = slot.rel_line_idx.min(lines.len());
-            lines[..prefix_end]
-                .iter()
-                .map(|l| {
-                    let w = l.width();
-                    if w == 0 {
-                        1
-                    } else {
-                        w.div_ceil(inner_width)
-                    }
-                })
-                .sum()
-        })
-        .collect();
-
-    let para = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false })
-        .scroll((app.preview_scroll, 0));
-    frame.render_widget(para, body_area);
-
-    render_scroll_safe_sixel_slots(
-        frame,
-        app,
-        body_area,
-        pad_x,
-        pad_top,
-        app.preview_scroll,
-        visible_height,
-        preview_slot_ys,
+    BuiltPreviewLines {
+        header_kind,
+        header_detail,
+        lines,
         preview_slots,
-        use_sixel,
-    );
+    }
 }
 
 fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {

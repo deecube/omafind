@@ -622,8 +622,28 @@ pub fn spawn_preview(
     tx: mpsc::UnboundedSender<WorkerEvent>,
     item: ResultItem,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_preview_after(tx, item, std::time::Duration::ZERO)
+}
+
+/// Debounced variant for rapid arrow/`j`/`k`/mouse-wheel cursor navigation so skipped threads
+/// abort cleanly before hitting daemon IPC or decoding attachments on blocking threads.
+pub fn spawn_preview_debounced(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    item: ResultItem,
+) -> tokio::task::JoinHandle<()> {
+    spawn_preview_after(tx, item, std::time::Duration::from_millis(60))
+}
+
+fn spawn_preview_after(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    item: ResultItem,
+    delay: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
     let key = item.key();
     tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let mut watch_wa_media: Option<(String, String, String)> = None;
         let mut uncached_urls: Vec<String> = Vec::new();
         let content = match item {

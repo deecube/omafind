@@ -2,7 +2,7 @@
 //! plus a toggleable live Search & Drafts split-pane drawer.
 
 use crate::clipboard::{extract_last_code_block, extract_selected_text, ScreenSnapshot};
-use crate::img_render::{default_headless_picker, LoadedImage};
+use crate::img_render::{default_headless_picker, ComposedGallery, LoadedImage};
 use crate::theme::ThemePalette;
 use omafind_core::agent::{ConversationMemory, PlanSnapshot};
 pub use omafind_core::agent::{PersistedChatThread, PersistedChatTurn, ToolStep};
@@ -15,7 +15,8 @@ use omafind_core::ipc::PendingApprovalEntry;
 use omafind_core::ollama::OllamaHealth;
 use omafind_core::protocols::{ProtocolRunRecord, ProtocolSpec};
 use ratatui::layout::Rect;
-use std::collections::HashMap;
+use ratatui::style::Color;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -379,6 +380,23 @@ impl std::fmt::Debug for ChatImageSlot {
     }
 }
 
+/// Cached line + slot layout for `draw_preview_pane` so scroll & list moves stay sub-millisecond.
+#[derive(Clone)]
+pub struct PreviewRenderCache {
+    pub seq: u64,
+    pub fast_sig: u64,
+    pub inner_width: usize,
+    pub use_sixel: bool,
+    pub font_size: (u16, u16),
+    pub bg: Color,
+    pub header_kind: &'static str,
+    pub header_detail: String,
+    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub preview_slots: Vec<ChatImageSlot>,
+    pub preview_slot_ys: Vec<usize>,
+    pub wrapped_total: usize,
+}
+
 /// Cached rendered lines + native graphics slots for a completed `ChatTurn`.
 #[derive(Debug, Clone)]
 pub struct RenderedTurnCache {
@@ -689,13 +707,23 @@ pub struct AppState {
     pub items: Vec<ResultItem>,
     pub selected: usize,
     pub preview: PreviewContent,
+    pub preview_seq: u64,
     pub preview_scroll: u16,
     pub preview_max_scroll: u16,
     pub preview_key: Option<String>,
+    pub preview_render_cache: Option<PreviewRenderCache>,
+    pub composed_galleries: HashMap<String, ComposedGallery>,
     pub image_picker: ratatui_image::picker::Picker,
     pub preview_image_state: Option<(String, ratatui_image::protocol::StatefulProtocol)>,
     pub chat_image_protocols:
         std::collections::HashMap<String, ratatui_image::protocol::StatefulProtocol>,
+    pub chat_image_order: VecDeque<String>,
+    pub pending_sixel_keys: HashSet<String>,
+    pub active_sixel_keys: HashSet<String>,
+    pub sixel_tx:
+        tokio::sync::mpsc::UnboundedSender<(String, ratatui_image::protocol::StatefulProtocol)>,
+    pub sixel_rx:
+        tokio::sync::mpsc::UnboundedReceiver<(String, ratatui_image::protocol::StatefulProtocol)>,
     pub sixel_dirty: bool,
     pub last_sixel_signature: u64,
     pub last_layout: LayoutRegions,
@@ -762,6 +790,7 @@ impl AppState {
             ));
         }
 
+        let (sixel_tx, sixel_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             theme: ThemePalette::load_live(),
             mode,
@@ -824,12 +853,20 @@ impl AppState {
             items: Vec::new(),
             selected: 0,
             preview,
+            preview_seq: 0,
             preview_scroll: 0,
             preview_max_scroll: 0,
             preview_key: None,
+            preview_render_cache: None,
+            composed_galleries: HashMap::new(),
             image_picker: default_headless_picker(),
             preview_image_state: None,
             chat_image_protocols: std::collections::HashMap::new(),
+            chat_image_order: VecDeque::new(),
+            pending_sixel_keys: HashSet::new(),
+            active_sixel_keys: HashSet::new(),
+            sixel_tx,
+            sixel_rx,
             sixel_dirty: false,
             last_sixel_signature: 0,
             last_layout: LayoutRegions::default(),
@@ -1665,6 +1702,24 @@ impl AppState {
     pub fn cancel_preview(&mut self) {
         if let Some(h) = self.preview_task.take() {
             h.abort();
+        }
+    }
+
+    pub fn set_preview(&mut self, content: PreviewContent) {
+        let had_img = matches!(
+            self.preview,
+            PreviewContent::Image { .. } | PreviewContent::Thread { .. }
+        );
+        let has_img = matches!(
+            content,
+            PreviewContent::Image { .. } | PreviewContent::Thread { .. }
+        );
+        self.preview = content;
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        self.preview_render_cache = None;
+        if had_img && !has_img {
+            self.sixel_dirty = true;
+            self.last_sixel_signature = 0;
         }
     }
 

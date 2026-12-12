@@ -10,9 +10,17 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui_image::picker::{Picker, ProtocolType};
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
+
+type LocalImgMemoKey = (PathBuf, u64, u64, u32);
+static LOCAL_IMG_MEMO: OnceLock<Mutex<HashMap<LocalImgMemoKey, LoadedImage>>> = OnceLock::new();
+
+fn local_img_memo() -> &'static Mutex<HashMap<LocalImgMemoKey, LoadedImage>> {
+    LOCAL_IMG_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -64,6 +72,7 @@ pub fn format_human_bytes(bytes: u64) -> String {
 }
 
 /// Decodes a local image file on a background thread and bounds pixel dimensions so RAM stays tiny.
+/// Caches bounded decoded frames by `(path, len, mtime)` so switching chats doesn't re-decode.
 pub fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Failed reading image metadata: {e}"))?;
     if !meta.is_file() {
@@ -75,6 +84,22 @@ pub fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
             MAX_LOCAL_IMAGE_BYTES / (1024 * 1024),
             format_human_bytes(meta.len())
         ));
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let memo_key = (
+        path.to_path_buf(),
+        meta.len(),
+        mtime.as_secs(),
+        mtime.subsec_nanos(),
+    );
+    if let Ok(memo) = local_img_memo().lock() {
+        if let Some(hit) = memo.get(&memo_key) {
+            return Ok(hit.clone());
+        }
     }
     let decoded = image::open(path).map_err(|e| format!("Failed decoding image: {e}"))?;
     let (orig_width, orig_height) = decoded.dimensions();
@@ -92,13 +117,20 @@ pub fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_else(|| "IMG".into());
-    Ok(LoadedImage {
+    let loaded = LoadedImage {
         image: Arc::new(bounded),
         orig_width,
         orig_height,
         format_label,
         size_bytes: meta.len(),
-    })
+    };
+    if let Ok(mut memo) = local_img_memo().lock() {
+        if memo.len() >= 24 {
+            memo.clear();
+        }
+        memo.insert(memo_key, loaded.clone());
+    }
+    Ok(loaded)
 }
 
 /// Downloads and decodes an HTTPS web image (e.g. from Tavily) with strict timeout & byte cap.

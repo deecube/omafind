@@ -9,8 +9,8 @@ use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
     spawn_load_contact_messages, spawn_load_contacts, spawn_load_protocols_view,
     spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback, spawn_preview,
-    spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft, spawn_roots_command,
-    spawn_screen_capture, spawn_search, spawn_learn_engagement, WorkerEvent,
+    spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft,
+    spawn_roots_command, spawn_screen_capture, spawn_search, spawn_learn_engagement, WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -202,7 +202,7 @@ pub fn handle_mouse_event(
                     && app.items.len() > 1
                 {
                     app.move_selection(delta as isize);
-                    maybe_load_selected_preview(app, tx);
+                    maybe_load_selected_preview_debounced(app, tx);
                     return;
                 }
             }
@@ -215,7 +215,7 @@ pub fn handle_mouse_event(
         UiMode::Search => {
             if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
                 app.move_selection(delta as isize);
-                maybe_load_selected_preview(app, tx);
+                maybe_load_selected_preview_debounced(app, tx);
             } else if delta < 0 {
                 app.scroll_preview_up(3);
             } else {
@@ -688,7 +688,7 @@ fn handle_chat_key(
                 app.slash_selected = (app.slash_selected + len - 1) % len;
             } else if recall_open && app.items.len() > 1 {
                 app.move_selection(-1);
-                maybe_load_selected_preview(app, tx);
+                maybe_load_selected_preview_debounced(app, tx);
             } else if app.query.is_empty() && app.chat_max_scroll > 0 {
                 app.scroll_chat_up(3);
             } else {
@@ -702,7 +702,7 @@ fn handle_chat_key(
                 app.slash_selected = (app.slash_selected + 1) % len;
             } else if recall_open && app.items.len() > 1 {
                 app.move_selection(1);
-                maybe_load_selected_preview(app, tx);
+                maybe_load_selected_preview_debounced(app, tx);
             } else if app.query.is_empty() && app.chat_max_scroll > 0 {
                 app.scroll_chat_down(3);
             } else {
@@ -716,7 +716,7 @@ fn handle_chat_key(
                 app.slash_selected = (app.slash_selected + len - 1) % len;
             } else if recall_open && app.items.len() > 1 {
                 app.move_selection(-1);
-                maybe_load_selected_preview(app, tx);
+                maybe_load_selected_preview_debounced(app, tx);
             } else if key.code == KeyCode::Char('k')
                 && !app.query.is_empty()
                 && app.cursor_pos < app.query.chars().count()
@@ -734,7 +734,7 @@ fn handle_chat_key(
                 app.slash_selected = (app.slash_selected + 1) % len;
             } else if recall_open && app.items.len() > 1 {
                 app.move_selection(1);
-                maybe_load_selected_preview(app, tx);
+                maybe_load_selected_preview_debounced(app, tx);
             } else {
                 app.recall_next_history();
             }
@@ -926,12 +926,12 @@ fn handle_search_key(
         }
         (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
             app.move_selection(1);
-            maybe_load_selected_preview(app, tx);
+            maybe_load_selected_preview_debounced(app, tx);
             AppAction::None
         }
         (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
             app.move_selection(-1);
-            maybe_load_selected_preview(app, tx);
+            maybe_load_selected_preview_debounced(app, tx);
             AppAction::None
         }
         (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
@@ -1889,19 +1889,34 @@ pub fn trigger_ai_opts(
 }
 
 pub fn maybe_load_selected_preview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+    load_selected_preview_inner(app, tx, false);
+}
+
+pub fn maybe_load_selected_preview_debounced(
+    app: &mut AppState,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+) {
+    load_selected_preview_inner(app, tx, true);
+}
+
+fn load_selected_preview_inner(
+    app: &mut AppState,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+    debounce: bool,
+) {
     if app.mode != UiMode::Search && !app.is_live_recall_open() {
         return;
     }
     let Some(item) = app.selected_item().cloned() else {
         app.cancel_preview();
-        app.preview = PreviewContent::Empty;
+        app.set_preview(PreviewContent::Empty);
         app.preview_key = None;
         app.preview_scroll = 0;
         return;
     };
     if matches!(item, ResultItem::AskAi { .. }) {
         app.cancel_preview();
-        app.preview = PreviewContent::Empty;
+        app.set_preview(PreviewContent::Empty);
         app.preview_key = None;
         app.preview_scroll = 0;
         return;
@@ -1913,7 +1928,11 @@ pub fn maybe_load_selected_preview(app: &mut AppState, tx: &mpsc::UnboundedSende
     app.cancel_preview();
     app.preview_scroll = 0;
     app.preview_key = Some(key);
-    app.preview_task = Some(spawn_preview(tx.clone(), item));
+    app.preview_task = Some(if debounce {
+        spawn_preview_debounced(tx.clone(), item)
+    } else {
+        spawn_preview(tx.clone(), item)
+    });
 }
 
 #[cfg(test)]

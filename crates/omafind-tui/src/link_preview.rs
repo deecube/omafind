@@ -10,13 +10,22 @@
 use crate::img_render::{load_local_image, load_remote_image};
 use crate::state::ThreadLinkThumb;
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type CachedMetaVal = Option<(String, Option<String>)>;
+
+static LINK_META_MEMO: OnceLock<Mutex<HashMap<String, CachedMetaVal>>> = OnceLock::new();
+
+fn link_meta_memo() -> &'static Mutex<HashMap<String, CachedMetaVal>> {
+    LINK_META_MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 const MAX_HTML_PEEK_BYTES: usize = 160 * 1024;
 const CACHE_TTL_SECS: i64 = 7 * 86_400;
@@ -325,14 +334,28 @@ pub fn clean_display_url(url: &str) -> String {
 }
 
 /// Fast JSON-only cache lookup returning `(domain, title)` without decoding image bytes.
+/// Uses a bounded in-memory lookup table so per-frame card rendering never hits disk.
 pub fn load_cached_link_meta(url: &str) -> Option<(String, Option<String>)> {
-    let meta_path = cache_dir().join(format!("{}.json", url_cache_stem(url)));
-    let raw = fs::read_to_string(&meta_path).ok()?;
-    let meta: CachedLinkMeta = serde_json::from_str(&raw).ok()?;
-    if meta.url != url || now_unix_secs().saturating_sub(meta.fetched_at) > CACHE_TTL_SECS {
-        return None;
+    if let Ok(memo) = link_meta_memo().lock() {
+        if let Some(hit) = memo.get(url) {
+            return hit.clone();
+        }
     }
-    Some((meta.domain, meta.title))
+    let meta_path = cache_dir().join(format!("{}.json", url_cache_stem(url)));
+    let computed = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<CachedLinkMeta>(&raw).ok())
+        .filter(|meta| {
+            meta.url == url && now_unix_secs().saturating_sub(meta.fetched_at) <= CACHE_TTL_SECS
+        })
+        .map(|meta| (meta.domain, meta.title));
+    if let Ok(mut memo) = link_meta_memo().lock() {
+        if memo.len() >= 512 {
+            memo.clear();
+        }
+        memo.insert(url.to_string(), computed.clone());
+    }
+    computed
 }
 
 /// Checks only the local disk cache (`0ms`) so frame 1 of a chat preview attaches cached link
@@ -395,6 +418,15 @@ fn persist_link_cache(
         let meta_path = dir.join(format!("{stem}.json"));
         if fs::write(&meta_path, json).is_ok() {
             let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+            if let Ok(mut memo) = link_meta_memo().lock() {
+                if memo.len() >= 512 {
+                    memo.clear();
+                }
+                memo.insert(
+                    url.to_string(),
+                    Some((domain.to_string(), title.map(ToString::to_string))),
+                );
+            }
         }
     }
 }
