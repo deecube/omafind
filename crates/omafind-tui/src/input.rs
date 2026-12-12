@@ -144,7 +144,7 @@ pub fn handle_mouse_event(
                                     match action {
                                         LandingJumpAction::Digest => {
                                             app.status_banner =
-                                                Some("Generating 14d high-signal mail digest…".into());
+                                                Some("Generating 14d cross-channel digest…".into());
                                             spawn_mail_digest(tx.clone(), 14);
                                         }
                                         LandingJumpAction::MailAwaitReply => {
@@ -670,7 +670,7 @@ fn handle_chat_key(
         (KeyCode::Char('d'), KeyModifiers::ALT)
             if !recall_open && slash_matches.is_empty() =>
         {
-            app.status_banner = Some("Generating 14d high-signal mail digest…".into());
+            app.status_banner = Some("Generating 14d cross-channel digest…".into());
             spawn_mail_digest(tx.clone(), 14);
             AppAction::None
         }
@@ -875,17 +875,30 @@ fn handle_search_key(
             }
             AppAction::None
         }
-        (KeyCode::Char('m'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+        (KeyCode::Char('m'), KeyModifiers::ALT)
+            if matches!(app.scope, ScopeTab::Mail | ScopeTab::WhatsApp) =>
+        {
             if let Some(ResultItem::Message(msg)) = app.selected_item() {
-                if msg.connector == "email" && !msg.sender.trim().is_empty() {
+                if msg.connector == "whatsapp" && !msg.thread_id.trim().is_empty() {
+                    spawn_mail_feedback(tx.clone(), format!("wa:{}", msg.thread_id), false, "promo");
+                } else if msg.connector == "email" && !msg.sender.trim().is_empty() {
                     spawn_mail_feedback(tx.clone(), msg.sender.clone(), false, "promo");
                 }
             }
             AppAction::None
         }
-        (KeyCode::Char('v'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+        (KeyCode::Char('v'), KeyModifiers::ALT)
+            if matches!(app.scope, ScopeTab::Mail | ScopeTab::WhatsApp) =>
+        {
             if let Some(ResultItem::Message(msg)) = app.selected_item() {
-                if msg.connector == "email" && !msg.sender.trim().is_empty() {
+                if msg.connector == "whatsapp" && !msg.thread_id.trim().is_empty() {
+                    spawn_mail_feedback(
+                        tx.clone(),
+                        format!("wa:{}", msg.thread_id),
+                        true,
+                        "personal",
+                    );
+                } else if msg.connector == "email" && !msg.sender.trim().is_empty() {
                     spawn_mail_feedback(tx.clone(), msg.sender.clone(), true, "personal");
                 }
             }
@@ -1642,7 +1655,7 @@ fn execute_slash_command(
                 .parse::<u32>()
                 .unwrap_or(7)
                 .clamp(1, 90);
-            app.status_banner = Some(format!("Generating {days}d high-signal mail digest…"));
+            app.status_banner = Some(format!("Generating {days}d cross-channel digest…"));
             spawn_mail_digest(tx.clone(), days);
             AppAction::None
         }
@@ -1715,7 +1728,7 @@ fn execute_slash_command(
                  - `/history [q]` (`/chats`) — browse, filter, resume, or delete previous chats\n\
                  - `/screen [region|clear|question]` — zero-flash window, exact doc/tmux, or region capture\n\
                  - `/search [q]`, `/docs`, `/mail [core|reply|receipts|promo]`, `/receipts`, `/wa`, `/drafts` — full-screen index browser (`Ctrl+F`)\n\
-                 - `/digest [days]` — zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)\n\
+                 - `/digest [days]` — zero-LLM cross-channel digest across Email & WhatsApp (awaiting replies, active chats, receipts)\n\
                  - `/contacts [q]` — inspect unified Email + WhatsApp contact graph & aliases\n\
                  - `/protocols [q]` (`/p edit <name>`, `/p new <name>`) — browse, edit (`$EDITOR`), or create TOML recipes\n\
                  - `/p [--dry-run] <name> [note]` — execute or dry-run a composable TOML protocol\n\

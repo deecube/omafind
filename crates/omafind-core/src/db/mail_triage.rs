@@ -328,6 +328,8 @@ pub struct MailSenderStat {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailAwaitReplyItem {
     pub thread_id: String,
+    #[serde(default)]
+    pub channel: String,
     pub sender: String,
     pub subject: String,
     pub sent_at: i64,
@@ -363,7 +365,11 @@ pub struct MailDigest {
     pub since_days: u32,
     pub generated_at: i64,
     pub stats: MailTriageStats,
+    #[serde(default)]
+    pub whatsapp_total: usize,
     pub awaiting_reply: Vec<MailAwaitReplyItem>,
+    #[serde(default)]
+    pub wa_highlights: Vec<MessageHit>,
     pub recent_receipts: Vec<MessageHit>,
     pub recent_personal: Vec<MessageHit>,
     pub notable_newsletters: Vec<MessageHit>,
@@ -371,16 +377,26 @@ pub struct MailDigest {
 
 impl MailDigest {
     /// Returns the prioritized list of representative messages referenced by this digest
-    /// (awaiting-reply -> receipts -> recent personal) so UIs can turn them into clickable `[M#]` sources.
+    /// across Email & WhatsApp (`awaiting_reply -> wa_highlights -> recent_receipts -> recent_personal`)
+    /// so TUI `/digest` & AI `/ask` turn every item into clickable `[M#]` sources.
     pub fn to_message_hits(&self) -> Vec<MessageHit> {
         let mut seen_threads = HashSet::new();
         let mut hits = Vec::new();
         for w in &self.awaiting_reply {
             if seen_threads.insert(w.thread_id.clone()) {
+                let conn = if w.channel.eq_ignore_ascii_case("whatsapp") {
+                    "whatsapp"
+                } else {
+                    "email"
+                };
                 hits.push(MessageHit {
                     id: w.thread_id.clone(),
-                    connector: "email".into(),
-                    chat_or_folder: "INBOX".into(),
+                    connector: conn.into(),
+                    chat_or_folder: if conn == "whatsapp" {
+                        w.subject.clone()
+                    } else {
+                        "INBOX".into()
+                    },
                     thread_id: w.thread_id.clone(),
                     sender: w.sender.clone(),
                     subject: w.subject.clone(),
@@ -390,8 +406,17 @@ impl MailDigest {
                     attachments: Vec::new(),
                     score: 10.0,
                     archived: false,
-                    mail_category: "personal".into(),
+                    mail_category: if conn == "whatsapp" {
+                        "whatsapp".into()
+                    } else {
+                        "personal".into()
+                    },
                 });
+            }
+        }
+        for w in &self.wa_highlights {
+            if seen_threads.insert(w.thread_id.clone()) {
+                hits.push(w.clone());
             }
         }
         for r in &self.recent_receipts {
@@ -407,12 +432,17 @@ impl MailDigest {
         hits
     }
 
-    /// Concise markdown digest shared by TUI `/digest`, AI `/ask`, and WhatsApp `markdown_to_whatsapp`.
+    /// Concise cross-channel markdown digest shared by TUI `/digest`, AI `/ask`, and WhatsApp.
     pub fn format_markdown(&self) -> String {
+        let wa_part = if self.whatsapp_total > 0 {
+            format!(" · **{} WhatsApp**", self.whatsapp_total)
+        } else {
+            String::new()
+        };
         let mut lines = vec![
-            format!("### High-Signal Mail Digest *(last {}d)*", self.since_days.max(1)),
+            format!("### High-Signal Cross-Channel Digest *(last {}d)*", self.since_days.max(1)),
             format!(
-                "**Inbox pulse:** {} total · **{} core** · {} receipts · {} newsletters · {} automated · {} promo",
+                "**Pulse:** {} email (**{} core** · {} receipts · {} newsletters · {} auto · {} promo){wa_part}",
                 self.stats.total_emails,
                 self.stats.personal,
                 self.stats.receipt,
@@ -423,9 +453,12 @@ impl MailDigest {
             String::new(),
         ];
 
-        lines.push(format!("#### Awaiting Reply ({})", self.awaiting_reply.len()));
+        lines.push(format!(
+            "#### Needs Your Reply — Email & WhatsApp ({})",
+            self.awaiting_reply.len()
+        ));
         if self.awaiting_reply.is_empty() {
-            lines.push("• No unanswered personal email threads in this window.".into());
+            lines.push("• No unanswered messages needing a reply in this window.".into());
         } else {
             for item in &self.awaiting_reply {
                 let age = if item.days_waiting <= 0 {
@@ -433,12 +466,30 @@ impl MailDigest {
                 } else {
                     format!("{}d", item.days_waiting)
                 };
+                let ch = if item.channel.eq_ignore_ascii_case("whatsapp") {
+                    "WA"
+                } else {
+                    "Email"
+                };
                 let subj = if item.subject.trim().is_empty() {
-                    "(no subject)"
+                    "(chat)"
                 } else {
                     item.subject.trim()
                 };
-                lines.push(format!("• **[{age}]** {} — **{}**", item.sender.trim(), subj));
+                let why = if item.signal_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" *({})*", item.signal_reason)
+                };
+                if ch == "WA" {
+                    lines.push(format!("• **[{ch} · {age}]** **{}**{why}", item.sender.trim()));
+                } else {
+                    lines.push(format!(
+                        "• **[{ch} · {age}]** {} — **{}**{why}",
+                        item.sender.trim(),
+                        subj
+                    ));
+                }
                 let snip = item.snippet.replace('\n', " ");
                 let snip = snip.trim();
                 if !snip.is_empty() {
@@ -447,6 +498,22 @@ impl MailDigest {
             }
         }
         lines.push(String::new());
+
+        if !self.wa_highlights.is_empty() {
+            lines.push(format!(
+                "#### Active WhatsApp Signal ({})",
+                self.wa_highlights.len()
+            ));
+            for w in &self.wa_highlights {
+                lines.push(format!(
+                    "• **{}** · {} — {}",
+                    fmt_ymd(w.sent_at),
+                    w.chat_or_folder.trim(),
+                    trim_snippet(&w.snippet.replace('\n', " "), 120)
+                ));
+            }
+            lines.push(String::new());
+        }
 
         lines.push(format!("#### Receipts, Bills & Bookings ({})", self.recent_receipts.len()));
         if self.recent_receipts.is_empty() {
@@ -531,6 +598,13 @@ pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
             .collect();
         return (clean.len() >= 3).then(|| (format!("topic:{clean}"), false));
     }
+    if let Some(wa) = tl.strip_prefix("wa:") {
+        let mut clean = wa.trim();
+        while let Some(rest) = clean.strip_prefix("wa:") {
+            clean = rest.trim();
+        }
+        return (!clean.is_empty()).then(|| (format!("wa:{clean}"), false));
+    }
     let id = parse_identity(t);
     if !id.email_addr.is_empty() && id.email_addr.contains('@') {
         return Some((format!("addr:{}", id.email_addr), false));
@@ -566,11 +640,11 @@ pub(crate) fn extract_interest_topics(text: &str) -> Vec<String> {
     out
 }
 
-fn email_domain_of(addr: &str) -> &str {
+pub(crate) fn email_domain_of(addr: &str) -> &str {
     addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("")
 }
 
-fn is_shared_webmail_domain(dom: &str) -> bool {
+pub(crate) fn is_shared_webmail_domain(dom: &str) -> bool {
     matches!(
         dom,
         "gmail.com"
@@ -1292,284 +1366,15 @@ impl IndexDb {
         Ok(added)
     }
 
-    /// Behavioral Relationship & Signal Intelligence across email history, drafts, and learned
-    /// `mail_affinity` — scores true bilateral correspondents (e.g. active threads you reply to)
-    /// high while automatically suppressing one-way broadcast blasts.
+    /// Cross-channel Relationship, Pragmatic Speech-Act & Temporal Signal Intelligence across
+    /// Email and WhatsApp (`IndexDb::unified_awaiting_reply`).
     pub fn mail_awaiting_reply(
         &self,
         user_email: &str,
         since_days: u32,
         limit: usize,
     ) -> Result<Vec<MailAwaitReplyItem>, String> {
-        let now = unix_secs();
-        let days = since_days.max(1);
-        let cutoff = now.saturating_sub((days as i64) * 86_400);
-        let user_email_l = user_email.trim().to_ascii_lowercase();
-
-        // 1. Build behavioral graph across sent mail, drafts, and inbound sender volume.
-        let mut replied_addrs: HashSet<String> = HashSet::new();
-        let mut replied_domains: HashSet<String> = HashSet::new();
-        let mut bilateral_threads: HashSet<String> = HashSet::new();
-        let mut inbound_addr_counts: HashMap<String, usize> = HashMap::new();
-        let mut inbound_dom_counts: HashMap<String, usize> = HashMap::new();
-
-        {
-            let mut graph_stmt = self
-                .conn
-                .prepare(
-                    "SELECT thread_id, chat_or_folder, sender, recipients_json
-                     FROM messages WHERE connector = 'email'",
-                )
-                .map_err(|e| e.to_string())?;
-            let grows = graph_stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            for r in grows {
-                let (tid, folder, sender, recips_json) = r.map_err(|e| e.to_string())?;
-                let folder_l = folder.to_ascii_lowercase();
-                let s_id = parse_identity(&sender);
-                let is_user_msg = folder_l.contains("sent")
-                    || (!user_email_l.is_empty() && s_id.email_addr == user_email_l);
-                if is_user_msg {
-                    bilateral_threads.insert(tid);
-                    if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
-                        for rec in recips {
-                            let rid = parse_identity(&rec);
-                            if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
-                                let dom = email_domain_of(&rid.email_addr).to_string();
-                                replied_addrs.insert(rid.email_addr);
-                                if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
-                                    replied_domains.insert(dom);
-                                }
-                            }
-                        }
-                    }
-                } else if !s_id.email_addr.is_empty() {
-                    let dom = email_domain_of(&s_id.email_addr).to_string();
-                    *inbound_addr_counts.entry(s_id.email_addr).or_insert(0) += 1;
-                    if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
-                        *inbound_dom_counts.entry(dom).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
-        // Draft recipients are also explicit user engagement signals.
-        if let Ok(mut dstmt) = self
-            .conn
-            .prepare("SELECT to_json FROM drafts WHERE connector = 'email'")
-        {
-            if let Ok(drows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
-                for raw in drows.flatten() {
-                    if let Ok(tos) = serde_json::from_str::<Vec<String>>(&raw) {
-                        for to in tos {
-                            let rid = parse_identity(&to);
-                            if !rid.email_addr.is_empty() {
-                                let dom = email_domain_of(&rid.email_addr).to_string();
-                                replied_addrs.insert(rid.email_addr);
-                                if !dom.is_empty() && !is_shared_webmail_domain(&dom) {
-                                    replied_domains.insert(dom);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let affinities = load_affinity_map_conn(&self.conn);
-
-        // 2. Gather recent latest-per-thread candidates and rank by composite signal strength.
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category
-                 FROM messages
-                 WHERE connector = 'email' AND sent_at >= ?1
-                 ORDER BY sent_at DESC, rowid DESC
-                 LIMIT 1500",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![cutoff], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        let mut seen_threads = HashSet::new();
-        let mut scored_out = Vec::new();
-        for row in rows {
-            let (thread_id, folder, sender, subject, sent_at, body, cat) =
-                row.map_err(|e| e.to_string())?;
-            if !seen_threads.insert(thread_id.clone()) {
-                continue;
-            }
-            if cat != "personal" && !cat.is_empty() {
-                continue;
-            }
-            let folder_l = folder.to_ascii_lowercase();
-            if folder_l.contains("sent") || folder_l.contains("draft") {
-                continue;
-            }
-            let sender_id = parse_identity(&sender);
-            if !user_email_l.is_empty() && sender_id.email_addr == user_email_l {
-                continue;
-            }
-            if is_automated_email_address(&sender_id.email_addr) {
-                continue;
-            }
-
-            let dom = email_domain_of(&sender_id.email_addr);
-            let (addr_aff, addr_forced) = affinities
-                .get(&format!("addr:{}", sender_id.email_addr))
-                .cloned()
-                .unwrap_or((0.0, String::new()));
-            let (dom_aff, dom_forced) = if !dom.is_empty() {
-                affinities
-                    .get(&format!("domain:{dom}"))
-                    .cloned()
-                    .unwrap_or((0.0, String::new()))
-            } else {
-                (0.0, String::new())
-            };
-
-            let effective_forced = if !addr_forced.is_empty() {
-                addr_forced.as_str()
-            } else {
-                dom_forced.as_str()
-            };
-            if matches!(
-                effective_forced,
-                "promo" | "automated" | "newsletter" | "receipt"
-            ) {
-                continue;
-            }
-            let combined_aff = addr_aff + 0.5 * dom_aff;
-            if combined_aff <= -3.0 {
-                continue;
-            }
-
-            let replied_addr = replied_addrs.contains(&sender_id.email_addr);
-            let replied_dom = !dom.is_empty() && replied_domains.contains(dom);
-            let is_bilateral = bilateral_threads.contains(&thread_id);
-            let inbound_addr = inbound_addr_counts
-                .get(&sender_id.email_addr)
-                .copied()
-                .unwrap_or(1);
-            let inbound_dom = inbound_dom_counts.get(dom).copied().unwrap_or(1);
-
-            let subj_l = subject.trim().to_ascii_lowercase();
-            let is_re_thread = subj_l.starts_with("re:")
-                || subj_l.starts_with("re :")
-                || subj_l.starts_with("fwd:")
-                || subj_l.contains("[ticket");
-
-            // One-way bulk broadcast guard: repeated inbound messages from a sender/domain the
-            // user has NEVER emailed or replied to (and isn't a Re: thread or VIP) are blasts, not
-            // human emails waiting for a reply.
-            if !replied_addr
-                && !replied_dom
-                && !is_bilateral
-                && !is_re_thread
-                && addr_aff < 1.5
-                && (inbound_addr >= 3 || inbound_dom >= 4)
-            {
-                continue;
-            }
-
-            let mut score = 0.0_f64;
-            let mut reasons: Vec<&str> = Vec::new();
-            if replied_addr {
-                score += 6.0;
-                reasons.push("correspondent");
-            } else if replied_dom {
-                score += 3.0;
-                reasons.push("known domain");
-            }
-            if is_bilateral {
-                score += 3.5;
-                reasons.push("replied thread");
-            } else if is_re_thread {
-                score += 2.5;
-                reasons.push("reply thread");
-            }
-            let body_l: String = body.chars().take(1200).collect::<String>().to_ascii_lowercase();
-            let has_ask = body_l.contains('?')
-                || body_l.contains("please share")
-                || body_l.contains("kindly ")
-                || body_l.contains("awaiting")
-                || body_l.contains("reminder")
-                || body_l.contains("confirm");
-            if has_ask {
-                score += 2.0;
-                reasons.push("direct ask");
-            }
-            if combined_aff.abs() >= 0.2 {
-                score += combined_aff;
-                if combined_aff >= 3.0 {
-                    reasons.push("learned interest");
-                }
-            }
-            let hay_l = format!("{} {}", subject, body.chars().take(400).collect::<String>())
-                .to_ascii_lowercase();
-            let mut topic_boost = 0.0_f64;
-            for (k, (sc, _)) in &affinities {
-                if let Some(tok) = k.strip_prefix("topic:") {
-                    if *sc >= 0.6 && hay_l.contains(tok) {
-                        topic_boost += (*sc).min(4.0) * 0.4;
-                    }
-                }
-            }
-            if topic_boost >= 0.5 {
-                score += topic_boost.min(3.5);
-                reasons.push("topic interest");
-            }
-            if inbound_addr >= 2 && !replied_addr && !is_re_thread {
-                score -= 2.0;
-            }
-            let age_days = ((now - sent_at).max(0) as f64) / 86_400.0;
-            score += (2.0 * (1.0 - (age_days / (days as f64))).clamp(0.0, 1.0)).max(0.0);
-
-            scored_out.push(MailAwaitReplyItem {
-                thread_id,
-                sender,
-                subject,
-                sent_at,
-                days_waiting: ((now - sent_at).max(0)) / 86_400,
-                snippet: trim_snippet(&redact_secrets(&body), 200),
-                category: if cat.is_empty() {
-                    "personal".into()
-                } else {
-                    cat
-                },
-                signal_score: (score * 10.0).round() / 10.0,
-                signal_reason: reasons.join(" · "),
-            });
-        }
-
-        scored_out.sort_by(|a, b| {
-            b.signal_score
-                .partial_cmp(&a.signal_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.sent_at.cmp(&a.sent_at))
-        });
-        scored_out.truncate(limit.clamp(1, 100));
-        Ok(scored_out)
+        self.unified_awaiting_reply(user_email, since_days, limit)
     }
 
     /// Safely deletes matching `promo` (and optionally `automated`) email rows from local `index.db`
@@ -1728,8 +1533,9 @@ impl IndexDb {
         Ok(out)
     }
 
-    /// Generates an instant zero-LLM high-signal digest across awaiting replies, recent receipts,
-    /// other personal mail, and notable newsletters in the last `since_days`.
+    /// Generates an instant zero-LLM cross-channel high-signal digest across Email AND WhatsApp
+    /// (awaiting replies via Hawkes + speech-act + reciprocity + MMR, WhatsApp highlights,
+    /// recent receipts, other human mail excluding own Sent copies, and notable newsletters).
     pub fn mail_digest(
         &self,
         user_email: &str,
@@ -1740,20 +1546,46 @@ impl IndexDb {
         let days = since_days.clamp(1, 365);
         let cap = limit_per_section.clamp(1, 15);
         let cutoff = now.saturating_sub((days as i64) * 86_400);
+        let user_email_l = user_email.trim().to_ascii_lowercase();
 
         let stats = self.mail_triage_stats()?;
-        let awaiting_reply = self.mail_awaiting_reply(user_email, days, cap)?;
+        let whatsapp_total: usize = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE connector = 'whatsapp'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let awaiting_reply = self.unified_awaiting_reply(user_email, days, cap)?;
         let recent_receipts = self.mail_receipts(Some(days), cap)?;
 
-        let await_threads: HashSet<&str> = awaiting_reply
+        let await_threads: HashSet<String> = awaiting_reply
             .iter()
-            .map(|a| a.thread_id.as_str())
+            .map(|a| a.thread_id.clone())
             .collect();
+        let affinities = load_affinity_map_conn(&self.conn);
+        let wa_highlights = super::attention::collect_whatsapp_highlights(
+            &self.conn,
+            days,
+            &await_threads,
+            &affinities,
+            cap.min(4),
+        )
+        .unwrap_or_default();
 
-        let personal_all = self.search_emails_by_category("", Some("personal"), true, cap * 3)?;
+        let personal_all = self.search_emails_by_category("", Some("personal"), true, cap * 4)?;
         let recent_personal: Vec<MessageHit> = personal_all
             .into_iter()
-            .filter(|m| m.sent_at >= cutoff && !await_threads.contains(m.thread_id.as_str()))
+            .filter(|m| {
+                let fl = m.chat_or_folder.to_ascii_lowercase();
+                let sl = m.sender.to_ascii_lowercase();
+                m.sent_at >= cutoff
+                    && !await_threads.contains(&m.thread_id)
+                    && !fl.contains("sent")
+                    && !fl.contains("draft")
+                    && (user_email_l.is_empty() || !sl.contains(&user_email_l))
+            })
             .take(cap)
             .collect();
 
@@ -1769,7 +1601,9 @@ impl IndexDb {
             since_days: days,
             generated_at: now,
             stats,
+            whatsapp_total,
             awaiting_reply,
+            wa_highlights,
             recent_receipts,
             recent_personal,
             notable_newsletters,
@@ -1982,7 +1816,7 @@ mod tests {
         assert_eq!(digest.awaiting_reply.len(), 1);
         assert_eq!(digest.recent_receipts.len(), 1);
         let md = digest.format_markdown();
-        assert!(md.contains("High-Signal Mail Digest"));
+        assert!(md.contains("High-Signal Cross-Channel Digest"));
         assert!(md.contains("Priya"));
         assert!(md.contains("Stripe"));
         assert_eq!(

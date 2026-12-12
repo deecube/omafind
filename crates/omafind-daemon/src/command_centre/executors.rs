@@ -344,7 +344,7 @@ pub(super) async fn dispatch_command(
                 },
                 Err(e) => format!("DB reader busy: {e}"),
             };
-            let sent = send_cc_reply(&state, jid, "mail digest", &text).await;
+            let sent = send_cc_reply(&state, jid, "cross-channel digest", &text).await;
             update_audit_entry(
                 &state,
                 &env.message_id,
@@ -729,7 +729,7 @@ fn build_help_text(state: &DaemonState) -> String {
         "**1. Search & AI Memory**".to_string(),
         "• `/ask <question>` — search docs, emails & WhatsApp on-device and answer *(e.g. `/ask latest invoice from Kiran`)*".to_string(),
         "• `/plan <q>` or `/ask --deep --web <q>` — zero-PII cloud planning + local synthesis (`--local` forces offline, `--web` adds live web search)".to_string(),
-        "• `/digest [days]` — zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)".to_string(),
+        "• `/digest [days]` — zero-LLM cross-channel digest across Email & WhatsApp (awaiting replies, active chats, receipts)".to_string(),
         "• **Follow-ups:** swipe-reply to continue that thread, or use `-c` (last) / `-r <id>` / `--new`".to_string(),
         "• `/ask sessions` (`/chats`) · `/ask clean <id|all>` — list or delete saved WhatsApp AI chats".to_string(),
         String::new(),

@@ -355,10 +355,15 @@ pub fn spawn_search(
                                 {
                                     continue;
                                 }
+                                let is_wa = w.channel.eq_ignore_ascii_case("whatsapp");
                                 items.push(ResultItem::Message(MessageHit {
                                     id: w.thread_id.clone(),
-                                    connector: "email".into(),
-                                    chat_or_folder: "INBOX".into(),
+                                    connector: if is_wa { "whatsapp" } else { "email" }.into(),
+                                    chat_or_folder: if is_wa {
+                                        w.subject.clone()
+                                    } else {
+                                        "INBOX".into()
+                                    },
                                     thread_id: w.thread_id,
                                     sender: w.sender,
                                     subject: w.subject,
@@ -366,9 +371,9 @@ pub fn spawn_search(
                                     sensitivity: "private_local".into(),
                                     snippet: w.snippet,
                                     attachments: Vec::new(),
-                                    score: 10.0,
+                                    score: w.signal_score.max(10.0),
                                     archived: false,
-                                    mail_category: "personal".into(),
+                                    mail_category: if is_wa { "whatsapp" } else { "personal" }.into(),
                                 }));
                             }
                         }
@@ -1496,7 +1501,7 @@ pub fn spawn_mail_digest(tx: mpsc::UnboundedSender<WorkerEvent>, since_days: u32
                 let _ = tx.send(WorkerEvent::MailDigestLoaded { digest });
             }
             Ok(DaemonResponse::Error { message }) | Err(message) => {
-                let _ = tx.send(WorkerEvent::Banner(format!("Mail digest failed: {message}")));
+                let _ = tx.send(WorkerEvent::Banner(format!("Digest failed: {message}")));
             }
             _ => {
                 let _ = tx.send(WorkerEvent::Banner("Unexpected daemon response.".into()));

@@ -1,6 +1,7 @@
 //! Encrypted SQLite WAL + FTS5 + dense vector knowledge store.
 
 mod artifacts;
+mod attention;
 mod audit;
 mod contacts;
 mod documents;

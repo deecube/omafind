@@ -2090,37 +2090,54 @@ async fn run_mail_triage_query(
                 Ok(DaemonResponse::MailAwaitReply { items }) => {
                     let hits: Vec<MessageHit> = items
                         .iter()
-                        .map(|w| MessageHit {
-                            id: w.thread_id.clone(),
-                            connector: "email".into(),
-                            chat_or_folder: "INBOX".into(),
-                            thread_id: w.thread_id.clone(),
-                            sender: w.sender.clone(),
-                            subject: w.subject.clone(),
-                            sent_at: w.sent_at,
-                            sensitivity: "private_local".into(),
-                            snippet: w.snippet.clone(),
-                            attachments: Vec::new(),
-                            score: 10.0,
-                            archived: false,
-                            mail_category: "personal".into(),
+                        .map(|w| {
+                            let is_wa = w.channel.eq_ignore_ascii_case("whatsapp");
+                            MessageHit {
+                                id: w.thread_id.clone(),
+                                connector: if is_wa { "whatsapp" } else { "email" }.into(),
+                                chat_or_folder: if is_wa {
+                                    w.subject.clone()
+                                } else {
+                                    "INBOX".into()
+                                },
+                                thread_id: w.thread_id.clone(),
+                                sender: w.sender.clone(),
+                                subject: w.subject.clone(),
+                                sent_at: w.sent_at,
+                                sensitivity: "private_local".into(),
+                                snippet: w.snippet.clone(),
+                                attachments: Vec::new(),
+                                score: 10.0,
+                                archived: false,
+                                mail_category: if is_wa { "whatsapp" } else { "personal" }.into(),
+                            }
                         })
                         .collect();
                     let summary = format!("{} awaiting reply", items.len());
                     let text = if items.is_empty() {
-                        format!("No unanswered personal emails in the last {since_days} days.")
+                        format!("No unanswered Email or WhatsApp messages in the last {since_days} days.")
                     } else {
                         let mut lines = vec![format!(
-                            "### Emails Awaiting Reply *(last {since_days}d)*"
+                            "### Threads Awaiting Reply — Email & WhatsApp *(last {since_days}d)*"
                         )];
                         for item in &items {
+                            let ch = if item.channel.eq_ignore_ascii_case("whatsapp") {
+                                "WA"
+                            } else {
+                                "Email"
+                            };
                             let age = if item.days_waiting <= 0 {
                                 "today".to_string()
                             } else {
                                 format!("{}d", item.days_waiting)
                             };
+                            let why = if item.signal_reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" *({})*", item.signal_reason)
+                            };
                             lines.push(format!(
-                                "• **[{age}]** {} — **{}**\n  > {}",
+                                "• **[{ch} · {age}]** {} — **{}**{why}\n  > {}",
                                 item.sender.trim(),
                                 item.subject.trim(),
                                 truncate_chars(item.snippet.replace('\n', " ").trim(), 140),
@@ -2222,10 +2239,13 @@ fn detect_mail_triage_fastpath(query: &str) -> Option<(&'static str, u32)> {
     if (lower.contains("mail digest")
         || lower.contains("email digest")
         || lower.contains("inbox digest")
+        || lower.contains("whatsapp digest")
         || lower.contains("high signal digest")
         || lower.contains("high-signal digest")
         || lower.contains("daily digest")
-        || lower.contains("morning digest"))
+        || lower.contains("morning digest")
+        || lower.contains("what needs my attention")
+        || lower == "digest")
         && !lower.contains("from ")
     {
         return Some(("digest", 7));

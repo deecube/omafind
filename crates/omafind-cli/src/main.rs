@@ -209,6 +209,15 @@ enum Commands {
         #[command(subcommand)]
         sub: mail::MailSubcommand,
     },
+    /// Generate a zero-LLM cross-channel high-signal digest across Email & WhatsApp
+    Digest {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        #[arg(long, default_value_t = 6)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect or follow WhatsApp Command Centre triggers, confirmations, traces, and responses
     Audit {
         #[arg(long, default_value_t = 30)]
@@ -917,6 +926,9 @@ async fn main() {
         Some(Commands::Roots { sub }) => cmd_roots(sub).await,
         Some(Commands::Protocol { sub }) => cmd_protocol(sub).await,
         Some(Commands::Mail { sub }) => mail::cmd_mail(sub).await,
+        Some(Commands::Digest { days, limit, json }) => {
+            mail::cmd_mail(mail::MailSubcommand::Digest { days, limit, json }).await
+        }
         Some(Commands::Audit {
             limit,
             status,

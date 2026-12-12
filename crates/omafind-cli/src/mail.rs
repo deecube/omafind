@@ -51,7 +51,7 @@ pub enum MailSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Generate an instant zero-LLM high-signal mail digest (awaiting replies, receipts, core mail)
+    /// Generate an instant zero-LLM cross-channel high-signal digest (Email + WhatsApp)
     Digest {
         #[arg(long, default_value_t = 7)]
         days: u32,
@@ -229,20 +229,36 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                 return Ok(());
             }
             if items.is_empty() {
-                println!("No unanswered personal emails in the last {days} day(s).");
+                println!(
+                    "No unanswered Email or WhatsApp threads needing a reply in the last {days} day(s)."
+                );
                 return Ok(());
             }
             println!(
                 "{}",
-                bold(&format!("Personal Threads Awaiting Reply (last {days}d)"))
+                bold(&format!(
+                    "Cross-Channel Threads Awaiting Reply — Email & WhatsApp (last {days}d)"
+                ))
             );
             println!("------------------------------------------");
             for item in items {
+                let ch = if item.channel.eq_ignore_ascii_case("whatsapp") {
+                    green("[WA]")
+                } else {
+                    cyan("[Email]")
+                };
+                let reason = if item.signal_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", dim(&format!("[{}]", item.signal_reason)))
+                };
                 println!(
-                    "  {}d  {} — {}",
+                    "  {} {}d  {} — {}{}",
+                    ch,
                     yellow(&item.days_waiting.to_string()),
                     bold(&item.sender),
-                    item.subject
+                    item.subject,
+                    reason
                 );
                 if !item.snippet.is_empty() {
                     println!("      {}", dim(&item.snippet));
@@ -298,12 +314,17 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             }
             println!(
                 "{} {}",
-                bold("High-Signal Mail Digest"),
+                bold("High-Signal Cross-Channel Digest"),
                 dim(&format!("(last {}d)", digest.since_days))
             );
             println!("------------------------------------------");
+            let wa_pulse = if digest.whatsapp_total > 0 {
+                format!(" · {} WA", green(&digest.whatsapp_total.to_string()))
+            } else {
+                String::new()
+            };
             println!(
-                "  Pulse: {} core · {} receipts · {} newsletters · {} auto · {} promo",
+                "  Pulse: {} core · {} receipts · {} newsletters · {} auto · {} promo{wa_pulse}",
                 green(&digest.stats.personal.to_string()),
                 cyan(&digest.stats.receipt.to_string()),
                 digest.stats.newsletter,
@@ -313,18 +334,52 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             println!();
             println!(
                 "{}",
-                bold(&format!("Awaiting Reply ({})", digest.awaiting_reply.len()))
+                bold(&format!(
+                    "Needs Your Reply — Email & WhatsApp ({})",
+                    digest.awaiting_reply.len()
+                ))
             );
             if digest.awaiting_reply.is_empty() {
-                println!("  {}", dim("No unanswered human emails in this window."));
+                println!("  {}", dim("No unanswered Email or WhatsApp threads in this window."));
             } else {
                 for item in &digest.awaiting_reply {
+                    let ch = if item.channel.eq_ignore_ascii_case("whatsapp") {
+                        green("[WA]")
+                    } else {
+                        cyan("[Email]")
+                    };
+                    let reason = if item.signal_reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", dim(&format!("[{}]", item.signal_reason)))
+                    };
                     println!(
-                        "  {}d  {} — {}",
+                        "  {} {}d  {} — {}{}",
+                        ch,
                         yellow(&item.days_waiting.to_string()),
                         bold(&item.sender),
-                        item.subject
+                        item.subject,
+                        reason
                     );
+                }
+            }
+            if !digest.wa_highlights.is_empty() {
+                println!();
+                println!(
+                    "{}",
+                    bold(&format!(
+                        "Active WhatsApp Signal ({})",
+                        digest.wa_highlights.len()
+                    ))
+                );
+                for w in &digest.wa_highlights {
+                    let ts = format_unix_local(w.sent_at);
+                    let chat_label = if w.chat_or_folder.is_empty() {
+                        &w.subject
+                    } else {
+                        &w.chat_or_folder
+                    };
+                    println!("  {} · {} ({}) — {}", green(&ts), bold(&w.sender), chat_label, dim(&w.snippet));
                 }
             }
             println!();

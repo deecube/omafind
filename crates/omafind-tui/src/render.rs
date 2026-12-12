@@ -978,7 +978,11 @@ fn build_welcome_lines(
             .as_ref()
             .map(|s| s.pending_drafts_count)
             .unwrap_or(0);
-        if !dig.awaiting_reply.is_empty() || !dig.recent_receipts.is_empty() || pending_drafts > 0 {
+        if !dig.awaiting_reply.is_empty()
+            || !dig.wa_highlights.is_empty()
+            || !dig.recent_receipts.is_empty()
+            || pending_drafts > 0
+        {
             out.push(Line::raw(""));
             out.push(Line::raw(""));
             let hdr_right = "Alt+D digest  ·  /mail reply";
@@ -1003,13 +1007,18 @@ fn build_welcome_lines(
                 } else {
                     format!("{}d", first.days_waiting)
                 };
+                let ch_tag = if first.channel.eq_ignore_ascii_case("whatsapp") {
+                    "[WA] "
+                } else {
+                    ""
+                };
                 let reason_tag = if first.signal_reason.is_empty() {
                     String::new()
                 } else {
                     format!(" [{}]", first.signal_reason)
                 };
                 let summary = format!(
-                    "{n} awaiting reply · {sender_name} ({age}) — {}{reason_tag}",
+                    "{n} awaiting reply · {ch_tag}{sender_name} ({age}) — {}{reason_tag}",
                     first.subject.trim()
                 );
                 hits.push((out.len(), LandingJumpAction::MailAwaitReply));
@@ -1022,6 +1031,35 @@ fn build_welcome_lines(
                     Span::styled(
                         truncate_line(&summary, usable_w.saturating_sub(9)),
                         Style::default().fg(t.fg),
+                    ),
+                ]));
+            }
+            if let Some(wa) = dig
+                .wa_highlights
+                .iter()
+                .find(|w| dig.awaiting_reply.first().map(|f| f.thread_id != w.thread_id).unwrap_or(true))
+            {
+                let n = dig.wa_highlights.len();
+                let (sender_name, _) = clean_sender_parts(&wa.sender);
+                let chat_name = if wa.chat_or_folder.is_empty() {
+                    wa.subject.trim()
+                } else {
+                    wa.chat_or_folder.trim()
+                };
+                let summary = format!(
+                    "{n} active WhatsApp · {sender_name} ({chat_name}) — {}",
+                    wa.snippet.trim()
+                );
+                hits.push((out.len(), LandingJumpAction::Digest));
+                out.push(Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(t.green)),
+                    Span::styled(
+                        "WAPP  ",
+                        Style::default().fg(t.green).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_line(&summary, usable_w.saturating_sub(9)),
+                        Style::default().fg(t.fg_dim),
                     ),
                 ]));
             }
@@ -1174,7 +1212,7 @@ fn build_welcome_lines(
     )]));
 
     let grid = [
-        (("/digest", "High-signal mail digest"), ("/mail", "Mail triage & replies")),
+        (("/digest", "Cross-channel digest"), ("/mail", "Mail & reply queue")),
         (("/images", "Local images & Sixel"), ("/protocols", "Composable TOML recipes")),
         (("/screen", "Capture active window"), ("/audit", "WhatsApp Command Centre")),
         (("/drafts", "Review & send drafts"), ("/agy", "Antigravity handoff (Ctrl+G)")),
@@ -6564,12 +6602,16 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
                     v.push(("←→/Ctrl+B", "filter"));
-                    if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email") {
+                    if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email" || m.connector == "whatsapp") {
                         v.push(("Alt+M/V", "mute/vip"));
                     }
                     if app.mail_filter == MailFilterTab::Promo {
                         v.push(("Ctrl+X", "prune >90d"));
                     }
+                } else if app.scope == ScopeTab::WhatsApp
+                    && matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "whatsapp")
+                {
+                    v.push(("Alt+M/V", "mute/vip"));
                 }
                 v.push(("Ctrl+Y", "copy"));
                 if matches!(app.selected_item(), Some(ResultItem::Draft(_))) {
@@ -7629,6 +7671,7 @@ dest = "~/Documents/KIRAN/"
             recent_receipts: Vec::new(),
             recent_personal: Vec::new(),
             notable_newsletters: Vec::new(),
+            ..Default::default()
         });
         term.draw(|f| draw_ui(f, &mut att_app)).unwrap();
         let a_buf = term.backend().buffer();

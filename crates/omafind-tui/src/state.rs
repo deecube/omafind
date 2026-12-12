@@ -577,7 +577,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/img", "Inspect or ask about a local image (/img <path> [question])"),
     ("/mail", "Search emails · filters: core, reply, receipts, promo (Ctrl+B)"),
     ("/receipts", "Browse indexed invoices, bills, statements & bookings"),
-    ("/digest", "Zero-LLM high-signal mail digest (/digest [days])"),
+    ("/digest", "Zero-LLM cross-channel digest: Email & WhatsApp (/digest [days])"),
     ("/wa", "Search synced WhatsApp messages"),
     ("/drafts", "Review, edit ($EDITOR), or send pending email & WhatsApp drafts"),
     ("/copy", "Copy active pane, latest answer, code block (/copy code), or chat (/copy all)"),
