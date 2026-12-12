@@ -454,7 +454,7 @@ pub fn spawn_search(
                         connector: None,
                         sender: None,
                         since_ts: None,
-                        archived: Some(false),
+                        archived: None,
                         allow_private: true,
                         limit: 12,
                     };

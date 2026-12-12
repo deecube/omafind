@@ -67,13 +67,29 @@ pub fn classify_speech_act_obligation(
         format!("{lower_subj} {lower_body}")
     };
 
-    let has_q = body_trimmed.contains('?');
     let bare_media_or_url = lower_body == "[image]"
         || lower_body == "[video]"
         || lower_body == "[audio]"
         || lower_body == "[sticker]"
-        || (!lower_body.contains(' ')
+        || (!lower_body.contains(char::is_whitespace)
             && (lower_body.starts_with("http://") || lower_body.starts_with("https://")));
+    if bare_media_or_url {
+        return SpeechActObligation {
+            score: 0.05,
+            is_closing: true,
+            has_deadline: false,
+            label: "closing",
+        };
+    }
+
+    // Ignore `?query=param` inside URLs when checking whether the message actually asks a question.
+    let has_q = body_trimmed
+        .split_whitespace()
+        .filter(|tok| {
+            let t = tok.to_ascii_lowercase();
+            !t.starts_with("http://") && !t.starts_with("https://")
+        })
+        .any(|tok| tok.contains('?'));
 
     let directive_cues = [
         "please ",
@@ -368,9 +384,62 @@ pub(crate) fn load_cross_channel_contact_map(
     name_map
 }
 
-/// Collects unarchived WhatsApp conversations that legitimately owe a reply (DMs where
-/// counterparty spoke last, or group questions/deadlines in threads `"Me"` participates in)
-/// scored by Hawkes intensity × speech-act obligation × cross-channel reciprocity × UCB.
+/// Self-calibrates whether the user uses WhatsApp's Archive folder as a curated VIP vault
+/// (keeping important contacts archived away from unarchived inbox noise) by comparing
+/// engaged thread rates between `archived = 1` and `archived = 0`.
+pub(crate) fn infer_wa_archive_as_signal(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT MAX(archived) AS is_arch,
+                SUM(CASE WHEN LOWER(TRIM(sender)) IN ('me', 'you') THEN 1 ELSE 0 END) AS me_cnt,
+                COUNT(*) AS total_cnt
+         FROM messages
+         WHERE connector = 'whatsapp'
+           AND LOWER(TRIM(chat_or_folder)) != 'me (self)'
+         GROUP BY thread_id",
+    ) else {
+        return false;
+    };
+    let mut arch_threads = 0usize;
+    let mut arch_bilateral = 0usize;
+    let mut unarch_threads = 0usize;
+    let mut unarch_bilateral = 0usize;
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)? != 0,
+            r.get::<_, i64>(1)? > 0,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        for r in rows.flatten() {
+            let (is_arch, has_me, total) = r;
+            if is_arch {
+                arch_threads += 1;
+                if has_me || total >= 3 {
+                    arch_bilateral += 1;
+                }
+            } else {
+                unarch_threads += 1;
+                if has_me {
+                    unarch_bilateral += 1;
+                }
+            }
+        }
+    }
+    if arch_threads == 0 {
+        return false;
+    }
+    let arch_rate = (arch_bilateral as f64) / (arch_threads as f64);
+    let unarch_rate = if unarch_threads > 0 {
+        (unarch_bilateral as f64) / (unarch_threads as f64)
+    } else {
+        0.0
+    };
+    arch_bilateral >= 2 && arch_rate >= unarch_rate * 0.75
+}
+
+/// Collects WhatsApp conversations that legitimately owe a reply (DMs where counterparty spoke
+/// last, or direct asks/deadlines in engaged/curated groups), adapting automatically when the
+/// user keeps VIP chats archived to separate them from unarchived inbox noise.
 pub(crate) fn collect_whatsapp_attention_candidates(
     conn: &Connection,
     since_days: u32,
@@ -380,6 +449,7 @@ pub(crate) fn collect_whatsapp_attention_candidates(
     let now = unix_secs();
     let days = since_days.max(1);
     let cutoff = now.saturating_sub((days as i64) * 86_400);
+    let archive_as_signal = infer_wa_archive_as_signal(conn);
 
     let wa_total: usize = conn
         .query_row(
@@ -459,8 +529,13 @@ pub(crate) fn collect_whatsapp_attention_candidates(
 
     let mut candidates = Vec::new();
     for th in by_thread.into_values() {
-        // Skip archived threads & threads where YOU already spoke last!
-        if th.archived || th.latest_is_me {
+        // Skip threads where YOU already spoke last! Note: archived chats are NEVER blind-dropped
+        // because many users keep core VIP chats archived to separate them from inbox noise.
+        if th.latest_is_me {
+            continue;
+        }
+        let is_curated_archived = th.archived && archive_as_signal;
+        if th.archived && !archive_as_signal && th.me_count == 0 {
             continue;
         }
 
@@ -481,9 +556,10 @@ pub(crate) fn collect_whatsapp_attention_candidates(
             continue;
         }
         // Group chats require clear addressee/direct-ask obligation + either recent user
-        // participation or explicit VIP boost so bystander group chatter never nags.
+        // participation, archived-vault status, or explicit VIP boost.
         if is_group
-            && (obligation.score < 0.72 || (th.me_count == 0 && aff_score < 2.0))
+            && (obligation.score < 0.72
+                || (th.me_count == 0 && !is_curated_archived && aff_score < 2.0))
         {
             continue;
         }
@@ -511,10 +587,11 @@ pub(crate) fn collect_whatsapp_attention_candidates(
             .copied()
             .unwrap_or((false, 0.0));
 
-        // One-way unknown WhatsApp chats/DMs with no reply history and no explicit ask or deadline
-        // are notifications/greetings rather than messages waiting for your reply.
+        // One-way unknown WhatsApp chats/DMs with no reply history, no archived-vault curation,
+        // and no explicit ask or deadline are notifications/spam rather than awaiting your reply.
         if !is_group
             && th.me_count == 0
+            && !is_curated_archived
             && !cross_reply
             && aff_score < 2.0
             && obligation.score < 0.72
@@ -526,11 +603,26 @@ pub(crate) fn collect_whatsapp_attention_candidates(
         let mut reasons: Vec<&str> = Vec::new();
         score += reciprocity * 5.0 + intensity * 1.1 + obligation.score * 4.0;
 
+        if is_curated_archived {
+            score += 3.5;
+            reasons.push("archived VIP");
+        } else if th.archived {
+            score -= 1.5;
+        } else if archive_as_signal && th.me_count == 0 && !cross_reply && aff_score < 2.0 {
+            // When the user isolates VIPs in Archive, unarchived cold DMs start slightly penalized.
+            score -= 1.5;
+        }
+
         if th.me_count > 0 || cross_reply {
             reasons.push(if is_group { "active group" } else { "WhatsApp chat" });
         } else {
-            // Cold DM exploration bonus via UCB
-            score += ucb_exploration_bonus(0, 0);
+            // Cold DM exploration bonus via UCB (dampened if inbox is noisy vs archive)
+            let bonus = ucb_exploration_bonus(0, 0);
+            score += if archive_as_signal && !th.archived {
+                bonus * 0.4
+            } else {
+                bonus
+            };
             reasons.push("WhatsApp DM");
         }
         if obligation.has_deadline || obligation.score >= 0.75 {
@@ -570,8 +662,8 @@ pub(crate) fn collect_whatsapp_attention_candidates(
     Ok((candidates, wa_total))
 }
 
-/// Returns diverse, unarchived WhatsApp highlights (active threads/links/docs) from the last
-/// `since_days` excluding threads already featured in `skip_threads`.
+/// Returns diverse high-signal WhatsApp highlights (favoring curated/bilateral chats while
+/// excluding `Me (Self)`, muted threads, noise bots, and threads already in `skip_threads`).
 pub(crate) fn collect_whatsapp_highlights(
     conn: &Connection,
     since_days: u32,
@@ -581,14 +673,28 @@ pub(crate) fn collect_whatsapp_highlights(
 ) -> Result<Vec<MessageHit>, String> {
     let now = unix_secs();
     let cutoff = now.saturating_sub((since_days.max(1) as i64) * 86_400);
+    let archive_as_signal = infer_wa_archive_as_signal(conn);
+    let bilateral_threads: HashSet<String> = conn
+        .prepare(
+            "SELECT DISTINCT thread_id FROM messages
+             WHERE connector = 'whatsapp' AND LOWER(TRIM(sender)) IN ('me', 'you')",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+
     let mut stmt = conn
         .prepare(
             "SELECT id, connector, chat_or_folder, thread_id, sender, subject,
                     sent_at, sensitivity, body_text, attachments_json, archived
              FROM messages
-             WHERE connector = 'whatsapp' AND archived = 0 AND sent_at >= ?1
+             WHERE connector = 'whatsapp' AND sent_at >= ?1
              ORDER BY sent_at DESC, rowid DESC
-             LIMIT 300",
+             LIMIT 400",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -617,32 +723,56 @@ pub(crate) fn collect_whatsapp_highlights(
         if skip_threads.contains(&tid) || !seen.insert(tid.clone()) {
             continue;
         }
+        let body_l = body.trim().to_ascii_lowercase();
         if chat.eq_ignore_ascii_case("Me (Self)")
             || sender.trim().eq_ignore_ascii_case("me")
             || sender.trim().eq_ignore_ascii_case("you")
             || body.contains("◆ omafind")
             || (body.trim_start().starts_with('/') && !body.trim_start().starts_with("//"))
+            || body_l.contains("welcome to ")
+            || body_l.contains("reply stop")
+            || body_l.contains("opt out")
+            || body_l.contains("opt-out")
+            || body_l.contains("do not reply")
         {
             continue;
         }
         let wa_k1 = wa_affinity_key(&tid);
         let wa_k2 = wa_affinity_key(&chat);
-        let aff = affinities
+        let (aff, forced) = affinities
             .get(&wa_k1)
             .or_else(|| affinities.get(&wa_k2))
-            .map(|(s, _)| *s)
-            .unwrap_or(0.0);
-        if aff <= -3.0 {
+            .cloned()
+            .unwrap_or((0.0, String::new()));
+        if matches!(forced.as_str(), "promo" | "automated" | "newsletter") || aff <= -3.0 {
             continue;
         }
         let is_group = tid.ends_with("@g.us");
+        let is_bilateral = bilateral_threads.contains(&tid);
         let ob = classify_speech_act_obligation(&subj, &body, is_group);
-        if ob.is_closing {
+        let is_curated_media = (archived && archive_as_signal || is_bilateral)
+            && matches!(
+                body_l.as_str(),
+                "[image]" | "[document]" | "[pdf]" | "[video]"
+            );
+        if ob.is_closing && !is_curated_media {
             continue;
         }
 
         let age_days = ((now - sent_at).max(0) as f64) / 86_400.0;
-        let score = ob.score * 4.0 + (2.0 / (1.0 + age_days)) + aff * 0.5;
+        let vault_prior = if archived && archive_as_signal {
+            3.5
+        } else if archived {
+            -1.0
+        } else if archive_as_signal && !is_bilateral && aff < 1.5 {
+            -1.2
+        } else {
+            0.0
+        };
+        let bilateral_prior = if is_bilateral { 1.2 } else { 0.0 };
+        let base_ob = if is_curated_media { 0.55 } else { ob.score };
+        let score =
+            base_ob * 4.0 + (2.0 / (1.0 + age_days)) + vault_prior + bilateral_prior + aff * 0.5;
         let snippet = trim_snippet(&redact_secrets(&body), 200);
         let sim_tokens = extract_search_terms(&format!("{chat} {snippet}"));
         let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
@@ -1008,6 +1138,14 @@ mod tests {
         assert!(closing.is_closing);
         assert!(closing.score < 0.15);
 
+        let url_with_query = classify_speech_act_obligation(
+            "",
+            "https://www.youtube.com/live/r8nDp5oXC1Q?si=Lei6j3sbGvysycMl",
+            false,
+        );
+        assert!(url_with_query.is_closing);
+        assert!(url_with_query.score < 0.15);
+
         let ask = classify_speech_act_obligation(
             "Keytruda ICF",
             "Kindly share the form by tomorrow to avoid cancellation.",
@@ -1244,6 +1382,135 @@ mod tests {
                 .awaiting_reply
                 .iter()
                 .any(|x| x.thread_id == "wa:919999000001@s.whatsapp.net")
+        );
+    }
+
+    #[test]
+    fn wa_archive_as_signal_prioritizes_archived_vips_over_unarchived_spam() {
+        use crate::db::MessageInput;
+        use crate::policy::Sensitivity;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = IndexDb::open(&dir.path().join("idx.db")).expect("open db");
+        let now = unix_secs();
+
+        db.upsert_messages_batch(&[
+            // Archived VIP #1: Family (bilateral)
+            MessageInput {
+                id: "arch-fam-me".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Mukta".into(),
+                thread_id: "wa:910000000001@s.whatsapp.net".into(),
+                sender: "Me".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 7200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Reached home safely?".into(),
+                attachments: vec![],
+                archived: true,
+            },
+            MessageInput {
+                id: "arch-fam-in".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Mukta".into(),
+                thread_id: "wa:910000000001@s.whatsapp.net".into(),
+                sender: "Mukta".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 600,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Can you call after your meeting tomorrow?".into(),
+                attachments: vec![],
+                archived: true,
+            },
+            // Archived VIP #2: Clinic sending lab report image (bilateral)
+            MessageInput {
+                id: "arch-med-me".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "manipaloncology".into(),
+                thread_id: "wa:910000000002@s.whatsapp.net".into(),
+                sender: "Me".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 86_400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Please send the infusion report.".into(),
+                attachments: vec![],
+                archived: true,
+            },
+            MessageInput {
+                id: "arch-med-img".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "manipaloncology".into(),
+                thread_id: "wa:910000000002@s.whatsapp.net".into(),
+                sender: "manipaloncology".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 1200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "[Image]".into(),
+                attachments: vec![],
+                archived: true,
+            },
+            // Unarchived inbox noise (1-way spam/welcome)
+            MessageInput {
+                id: "unarch-spam-1".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Loan Offers".into(),
+                thread_id: "wa:910000000099@s.whatsapp.net".into(),
+                sender: "Loan Offers".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 300,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "WELCOME TO INSTANT CREDIT! Reply STOP to opt out.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "unarch-spam-2".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Promo Alerts".into(),
+                thread_id: "wa:910000000098@s.whatsapp.net".into(),
+                sender: "Promo Alerts".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: now - 200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Flash sale live today only.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .expect("upsert");
+
+        let digest = db.mail_digest("me@acme.org", 14, 6).expect("digest");
+        assert!(
+            digest
+                .awaiting_reply
+                .iter()
+                .any(|x| x.thread_id == "wa:910000000001@s.whatsapp.net"
+                    && x.signal_reason.contains("archived VIP")),
+            "expected archived VIP Mukta in awaiting_reply: {:?}",
+            digest.awaiting_reply
+        );
+        assert!(
+            !digest
+                .awaiting_reply
+                .iter()
+                .any(|x| x.thread_id == "wa:910000000099@s.whatsapp.net"
+                    || x.thread_id == "wa:910000000098@s.whatsapp.net"),
+            "unarchived spam must stay filtered: {:?}",
+            digest.awaiting_reply
+        );
+        assert!(
+            digest
+                .wa_highlights
+                .iter()
+                .any(|h| h.thread_id == "wa:910000000002@s.whatsapp.net"),
+            "expected archived clinic [Image] in wa_highlights: {:?}",
+            digest.wa_highlights
         );
     }
 }
