@@ -326,6 +326,7 @@ pub enum PreviewContent {
         title: String,
         messages: Vec<MessageRecord>,
         images: Vec<(String, LoadedImage)>,
+        link_thumbs: Vec<ThreadLinkThumb>,
     },
     Draft(PendingApprovalEntry),
     Artifact(ArtifactHit),
@@ -334,6 +335,15 @@ pub enum PreviewContent {
         body: String,
     },
     Error(String),
+}
+
+/// Resolved URL thumbnail + page title attached cleanly inside a `PreviewContent::Thread` view.
+#[derive(Debug, Clone)]
+pub struct ThreadLinkThumb {
+    pub url: String,
+    pub domain: String,
+    pub title: Option<String>,
+    pub loaded: Option<LoadedImage>,
 }
 
 /// One local or web image attached to a Chat turn and rendered inline via 24-bit half-blocks.

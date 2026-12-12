@@ -3,7 +3,7 @@
 use super::cache::{strip_ad_suffix, WaNameCache, SELF_CHAT_LABEL};
 use super::extract::{
     build_wa_history_message_input, build_wa_message_input_resolved, extract_quoted_wa_media_ref,
-    extract_raw_primary_text, extract_wa_media_ref, sync_cutoff_unix,
+    extract_raw_primary_text, extract_wa_link_thumbnail, extract_wa_media_ref, sync_cutoff_unix,
 };
 use super::{SelfCommandCallback, SelfCommandEnvelope, WaSender};
 use crate::ChangeCallback;
@@ -562,6 +562,31 @@ async fn handle_live_messages(batch_ev: &MessageBatch, client: &Arc<Client>, ctx
                             m,
                         ));
                     }
+                } else {
+                    let (inline_thumb, link_ref) = extract_wa_link_thumbnail(&inbound.message);
+                    if let Some(bytes) = inline_thumb {
+                        if let Ok(path) = omafind_core::paths::write_cached_wa_media(
+                            &input.id,
+                            Some("image/jpeg"),
+                            &bytes,
+                        ) {
+                            let p_str = path.to_string_lossy().into_owned();
+                            if !input.attachments.contains(&p_str) {
+                                input.attachments.push(p_str);
+                            }
+                        }
+                    } else if let Some(m) = link_ref {
+                        if let Ok(json_str) = serde_json::to_string(&m) {
+                            media_kv_entries.push((format!("wa_msg_media:{}", input.id), json_str));
+                        }
+                        if is_live_batch && eager_downloads.len() < 6 {
+                            eager_downloads.push((
+                                input.id.clone(),
+                                input.attachments.clone(),
+                                m,
+                            ));
+                        }
+                    }
                 }
                 batch.push(input);
             }
@@ -716,6 +741,7 @@ fn handle_history_sync(
                         let is_self_rpc = input.chat_or_folder == SELF_CHAT_LABEL
                             && super::is_command_centre_self_traffic(&input.body_text, false);
                         if !is_self_rpc {
+                            let mut input = input;
                             if let Some(m) = web_msg
                                 .message
                                 .as_option()
@@ -724,6 +750,27 @@ fn handle_history_sync(
                             {
                                 if let Ok(json_str) = serde_json::to_string(&m) {
                                     media_kv.push((format!("wa_msg_media:{}", input.id), json_str));
+                                }
+                            } else if let Some(raw_msg) = web_msg.message.as_option() {
+                                let (inline_thumb, link_ref) = extract_wa_link_thumbnail(raw_msg);
+                                if let Some(bytes) = inline_thumb {
+                                    if let Ok(path) = omafind_core::paths::write_cached_wa_media(
+                                        &input.id,
+                                        Some("image/jpeg"),
+                                        &bytes,
+                                    ) {
+                                        let p_str = path.to_string_lossy().into_owned();
+                                        if !input.attachments.contains(&p_str) {
+                                            input.attachments.push(p_str);
+                                        }
+                                    }
+                                } else if let Some(m) = link_ref {
+                                    if let Ok(json_str) = serde_json::to_string(&m) {
+                                        media_kv.push((
+                                            format!("wa_msg_media:{}", input.id),
+                                            json_str,
+                                        ));
+                                    }
                                 }
                             }
                             msgs.push(input);

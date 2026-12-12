@@ -206,6 +206,33 @@ pub(crate) fn extract_wa_media_ref(msg: &wa::Message) -> Option<WaMediaRef> {
     None
 }
 
+/// Extracts an inline link preview JPEG thumbnail (`ExtendedTextMessage.jpeg_thumbnail`) or
+/// encrypted thumbnail descriptor (`thumbnail_direct_path` + `media_key`) when shared URLs carry one.
+pub(crate) fn extract_wa_link_thumbnail(
+    msg: &wa::Message,
+) -> (Option<Vec<u8>>, Option<WaMediaRef>) {
+    let base = msg.get_base_message();
+    let Some(ext) = base.extended_text_message.as_option() else {
+        return (None, None);
+    };
+    let inline = ext
+        .jpeg_thumbnail
+        .as_deref()
+        .filter(|b| b.len() >= 128 && b.len() <= 1_048_576)
+        .map(|b| b.to_vec());
+    let media_ref = build_media_ref(
+        WaMediaKind::Image,
+        ext.thumbnail_direct_path.as_deref(),
+        ext.media_key.as_deref(),
+        ext.thumbnail_sha256.as_deref(),
+        ext.thumbnail_enc_sha256.as_deref(),
+        None,
+        Some("image/jpeg"),
+        None,
+    );
+    (inline, media_ref)
+}
+
 /// Extracts an encrypted `WaMediaRef` from a swipe-replied quoted message, if any.
 pub(crate) fn extract_quoted_wa_media_ref(msg: &wa::Message) -> Option<WaMediaRef> {
     let base = msg.get_base_message();

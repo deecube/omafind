@@ -6217,6 +6217,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             title,
             messages,
             images,
+            link_thumbs,
             ..
         } => {
             let is_wa = connector == "whatsapp";
@@ -6330,17 +6331,53 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                     }
                 }
                 let trimmed_body = m.body_text.trim();
-                if is_wa
-                    && !rendered_msg_image
-                    && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]")
-                {
-                    out.push(Line::from(vec![
-                        Span::styled("▎ ", Style::default().fg(rail_col)),
-                        Span::styled(
-                            "  ↳ media not cached locally yet (old history sync lacks media key)",
-                            Style::default().fg(t.fg_dim),
-                        ),
-                    ]));
+                if is_wa && !rendered_msg_image {
+                    for url in crate::link_preview::extract_public_https_urls(&m.body_text) {
+                        if let Some(lt) = link_thumbs.iter().find(|t| t.url == url) {
+                            if let Some(ref loaded) = lt.loaded {
+                                let cap = lt
+                                    .title
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(&lt.domain);
+                                let detail = format!(
+                                    "{} · {}×{}",
+                                    lt.domain, loaded.orig_width, loaded.orig_height
+                                );
+                                let card_lines = crate::img_render::render_inline_halfblock_card(
+                                    &loaded.image,
+                                    cap,
+                                    &detail,
+                                    inner_width.saturating_sub(2),
+                                    11,
+                                    &t,
+                                );
+                                for cl in card_lines {
+                                    let mut spans =
+                                        vec![Span::styled("▎ ", Style::default().fg(rail_col))];
+                                    spans.extend(cl.spans);
+                                    out.push(Line::from(spans));
+                                }
+                            } else if let Some(ref page_title) = lt.title {
+                                out.push(Line::from(vec![
+                                    Span::styled("▎ ", Style::default().fg(rail_col)),
+                                    Span::styled(
+                                        format!("↗ {} — {}", lt.domain, page_title),
+                                        Style::default().fg(t.fg_dim),
+                                    ),
+                                ]));
+                            }
+                        }
+                    }
+                    if trimmed_body == "[Image]" || trimmed_body == "[Sticker]" {
+                        out.push(Line::from(vec![
+                            Span::styled("▎ ", Style::default().fg(rail_col)),
+                            Span::styled(
+                                "  ↳ media not cached locally yet (old history sync lacks media key)",
+                                Style::default().fg(t.fg_dim),
+                            ),
+                        ]));
+                    }
                 }
                 out.push(Line::raw(""));
             }
@@ -7430,7 +7467,8 @@ dest = "~/Documents/KIRAN/"
                 attachments: vec!["/tmp/wa_photo.png".into()],
                 archived: true,
             }],
-            images: vec![("/tmp/wa_photo.png".into(), loaded)],
+            images: vec![("/tmp/wa_photo.png".into(), loaded.clone())],
+            link_thumbs: Vec::new(),
         };
         term.draw(|f| draw_ui(f, &mut app)).unwrap();
         let wa_buf = term.backend().buffer();
@@ -7441,6 +7479,42 @@ dest = "~/Documents/KIRAN/"
         assert!(wa_dump.contains("WHATSAPP"));
         assert!(wa_dump.contains("wa_photo.png"));
         assert!(wa_dump.contains("▀"));
+
+        // 2c. WhatsApp URL messages render thumbnail preview cards cleanly
+        app.preview = PreviewContent::Thread {
+            thread_id: "wa:919434607136@s.whatsapp.net".into(),
+            connector: "whatsapp".into(),
+            title: "Mukta".into(),
+            messages: vec![omafind_core::db::MessageRecord {
+                id: "whatsapp:919434607136@s.whatsapp.net:m2".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Mukta".into(),
+                thread_id: "wa:919434607136@s.whatsapp.net".into(),
+                sender: "Mukta".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: 1_797_056_100,
+                sensitivity: "private_local".into(),
+                body_text: "https://youtu.be/Gh_NDW6c7Qc".into(),
+                attachments: vec![],
+                archived: true,
+            }],
+            images: Vec::new(),
+            link_thumbs: vec![crate::state::ThreadLinkThumb {
+                url: "https://youtu.be/Gh_NDW6c7Qc".into(),
+                domain: "youtu.be".into(),
+                title: Some("Sample Video Title".into()),
+                loaded: Some(loaded),
+            }],
+        };
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let url_buf = term.backend().buffer();
+        let url_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| url_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(url_dump.contains("Sample Video Title"));
+        assert!(url_dump.contains("▀"));
 
         // 3. Sources collapsed by default (`Ctrl+S` expands architectural Sources drawer)
         let mut s_app = AppState::new(TuiLaunchOptions::default());

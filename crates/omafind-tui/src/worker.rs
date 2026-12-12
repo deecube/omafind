@@ -494,11 +494,17 @@ pub fn spawn_search(
     })
 }
 
+struct ThreadPreviewResult {
+    content: PreviewContent,
+    pending_wa_media: bool,
+    uncached_urls: Vec<String>,
+}
+
 async fn fetch_thread_preview_content(
     thread_id: String,
     connector: String,
     title: String,
-) -> (PreviewContent, bool) {
+) -> ThreadPreviewResult {
     match send_ipc_request(&DaemonRequest::GetThread {
         thread_id: thread_id.clone(),
         allow_private: true,
@@ -508,7 +514,8 @@ async fn fetch_thread_preview_content(
     {
         Ok(DaemonResponse::ThreadMessages { messages, .. }) => {
             let mut img_paths = Vec::new();
-            let mut has_pending_wa_media = false;
+            let mut pending_wa_media = false;
+            let mut candidate_urls = Vec::new();
             for m in messages.iter().rev() {
                 let mut msg_has_img = false;
                 for att in &m.attachments {
@@ -523,44 +530,92 @@ async fn fetch_thread_preview_content(
                 if connector == "whatsapp" && !msg_has_img {
                     let b = m.body_text.trim();
                     if b == "[Image]" || b == "[Sticker]" {
-                        has_pending_wa_media = true;
+                        pending_wa_media = true;
+                    } else if candidate_urls.len() < 4 {
+                        for url in crate::link_preview::extract_public_https_urls(&m.body_text) {
+                            if !candidate_urls.contains(&url) {
+                                candidate_urls.push(url);
+                                if candidate_urls.len() >= 4 {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            let images = if img_paths.is_empty() {
-                Vec::new()
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    img_paths
-                        .into_iter()
-                        .filter_map(|p| {
-                            crate::img_render::load_local_image(std::path::Path::new(&p))
-                                .ok()
-                                .map(|loaded| (p, loaded))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default()
-            };
-            (
-                PreviewContent::Thread {
+            let (images, link_thumbs, uncached_urls) =
+                if img_paths.is_empty() && candidate_urls.is_empty() {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        let imgs = img_paths
+                            .into_iter()
+                            .filter_map(|p| {
+                                crate::img_render::load_local_image(std::path::Path::new(&p))
+                                    .ok()
+                                    .map(|loaded| (p, loaded))
+                            })
+                            .collect::<Vec<_>>();
+                        let mut cached_thumbs = Vec::new();
+                        let mut missing_urls = Vec::new();
+                        for url in candidate_urls {
+                            if let Some(t) = crate::link_preview::load_cached_link_thumbnail(&url) {
+                                cached_thumbs.push(t);
+                            } else {
+                                missing_urls.push(url);
+                            }
+                        }
+                        (imgs, cached_thumbs, missing_urls)
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
+            ThreadPreviewResult {
+                content: PreviewContent::Thread {
                     thread_id,
                     connector,
                     title,
                     messages,
                     images,
+                    link_thumbs,
                 },
-                has_pending_wa_media,
-            )
+                pending_wa_media,
+                uncached_urls,
+            }
         }
-        Ok(DaemonResponse::Error { message }) => (PreviewContent::Error(message), false),
-        Err(e) => (PreviewContent::Error(e), false),
-        _ => (
-            PreviewContent::Error("Unexpected daemon response".into()),
-            false,
-        ),
+        Ok(DaemonResponse::Error { message }) => ThreadPreviewResult {
+            content: PreviewContent::Error(message),
+            pending_wa_media: false,
+            uncached_urls: Vec::new(),
+        },
+        Err(e) => ThreadPreviewResult {
+            content: PreviewContent::Error(e),
+            pending_wa_media: false,
+            uncached_urls: Vec::new(),
+        },
+        _ => ThreadPreviewResult {
+            content: PreviewContent::Error("Unexpected daemon response".into()),
+            pending_wa_media: false,
+            uncached_urls: Vec::new(),
+        },
     }
+}
+
+async fn resolve_uncached_link_thumbs(urls: Vec<String>) -> Vec<crate::state::ThreadLinkThumb> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for url in urls.into_iter().take(4) {
+        set.spawn(crate::link_preview::resolve_link_thumbnail(url));
+    }
+    let mut out = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(thumb)) = res {
+            out.push(thumb);
+        }
+    }
+    out
 }
 
 pub fn spawn_preview(
@@ -570,6 +625,7 @@ pub fn spawn_preview(
     let key = item.key();
     tokio::spawn(async move {
         let mut watch_wa_media: Option<(String, String, String)> = None;
+        let mut uncached_urls: Vec<String> = Vec::new();
         let content = match item {
             ResultItem::Draft(entry) => PreviewContent::Draft(entry),
             ResultItem::Artifact(art) => PreviewContent::Artifact(art),
@@ -647,19 +703,46 @@ pub fn spawn_preview(
                 };
                 let tid = msg.thread_id.clone();
                 let conn = msg.connector.clone();
-                let (content, pending) =
+                let res =
                     fetch_thread_preview_content(tid.clone(), conn.clone(), title.clone()).await;
-                if pending && conn == "whatsapp" {
+                if res.pending_wa_media && conn == "whatsapp" {
                     watch_wa_media = Some((tid, conn, title));
                 }
-                content
+                uncached_urls = res.uncached_urls;
+                res.content
             }
             ResultItem::AskAi { .. } => return,
         };
         let _ = tx.send(WorkerEvent::PreviewLoaded {
             key: key.clone(),
-            content,
+            content: content.clone(),
         });
+
+        // Background phase 2a: resolve uncached WhatsApp link thumbnails & titles without
+        // blocking initial text rendering.
+        let mut latest_content = content;
+        if !uncached_urls.is_empty() && !tx.is_closed() {
+            let extra_thumbs = resolve_uncached_link_thumbs(uncached_urls).await;
+            if !extra_thumbs.is_empty() {
+                if let PreviewContent::Thread {
+                    ref mut link_thumbs,
+                    ..
+                } = latest_content
+                {
+                    for et in extra_thumbs {
+                        if !link_thumbs.iter().any(|x| x.url == et.url) {
+                            link_thumbs.push(et);
+                        }
+                    }
+                }
+                let _ = tx.send(WorkerEvent::PreviewLoaded {
+                    key: key.clone(),
+                    content: latest_content,
+                });
+            }
+        }
+
+        // Background phase 2b: watch for late-arriving WhatsApp PDO image downloads.
         if let Some((tid, conn, title)) = watch_wa_media {
             let mut since_seq: u64 = 0;
             for _ in 0..3 {
@@ -679,14 +762,17 @@ pub fn spawn_preview(
                     }) => {
                         since_seq = seq;
                         if kind == "whatsapp_media" || kind == "whatsapp_message" {
-                            let (updated, still_pending) =
-                                fetch_thread_preview_content(tid.clone(), conn.clone(), title.clone())
-                                    .await;
+                            let res = fetch_thread_preview_content(
+                                tid.clone(),
+                                conn.clone(),
+                                title.clone(),
+                            )
+                            .await;
                             let _ = tx.send(WorkerEvent::PreviewLoaded {
                                 key: key.clone(),
-                                content: updated,
+                                content: res.content,
                             });
-                            if !still_pending {
+                            if !res.pending_wa_media {
                                 break;
                             }
                         }

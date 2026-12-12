@@ -4,6 +4,7 @@ mod clipboard;
 mod code_render;
 mod img_render;
 mod input;
+mod link_preview;
 mod render;
 mod sources_nav;
 pub mod state;
