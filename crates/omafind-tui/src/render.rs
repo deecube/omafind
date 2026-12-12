@@ -6216,6 +6216,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             connector,
             title,
             messages,
+            images,
             ..
         } => {
             let is_wa = connector == "whatsapp";
@@ -6298,6 +6299,48 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
                             Span::styled(trimmed.to_string(), Style::default().fg(t.fg)),
                         ]));
                     }
+                }
+                let mut rendered_msg_image = false;
+                for att in &m.attachments {
+                    if let Some((_, loaded)) = images.iter().find(|(p, _)| p == att) {
+                        rendered_msg_image = true;
+                        let fname = std::path::Path::new(att)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image");
+                        let detail = format!(
+                            "{}×{} · {}",
+                            loaded.orig_width,
+                            loaded.orig_height,
+                            crate::img_render::format_human_bytes(loaded.size_bytes)
+                        );
+                        let card_lines = crate::img_render::render_inline_halfblock_card(
+                            &loaded.image,
+                            fname,
+                            &detail,
+                            inner_width.saturating_sub(2),
+                            14,
+                            &t,
+                        );
+                        for cl in card_lines {
+                            let mut spans = vec![Span::styled("▎ ", Style::default().fg(rail_col))];
+                            spans.extend(cl.spans);
+                            out.push(Line::from(spans));
+                        }
+                    }
+                }
+                let trimmed_body = m.body_text.trim();
+                if is_wa
+                    && !rendered_msg_image
+                    && (trimmed_body == "[Image]" || trimmed_body == "[Sticker]")
+                {
+                    out.push(Line::from(vec![
+                        Span::styled("▎ ", Style::default().fg(rail_col)),
+                        Span::styled(
+                            "  ↳ media not cached locally yet (old history sync lacks media key)",
+                            Style::default().fg(t.fg_dim),
+                        ),
+                    ]));
                 }
                 out.push(Line::raw(""));
             }
@@ -7355,7 +7398,7 @@ dest = "~/Documents/KIRAN/"
             title: "architecture.png".into(),
             path: "/tmp/architecture.png".into(),
             sensitivity: "workspace".into(),
-            loaded,
+            loaded: loaded.clone(),
             ocr_text: "OCR Text:\nLattice Core".into(),
         };
         term.draw(|f| draw_ui(f, &mut app)).unwrap();
@@ -7367,6 +7410,37 @@ dest = "~/Documents/KIRAN/"
         assert!(search_dump.contains("IMAGE"));
         assert!(search_dump.contains("48x24 · PNG"));
         assert!(search_dump.contains("Lattice Core"));
+
+        // 2b. WhatsApp thread split-pane preview renders inline image attachments cleanly
+        app.preview = PreviewContent::Thread {
+            thread_id: "wa:120363423987276876@g.us".into(),
+            connector: "whatsapp".into(),
+            title: "DMDA Blr".into(),
+            messages: vec![omafind_core::db::MessageRecord {
+                id: "whatsapp:120363423987276876@g.us:m1".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "DMDA Blr".into(),
+                thread_id: "wa:120363423987276876@g.us".into(),
+                sender: "Raj".into(),
+                recipients: vec![],
+                subject: String::new(),
+                sent_at: 1_797_056_091,
+                sensitivity: "private_local".into(),
+                body_text: "[Image]".into(),
+                attachments: vec!["/tmp/wa_photo.png".into()],
+                archived: true,
+            }],
+            images: vec![("/tmp/wa_photo.png".into(), loaded)],
+        };
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let wa_buf = term.backend().buffer();
+        let wa_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| wa_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wa_dump.contains("WHATSAPP"));
+        assert!(wa_dump.contains("wa_photo.png"));
+        assert!(wa_dump.contains("▀"));
 
         // 3. Sources collapsed by default (`Ctrl+S` expands architectural Sources drawer)
         let mut s_app = AppState::new(TuiLaunchOptions::default());

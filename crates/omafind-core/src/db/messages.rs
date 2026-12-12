@@ -589,6 +589,21 @@ impl IndexDb {
             .map_err(|e| e.to_string())
     }
 
+    pub fn update_message_attachments(
+        &self,
+        msg_id: &str,
+        attachments: &[String],
+    ) -> Result<(), String> {
+        let json = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".into());
+        self.conn
+            .execute(
+                "UPDATE messages SET attachments_json = ?1 WHERE id = ?2",
+                params![json, msg_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn list_messages_missing_embeddings(
         &self,
         limit: usize,

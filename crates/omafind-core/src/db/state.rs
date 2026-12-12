@@ -59,6 +59,26 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn set_kv_batch(&self, entries: &[(String, String)]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = unix_secs();
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO kv_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                )
+                .map_err(|e| e.to_string())?;
+            for (k, v) in entries {
+                stmt.execute(params![k, v, now]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn delete_kv_prefix(&self, prefix: &str) -> Result<usize, String> {
         let escaped = escape_like(prefix);
         self.conn

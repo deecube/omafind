@@ -373,6 +373,13 @@ fn hydrate_thread_into_hit(hit: &mut MessageHit, thread: &[MessageRecord], own_e
         }
         hit.snippet = digest;
     }
+    for m in thread.iter().rev() {
+        for att in &m.attachments {
+            if !hit.attachments.contains(att) {
+                hit.attachments.push(att.clone());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2941,9 +2948,21 @@ where
             }
         }
 
-        // If user explicitly mentioned local image path(s) in the prompt (or via `/img`),
-        // hydrate their OCR + metadata directly into `docs` so the LLM can ground answers on them!
-        let explicit_imgs = extract_explicit_image_paths(&opts.query);
+        // If user explicitly mentioned local image path(s) in the prompt (or via `/img`), or if
+        // hydrated Email/WhatsApp messages already have cached local images, attach them!
+        let mut explicit_imgs = extract_explicit_image_paths(&opts.query);
+        for msg in &messages {
+            for att in &msg.attachments {
+                let p = std::path::Path::new(att);
+                if p.is_file()
+                    && crate::extract::is_image_file(p)
+                    && !explicit_imgs.contains(att)
+                    && explicit_imgs.len() < 3
+                {
+                    explicit_imgs.push(att.clone());
+                }
+            }
+        }
         for img_path in explicit_imgs.iter().rev() {
             if !docs.iter().any(|d| d.path == *img_path) {
                 let hydrated = hydrate_document_via_ipc(img_path, Some(1), 3200, true).await;

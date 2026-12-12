@@ -31,6 +31,84 @@ pub fn data_dir() -> PathBuf {
     base.join("omafind")
 }
 
+/// Directory storing decrypted local cache copies of WhatsApp media attachments (`0700`).
+pub fn wa_media_cache_dir() -> PathBuf {
+    data_dir().join("wa_media")
+}
+
+/// Infers a clean image extension from magic bytes, falling back to MIME subtype.
+pub fn infer_image_ext(mime: Option<&str>, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "jpg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    match mime.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "jpg",
+    }
+}
+
+fn wa_media_safe_stem(msg_id: &str) -> String {
+    let mut safe: String = msg_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.len() > 80 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        msg_id.hash(&mut h);
+        safe = format!("{}_{:016x}", &safe[..40], h.finish());
+    }
+    safe
+}
+
+/// Checks if a decrypted WhatsApp image copy already exists in `wa_media_cache_dir()`.
+pub fn find_cached_wa_media(msg_id: &str) -> Option<PathBuf> {
+    let dir = wa_media_cache_dir();
+    let stem = wa_media_safe_stem(msg_id);
+    for ext in ["jpg", "png", "webp", "gif"] {
+        let p = dir.join(format!("{stem}.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Atomically persists decrypted WhatsApp media bytes inside `wa_media_cache_dir()` (`0600`)
+/// keyed by a filename-safe hash/slug of `msg_id`.
+pub fn write_cached_wa_media(msg_id: &str, mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, String> {
+    let dir = wa_media_cache_dir();
+    ensure_secure_dir(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+    let ext = infer_image_ext(mime, bytes);
+    let safe = wa_media_safe_stem(msg_id);
+    let path = dir.join(format!("{safe}.{ext}"));
+    if !path.is_file() {
+        let tmp = dir.join(format!(".tmp_{safe}_{}.{ext}", std::process::id()));
+        fs::write(&tmp, bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        fs::rename(&tmp, &path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
+    }
+    Ok(path)
+}
+
 pub fn state_dir() -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)

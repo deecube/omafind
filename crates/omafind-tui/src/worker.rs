@@ -582,12 +582,49 @@ pub fn spawn_preview(
                 })
                 .await
                 {
-                    Ok(DaemonResponse::ThreadMessages { messages, .. }) => PreviewContent::Thread {
-                        thread_id: msg.thread_id,
-                        connector: msg.connector,
-                        title,
-                        messages,
-                    },
+                    Ok(DaemonResponse::ThreadMessages { messages, .. }) => {
+                        let mut img_paths = Vec::new();
+                        for m in messages.iter().rev() {
+                            for att in &m.attachments {
+                                let p = std::path::Path::new(att);
+                                if p.is_file()
+                                    && omafind_core::extract::is_image_file(p)
+                                    && !img_paths.contains(att)
+                                {
+                                    img_paths.push(att.clone());
+                                    if img_paths.len() >= 6 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if img_paths.len() >= 6 {
+                                break;
+                            }
+                        }
+                        let images = if img_paths.is_empty() {
+                            Vec::new()
+                        } else {
+                            tokio::task::spawn_blocking(move || {
+                                img_paths
+                                    .into_iter()
+                                    .filter_map(|p| {
+                                        crate::img_render::load_local_image(std::path::Path::new(&p))
+                                            .ok()
+                                            .map(|loaded| (p, loaded))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            .unwrap_or_default()
+                        };
+                        PreviewContent::Thread {
+                            thread_id: msg.thread_id,
+                            connector: msg.connector,
+                            title,
+                            messages,
+                            images,
+                        }
+                    }
                     Ok(DaemonResponse::Error { message }) => PreviewContent::Error(message),
                     Err(e) => PreviewContent::Error(e),
                     _ => PreviewContent::Error("Unexpected daemon response".into()),

@@ -332,14 +332,111 @@ async fn dispatch_request(
             max_messages,
         } => {
             let st = Arc::clone(&state);
-            let (messages, total_count) = tokio::task::spawn_blocking(move || {
+            let tid_for_db = thread_id.clone();
+            let (mut messages, total_count, wa_media_refs) = tokio::task::spawn_blocking(move || {
                 let db = st.db_reader.lock().map_err(|e| e.to_string())?;
-                let messages = db.get_thread(&thread_id, allow_private, max_messages)?;
-                let total_count = db.count_thread_messages(&thread_id, allow_private).ok();
-                Ok::<_, String>((messages, total_count))
+                let messages = db.get_thread(&tid_for_db, allow_private, max_messages)?;
+                let total_count = db.count_thread_messages(&tid_for_db, allow_private).ok();
+                let mut refs: Vec<(String, omafind_connectors::whatsapp::WaMediaRef)> = Vec::new();
+                if tid_for_db.starts_with("wa:") {
+                    for m in messages.iter().rev() {
+                        if refs.len() >= 6 {
+                            break;
+                        }
+                        let already_has_img = m.attachments.iter().any(|a| {
+                            let p = std::path::Path::new(a);
+                            p.is_file() && omafind_core::extract::is_image_file(p)
+                        });
+                        if already_has_img {
+                            continue;
+                        }
+                        let stanza = m.id.rsplit(':').next().unwrap_or("");
+                        let raw = db
+                            .get_kv(&format!("wa_msg_media:{}", m.id))
+                            .ok()
+                            .flatten()
+                            .or_else(|| {
+                                (!stanza.is_empty())
+                                    .then(|| db.get_kv(&format!("wa_media:{stanza}")).ok().flatten())
+                                    .flatten()
+                            });
+                        if let Some(json_str) = raw {
+                            if let Ok(parsed) = serde_json::from_str::<omafind_connectors::whatsapp::WaMediaRef>(&json_str) {
+                                if parsed.is_previewable_image() {
+                                    refs.push((m.id.clone(), parsed));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok::<_, String>((messages, total_count, refs))
             })
             .await
             .map_err(|e| e.to_string())??;
+
+            if thread_id.starts_with("wa:") {
+                let mut att_updates: Vec<(String, Vec<String>)> = Vec::new();
+                let ref_map: std::collections::HashMap<String, omafind_connectors::whatsapp::WaMediaRef> =
+                    wa_media_refs.into_iter().collect();
+                let mut dl_budget = 4usize;
+
+                for m in messages.iter_mut().rev() {
+                    let already_has_img = m.attachments.iter().any(|a| {
+                        let p = std::path::Path::new(a);
+                        p.is_file() && omafind_core::extract::is_image_file(p)
+                    });
+                    if already_has_img {
+                        continue;
+                    }
+                    if let Some(cached) = omafind_core::paths::find_cached_wa_media(&m.id) {
+                        let path_str = cached.to_string_lossy().into_owned();
+                        if !m.attachments.contains(&path_str) {
+                            m.attachments.push(path_str);
+                            att_updates.push((m.id.clone(), m.attachments.clone()));
+                        }
+                        continue;
+                    }
+                    if dl_budget == 0 {
+                        continue;
+                    }
+                    if let Some(media) = ref_map.get(&m.id) {
+                        if media.file_length <= 12 * 1024 * 1024
+                            && state.wa_sender.is_connected().await
+                        {
+                            dl_budget -= 1;
+                            if let Ok(Ok(bytes)) = tokio::time::timeout(
+                                Duration::from_secs(8),
+                                state.wa_sender.download_media(media),
+                            )
+                            .await
+                            {
+                                if let Ok(path) = omafind_core::paths::write_cached_wa_media(
+                                    &m.id,
+                                    media.mime_type.as_deref(),
+                                    &bytes,
+                                ) {
+                                    let path_str = path.to_string_lossy().into_owned();
+                                    if !m.attachments.contains(&path_str) {
+                                        m.attachments.push(path_str);
+                                        att_updates.push((m.id.clone(), m.attachments.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !att_updates.is_empty() {
+                    let st_w = Arc::clone(&state);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = st_w.db.lock() {
+                            for (mid, atts) in att_updates {
+                                let _ = db.update_message_attachments(&mid, &atts);
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
 
             Ok(DaemonResponse::ThreadMessages {
                 messages,

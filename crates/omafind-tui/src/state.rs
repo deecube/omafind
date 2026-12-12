@@ -325,6 +325,7 @@ pub enum PreviewContent {
         connector: String,
         title: String,
         messages: Vec<MessageRecord>,
+        images: Vec<(String, LoadedImage)>,
     },
     Draft(PendingApprovalEntry),
     Artifact(ArtifactHit),

@@ -111,6 +111,19 @@ pub struct WaMediaRef {
     pub file_name: Option<String>,
 }
 
+impl WaMediaRef {
+    /// Returns `true` when this descriptor resolves to a visual image (`Image`, `Sticker`, or
+    /// `image/*` document attachment) suitable for inline caching and terminal rendering.
+    pub fn is_previewable_image(&self) -> bool {
+        matches!(self.kind, WaMediaKind::Image | WaMediaKind::Sticker)
+            || (self.kind == WaMediaKind::Document
+                && self
+                    .mime_type
+                    .as_deref()
+                    .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/")))
+    }
+}
+
 /// Hard safety cap on downloaded WhatsApp attachments (100 MiB).
 pub const MAX_WA_MEDIA_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 

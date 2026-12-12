@@ -340,6 +340,8 @@ async fn handle_live_messages(batch_ev: &MessageBatch, client: &Arc<Client>, ctx
     }
     let is_live_batch = matches!(batch_ev.origin, BatchOrigin::Live);
     let mut batch = Vec::new();
+    let mut media_kv_entries: Vec<(String, String)> = Vec::new();
+    let mut eager_downloads: Vec<(String, Vec<String>, super::WaMediaRef)> = Vec::new();
     let mut pending_commands: Vec<SelfCommandEnvelope> = Vec::new();
     for inbound in batch_ev.iter() {
         let chat_jid_non_ad = inbound.info.source.chat.to_non_ad();
@@ -544,11 +546,66 @@ async fn handle_live_messages(batch_ev: &MessageBatch, client: &Arc<Client>, ctx
                 && (dispatched_self_cmd
                     || super::is_command_centre_self_traffic(&input.body_text, sent_by_daemon));
             if !skip_control_plane_index {
+                if let Some(m) = extract_wa_media_ref(&inbound.message)
+                    .filter(|m| m.is_previewable_image())
+                {
+                    if let Ok(json_str) = serde_json::to_string(&m) {
+                        media_kv_entries.push((format!("wa_msg_media:{}", input.id), json_str));
+                    }
+                    if is_live_batch
+                        && m.file_length <= 8 * 1024 * 1024
+                        && eager_downloads.len() < 6
+                    {
+                        eager_downloads.push((
+                            input.id.clone(),
+                            input.attachments.clone(),
+                            m,
+                        ));
+                    }
+                }
                 batch.push(input);
             }
         }
     }
     let written = upsert_wa_batches(&ctx.db, batch);
+    if !media_kv_entries.is_empty() {
+        if let Ok(db) = ctx.db.lock() {
+            let _ = db.set_kv_batch(&media_kv_entries);
+        }
+    }
+    if !eager_downloads.is_empty() {
+        let dl_sender = ctx.wa_sender.clone();
+        let dl_db = Arc::clone(&ctx.db);
+        let dl_on_change = ctx.on_change.clone();
+        let dl_activity = Arc::clone(&ctx.activity);
+        tokio::spawn(async move {
+            let mut cached_any = false;
+            for (msg_id, mut atts, media) in eager_downloads {
+                if let Ok(bytes) = dl_sender.download_media(&media).await {
+                    if let Ok(path) = omafind_core::paths::write_cached_wa_media(
+                        &msg_id,
+                        media.mime_type.as_deref(),
+                        &bytes,
+                    ) {
+                        let path_str = path.to_string_lossy().into_owned();
+                        if !atts.contains(&path_str) {
+                            atts.push(path_str);
+                            if let Ok(db) = dl_db.lock() {
+                                let _ = db.update_message_attachments(&msg_id, &atts);
+                            }
+                            cached_any = true;
+                        }
+                    }
+                }
+            }
+            if cached_any {
+                dl_activity.notify_waiters();
+                if let Some(cb) = &dl_on_change {
+                    cb("whatsapp_media");
+                }
+            }
+        });
+    }
     if written > 0 {
         ctx.ingested_count.fetch_add(written, Ordering::Relaxed);
         eprintln!("[omafind] Synced {written} live WhatsApp message(s).");
@@ -615,7 +672,7 @@ fn handle_history_sync(
 
     // 2. Snapshot archive/label updates & build message inputs under `names.read()` ONLY,
     //    then drop `names` before touching `ctx.db` so locks are never nested.
-    let (archive_updates, label_updates, batch) = {
+    let (archive_updates, label_updates, batch, media_kv_entries) = {
         let cache_guard = ctx.names.read().ok();
         let empty_cache = WaNameCache::default();
         let names_ref = cache_guard.as_deref().unwrap_or(&empty_cache);
@@ -623,6 +680,7 @@ fn handle_history_sync(
         let mut archives: Vec<(String, bool)> = Vec::new();
         let mut labels: Vec<(String, String)> = Vec::new();
         let mut msgs: Vec<MessageInput> = Vec::new();
+        let mut media_kv: Vec<(String, String)> = Vec::new();
 
         for c in &conversations {
             if let Some(arch) = c.archived {
@@ -658,13 +716,23 @@ fn handle_history_sync(
                         let is_self_rpc = input.chat_or_folder == SELF_CHAT_LABEL
                             && super::is_command_centre_self_traffic(&input.body_text, false);
                         if !is_self_rpc {
+                            if let Some(m) = web_msg
+                                .message
+                                .as_option()
+                                .and_then(extract_wa_media_ref)
+                                .filter(|m| m.is_previewable_image())
+                            {
+                                if let Ok(json_str) = serde_json::to_string(&m) {
+                                    media_kv.push((format!("wa_msg_media:{}", input.id), json_str));
+                                }
+                            }
                             msgs.push(input);
                         }
                     }
                 }
             }
         }
-        (archives, labels, msgs)
+        (archives, labels, msgs, media_kv)
     };
 
     if let Ok(db_guard) = ctx.db.lock() {
@@ -677,6 +745,11 @@ fn handle_history_sync(
     }
 
     let written = upsert_wa_batches(&ctx.db, batch);
+    if !media_kv_entries.is_empty() {
+        if let Ok(db_guard) = ctx.db.lock() {
+            let _ = db_guard.set_kv_batch(&media_kv_entries);
+        }
+    }
     if written > 0 {
         let total = ctx.ingested_count.fetch_add(written, Ordering::Relaxed) + written;
         eprintln!(
