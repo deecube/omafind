@@ -82,6 +82,36 @@ struct ChatResponse {
     message: Option<ChatMsg>,
     #[serde(default)]
     done: bool,
+    /// `"stop"` on natural completion, `"length"` when `num_predict` / `num_ctx` cut generation off.
+    #[serde(default)]
+    done_reason: Option<String>,
+}
+
+/// Output-token budget for streamed synthesis. Sized so multi-section grounded answers
+/// (plans, comparisons, digests) finish naturally instead of stopping mid-sentence.
+const STREAM_NUM_PREDICT: usize = 1536;
+const STREAM_NUM_PREDICT_THINKING: usize = 3072;
+/// Streams are bounded by a generous wall-clock cap instead of the shared 240s client timeout,
+/// since slow CPU decoding of a long answer is progress, not a hang.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(900);
+const TRUNCATION_NOTICE: &str =
+    "\n\n_— answer cut off at the local model's output limit. Reply **continue** for the rest._";
+
+/// Picks a context window for a streamed chat: the default 3072 when the prompt plus output
+/// budget fits, otherwise 8192. Only two buckets so Ollama rarely reloads the runner.
+fn stream_num_ctx(messages: &[serde_json::Value], num_predict: usize) -> usize {
+    let prompt_chars: usize = messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(serde_json::Value::as_str))
+        .map(str::len)
+        .sum();
+    // ~3 chars/token is conservative for mixed prose, code, and URLs.
+    let needed = prompt_chars / 3 + num_predict + 256;
+    if needed <= 3072 {
+        3072
+    } else {
+        8192
+    }
 }
 
 #[derive(Deserialize)]
@@ -547,14 +577,19 @@ impl OllamaClient {
     {
         let model_thinks = self.supports_thinking(model).await;
         let enable_think = model_thinks && self.thinking;
-        let num_predict = if enable_think { 2048 } else { 512 };
+        let num_predict = if enable_think {
+            STREAM_NUM_PREDICT_THINKING
+        } else {
+            STREAM_NUM_PREDICT
+        };
+        let num_ctx = stream_num_ctx(messages, num_predict);
         let mut payload = serde_json::json!({
             "model": model,
             "stream": true,
             "keep_alive": "15m",
             "options": {
                 "temperature": 0.2,
-                "num_ctx": 3072,
+                "num_ctx": num_ctx,
                 "num_predict": num_predict
             },
             "messages": messages,
@@ -565,6 +600,7 @@ impl OllamaClient {
         let mut res = self
             .http
             .post(format!("{}/api/chat", self.base_url))
+            .timeout(STREAM_TIMEOUT)
             .json(&payload)
             .send()
             .await
@@ -580,6 +616,7 @@ impl OllamaClient {
         let mut filter = ThinkTagFilter::default();
         let mut full = String::new();
         let mut finished = false;
+        let mut hit_length_limit = false;
         while let Some(bytes) = res
             .chunk()
             .await
@@ -605,6 +642,7 @@ impl OllamaClient {
                     }
                     if frame.done {
                         finished = true;
+                        hit_length_limit = frame.done_reason.as_deref() == Some("length");
                     }
                 }
             });
@@ -613,6 +651,10 @@ impl OllamaClient {
                 if !tail.is_empty() {
                     on_chunk(&tail);
                     full.push_str(&tail);
+                }
+                if hit_length_limit {
+                    on_chunk(TRUNCATION_NOTICE);
+                    full.push_str(TRUNCATION_NOTICE);
                 }
                 return Ok(full);
             }
@@ -779,6 +821,22 @@ fn model_present(available: &[String], target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_context_grows_for_large_grounded_prompts_and_parses_length_stop() {
+        let small = vec![serde_json::json!({ "role": "user", "content": "hi" })];
+        assert_eq!(stream_num_ctx(&small, STREAM_NUM_PREDICT), 3072);
+
+        let big = vec![serde_json::json!({ "role": "user", "content": "x".repeat(9_000) })];
+        assert_eq!(stream_num_ctx(&big, STREAM_NUM_PREDICT), 8192);
+
+        let frame: ChatResponse = serde_json::from_str(
+            r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"length"}"#,
+        )
+        .unwrap();
+        assert!(frame.done);
+        assert_eq!(frame.done_reason.as_deref(), Some("length"));
+    }
 
     #[test]
     fn model_present_respects_explicit_tags() {
