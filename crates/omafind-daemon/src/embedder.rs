@@ -61,26 +61,62 @@ pub(crate) async fn embed_query_if_ready(
     embed_query_if_ready_with_timeout(state, query, health, Duration::from_millis(200)).await
 }
 
+fn normalize_embed_cache_key(query: &str) -> String {
+    query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn spawn_embed_warmup(state: &DaemonState) {
+    if state.embed_warming.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ollama = state.ollama.clone();
+    let model = state.config.ollama.embed_model.clone();
+    let flag = Arc::clone(&state.embed_warming);
+    tokio::spawn(async move {
+        ollama.warm_embed_model(&model).await;
+        flag.store(false, Ordering::Release);
+    });
+}
+
 pub(crate) async fn embed_query_if_ready_with_timeout(
     state: &DaemonState,
     query: &str,
     health: &OllamaHealth,
     max_wait: Duration,
 ) -> Option<Vec<f32>> {
-    if query.trim().is_empty()
-        || !health.reachable
-        || !health.has_embed_model
-        || state.embedding_busy.load(Ordering::Relaxed)
-    {
+    let key = normalize_embed_cache_key(query);
+    if key.is_empty() || !health.reachable || !health.has_embed_model {
         return None;
     }
-    tokio::time::timeout(
+    if let Some(cached) = state.cached_query_embedding(&key) {
+        return Some(cached);
+    }
+    if state.embedding_busy.load(Ordering::Relaxed) || state.embed_warming.load(Ordering::Acquire) {
+        return None;
+    }
+    match tokio::time::timeout(
         max_wait,
         state.ollama.embed(&state.config.ollama.embed_model, query),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
+    {
+        Ok(Ok(vec)) => {
+            state.store_query_embedding(key, vec.clone());
+            Some(vec)
+        }
+        Ok(Err(_)) => None,
+        Err(_timeout) => {
+            // The 200ms interactive deadline dropped the connection before Ollama finished
+            // loading the embedding runner (HTTP 499). Finish loading once in the background so
+            // subsequent queries don't keep paying 200ms and aborting the load in a loop.
+            spawn_embed_warmup(state);
+            None
+        }
+    }
 }
 
 async fn embed_pending_batch<Id, FList, FSave>(

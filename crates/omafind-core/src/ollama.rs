@@ -85,6 +85,44 @@ struct ChatResponse {
     /// `"stop"` on natural completion, `"length"` when `num_predict` / `num_ctx` cut generation off.
     #[serde(default)]
     done_reason: Option<String>,
+    #[serde(flatten)]
+    timings: GenTimings,
+}
+
+/// Ollama's per-request timing counters (present on the final `done` frame).
+#[derive(Deserialize, Default)]
+struct GenTimings {
+    #[serde(default)]
+    load_duration: u64,
+    #[serde(default)]
+    prompt_eval_count: u64,
+    #[serde(default)]
+    prompt_eval_duration: u64,
+    #[serde(default)]
+    eval_count: u64,
+    #[serde(default)]
+    eval_duration: u64,
+}
+
+impl GenTimings {
+    /// Prints a one-line load / prefill / decode breakdown to stderr when `OMAFIND_PROFILE` is set.
+    fn report(&self, label: &str) {
+        if std::env::var_os("OMAFIND_PROFILE").is_none() {
+            return;
+        }
+        let secs = |ns: u64| ns as f64 / 1e9;
+        let rate = |n: u64, ns: u64| if ns == 0 { 0.0 } else { n as f64 / secs(ns) };
+        eprintln!(
+            "[profile] {label}: load {:.2}s | prefill {} tok in {:.2}s ({:.0} tok/s) | decode {} tok in {:.2}s ({:.1} tok/s)",
+            secs(self.load_duration),
+            self.prompt_eval_count,
+            secs(self.prompt_eval_duration),
+            rate(self.prompt_eval_count, self.prompt_eval_duration),
+            self.eval_count,
+            secs(self.eval_duration),
+            rate(self.eval_count, self.eval_duration),
+        );
+    }
 }
 
 /// Output-token budget for streamed synthesis. Sized so multi-section grounded answers
@@ -97,22 +135,11 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(900);
 const TRUNCATION_NOTICE: &str =
     "\n\n_— answer cut off at the local model's output limit. Reply **continue** for the rest._";
 
-/// Picks a context window for a streamed chat: the default 3072 when the prompt plus output
-/// budget fits, otherwise 8192. Only two buckets so Ollama rarely reloads the runner.
-fn stream_num_ctx(messages: &[serde_json::Value], num_predict: usize) -> usize {
-    let prompt_chars: usize = messages
-        .iter()
-        .filter_map(|m| m.get("content").and_then(serde_json::Value::as_str))
-        .map(str::len)
-        .sum();
-    // ~3 chars/token is conservative for mixed prose, code, and URLs.
-    let needed = prompt_chars / 3 + num_predict + 256;
-    if needed <= 3072 {
-        3072
-    } else {
-        8192
-    }
-}
+/// Single context window shared by every chat-model call (dialogue, planner, tools, drafts,
+/// streaming). Ollama reloads the runner whenever `num_ctx` changes (~3.3s on this class of CPU),
+/// so one fixed value keeps the model and its KV prefix cache resident across a whole turn.
+/// Prefill cost scales with actual prompt length, not with this ceiling.
+pub const CHAT_NUM_CTX: usize = 8192;
 
 #[derive(Deserialize)]
 struct ShowResponse {
@@ -313,7 +340,8 @@ impl OllamaClient {
         model_present(&names, model)
     }
 
-    /// Lightweight pre-warm request keeping the chat model resident in RAM (`keep_alive: 15m`).
+    /// Lightweight pre-warm request keeping the chat model resident in RAM (`keep_alive: 15m`)
+    /// with the shared `CHAT_NUM_CTX` so the first real turn never triggers a context reload.
     pub async fn warm_model(&self, model: &str) {
         let _ = self
             .http
@@ -323,6 +351,23 @@ impl OllamaClient {
                 "model": model,
                 "messages": [],
                 "keep_alive": "15m",
+                "options": { "num_ctx": CHAT_NUM_CTX },
+            }))
+            .send()
+            .await;
+    }
+
+    /// Loads the embedding model into memory without a tight interactive deadline so Ollama
+    /// finishes starting the runner instead of aborting on a 200ms client timeout (HTTP 499).
+    pub async fn warm_embed_model(&self, model: &str) {
+        let _ = self
+            .http
+            .post(format!("{}/api/embed", self.base_url))
+            .timeout(Duration::from_secs(20))
+            .json(&serde_json::json!({
+                "model": model,
+                "input": ["warmup"],
+                "keep_alive": "30m",
             }))
             .send()
             .await;
@@ -351,6 +396,7 @@ impl OllamaClient {
             .json(&serde_json::json!({
                 "model": model,
                 "input": texts,
+                "keep_alive": "30m",
             }))
             .send()
             .await
@@ -385,18 +431,17 @@ impl OllamaClient {
         user: &str,
         schema: &serde_json::Value,
     ) -> Result<String, String> {
-        self.chat_json_schema_with_opts(model, system, user, schema, 1536, 120)
+        self.chat_json_schema_with_opts(model, system, user, schema, 120)
             .await
     }
 
-    /// Schema-constrained JSON `/api/chat` call with explicit context window and output token budget.
+    /// Schema-constrained JSON `/api/chat` call with an explicit output token budget.
     pub async fn chat_json_schema_with_opts(
         &self,
         model: &str,
         system: &str,
         user: &str,
         schema: &serde_json::Value,
-        num_ctx: usize,
         num_predict: usize,
     ) -> Result<String, String> {
         let timeout_secs = if num_predict > 200 { 45 } else { 20 };
@@ -407,7 +452,7 @@ impl OllamaClient {
             "format": schema,
             "options": {
                 "temperature": 0.0,
-                "num_ctx": num_ctx,
+                "num_ctx": CHAT_NUM_CTX,
                 "num_predict": num_predict
             },
             "messages": [
@@ -437,6 +482,7 @@ impl OllamaClient {
             .json()
             .await
             .map_err(|e| format!("Invalid Ollama schema chat JSON: {e}"))?;
+        parsed.timings.report("chat_json_schema");
         parsed
             .message
             .and_then(|m| m.content)
@@ -452,7 +498,7 @@ impl OllamaClient {
             "keep_alive": "15m",
             "options": {
                 "temperature": 0.2,
-                "num_ctx": 3072,
+                "num_ctx": CHAT_NUM_CTX,
                 "num_predict": 384
             },
             "messages": [
@@ -481,6 +527,7 @@ impl OllamaClient {
             .json()
             .await
             .map_err(|e| format!("Invalid Ollama chat JSON: {e}"))?;
+        parsed.timings.report("chat_once");
         parsed
             .message
             .and_then(|m| m.content)
@@ -503,7 +550,7 @@ impl OllamaClient {
             "keep_alive": "15m",
             "options": {
                 "temperature": 0.1,
-                "num_ctx": 3072,
+                "num_ctx": CHAT_NUM_CTX,
                 "num_predict": 768
             },
             "messages": messages,
@@ -533,6 +580,7 @@ impl OllamaClient {
             .json()
             .await
             .map_err(|e| format!("Invalid Ollama tool chat JSON: {e}"))?;
+        parsed.timings.report("chat_step_with_tools");
         let Some(msg) = parsed.message else {
             return Err("Ollama returned an empty message".into());
         };
@@ -582,14 +630,13 @@ impl OllamaClient {
         } else {
             STREAM_NUM_PREDICT
         };
-        let num_ctx = stream_num_ctx(messages, num_predict);
         let mut payload = serde_json::json!({
             "model": model,
             "stream": true,
             "keep_alive": "15m",
             "options": {
                 "temperature": 0.2,
-                "num_ctx": num_ctx,
+                "num_ctx": CHAT_NUM_CTX,
                 "num_predict": num_predict
             },
             "messages": messages,
@@ -643,6 +690,7 @@ impl OllamaClient {
                     if frame.done {
                         finished = true;
                         hit_length_limit = frame.done_reason.as_deref() == Some("length");
+                        frame.timings.report("chat_stream");
                     }
                 }
             });
@@ -823,12 +871,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stream_context_grows_for_large_grounded_prompts_and_parses_length_stop() {
-        let small = vec![serde_json::json!({ "role": "user", "content": "hi" })];
-        assert_eq!(stream_num_ctx(&small, STREAM_NUM_PREDICT), 3072);
-
-        let big = vec![serde_json::json!({ "role": "user", "content": "x".repeat(9_000) })];
-        assert_eq!(stream_num_ctx(&big, STREAM_NUM_PREDICT), 8192);
+    fn parses_length_stop_and_output_budget_fits_shared_context() {
+        const { assert!(STREAM_NUM_PREDICT_THINKING < CHAT_NUM_CTX / 2) };
 
         let frame: ChatResponse = serde_json::from_str(
             r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"length"}"#,

@@ -433,37 +433,55 @@ impl IndexDb {
             return Ok(fts_hits.into_iter().take(clamped_limit).collect());
         };
         let terms = extract_search_terms(query);
-
-        // Two-phase vector recall: scan only `(id, embedding)` without decrypting full
-        // `body_text` for hundreds of non-matching emails, then hydrate only top winners.
-        let mut vec_sql = String::from(
-            "SELECT m.id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
-        );
-        let mut bind: Vec<Value> = Vec::new();
-        append_msg_filters(&mut vec_sql, &mut bind, filter, true);
-        vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
-
-        let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
         let mut by_id: HashMap<String, MessageHit> = fts_hits
             .iter()
             .map(|m| (m.id.clone(), m.clone()))
             .collect();
         let mut vec_scored: Vec<(String, f32)> = Vec::new();
 
-        let rows = stmt
-            .query_map(params_from_iter(bind), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })
-            .map_err(|e| e.to_string())?;
-
-        for row_res in rows {
-            let (id, blob) = row_res.map_err(|e| e.to_string())?;
-            let sim = crate::vector::cosine_similarity_le_blob(q_vec, &blob);
-            if passes_vector_gate(sim, by_id.contains_key(&id)) {
-                vec_scored.push((id, sim));
+        let has_sender = filter.sender.is_some_and(|s| !s.trim().is_empty());
+        if has_sender {
+            // Fuzzy `LIKE` sender matching stays in SQL.
+            let mut vec_sql = String::from(
+                "SELECT m.id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
+            );
+            let mut bind: Vec<Value> = Vec::new();
+            append_msg_filters(&mut vec_sql, &mut bind, filter, true);
+            vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
+            let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            for row_res in rows {
+                let (id, blob) = row_res.map_err(|e| e.to_string())?;
+                let sim = crate::vector::cosine_similarity_le_blob(q_vec, &blob);
+                if passes_vector_gate(sim, by_id.contains_key(&id)) {
+                    vec_scored.push((id, sim));
+                }
             }
+        } else {
+            let connector = filter
+                .connector
+                .map(str::trim)
+                .filter(|c| !c.is_empty() && *c != "all");
+            let index = self.vec_cache.msgs(&self.conn)?;
+            index.scan(
+                q_vec,
+                |m| {
+                    (filter.allow_private || !m.private)
+                        && filter.archived.is_none_or(|a| m.archived == a)
+                        && connector.is_none_or(|c| m.connector == c)
+                        && filter.since_ts.is_none_or(|ts| m.sent_at >= ts)
+                },
+                |m, sim| {
+                    if passes_vector_gate(sim, by_id.contains_key(&m.id)) {
+                        vec_scored.push((m.id.clone(), sim));
+                    }
+                },
+            );
         }
-        drop(stmt);
 
         vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         vec_scored.truncate(clamped_limit * 2);
@@ -505,6 +523,11 @@ impl IndexDb {
                     })
                     .optional()
                     .map_err(|e| e.to_string())?
+                    // Re-check filters on live row data: cached vector metadata may lag.
+                    .filter(|h| {
+                        (filter.allow_private || h.sensitivity != "private_local")
+                            && filter.archived.is_none_or(|a| h.archived == a)
+                    })
                 {
                     by_id.insert(id.clone(), hit);
                 }

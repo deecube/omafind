@@ -1343,7 +1343,6 @@ async fn generate_local_protocol_draft(
             system,
             &prompt,
             &schema,
-            4096,
             600,
         )
         .await?;

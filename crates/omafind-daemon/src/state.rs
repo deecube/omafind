@@ -9,7 +9,7 @@ use omafind_core::ipc::SendOutcomePayload;
 use omafind_core::ollama::{OllamaClient, OllamaHealth};
 use omafind_core::policy::PolicyMatcher;
 use omafind_core::vault::SecretVault;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -19,6 +19,7 @@ use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 const OLLAMA_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const STATS_CACHE_TTL: Duration = Duration::from_secs(20);
 const AI_CRED_FLAGS_TTL: Duration = Duration::from_secs(60);
+const QUERY_EMBED_CACHE_CAP: usize = 64;
 
 pub(crate) struct PendingApprovalState {
     pub(crate) waiter: Option<oneshot::Sender<SendOutcomePayload>>,
@@ -41,6 +42,8 @@ pub struct DaemonState {
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
     pub(crate) email_sync_lock: Arc<AsyncMutex<()>>,
     pub(crate) embedding_busy: AtomicBool,
+    pub(crate) embed_warming: Arc<AtomicBool>,
+    query_embed_cache: Mutex<VecDeque<(String, Vec<f32>)>>,
     health_cache: Mutex<Option<(Instant, OllamaHealth)>>,
     health_refresh_in_flight: AtomicBool,
     stats_cache: Mutex<Option<(u64, Instant, IndexStats)>>,
@@ -105,6 +108,8 @@ impl DaemonState {
             pending_approvals: Mutex::new(HashMap::new()),
             email_sync_lock: Arc::new(AsyncMutex::new(())),
             embedding_busy: AtomicBool::new(false),
+            embed_warming: Arc::new(AtomicBool::new(false)),
+            query_embed_cache: Mutex::new(VecDeque::with_capacity(QUERY_EMBED_CACHE_CAP)),
             health_cache: Mutex::new(None),
             health_refresh_in_flight: AtomicBool::new(false),
             stats_cache: Mutex::new(None),
@@ -277,6 +282,27 @@ impl DaemonState {
     pub(crate) fn store_ai_cred_flags(&self, has_cloud: bool, has_tavily: bool) {
         if let Ok(mut guard) = self.ai_cred_flags_cache.lock() {
             *guard = Some((Instant::now(), has_cloud, has_tavily));
+        }
+    }
+
+    pub(crate) fn cached_query_embedding(&self, norm_query: &str) -> Option<Vec<f32>> {
+        let mut cache = self.query_embed_cache.lock().ok()?;
+        let pos = cache.iter().position(|(k, _)| k == norm_query)?;
+        let entry = cache.remove(pos)?;
+        let vec = entry.1.clone();
+        cache.push_front(entry);
+        Some(vec)
+    }
+
+    pub(crate) fn store_query_embedding(&self, norm_query: String, vec: Vec<f32>) {
+        if let Ok(mut cache) = self.query_embed_cache.lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| k == &norm_query) {
+                cache.remove(pos);
+            }
+            cache.push_front((norm_query, vec));
+            while cache.len() > QUERY_EMBED_CACHE_CAP {
+                cache.pop_back();
+            }
         }
     }
 

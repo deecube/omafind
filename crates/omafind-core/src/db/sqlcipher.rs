@@ -9,6 +9,13 @@ use std::path::Path;
 
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
+/// Decrypted-page cache sizing. SQLCipher decrypts + HMAC-verifies every page that misses the
+/// cache, so SQLite's 2 MiB default re-decrypted the hot FTS/vector working set on every query
+/// (measured 3-8x slower searches). Pages are allocated lazily, so this is a ceiling, not a
+/// fixed cost. Negative values are KiB.
+const READER_TUNING: &str = "PRAGMA cache_size = -131072;\nPRAGMA temp_store = MEMORY;";
+const WRITER_TUNING: &str = "PRAGMA cache_size = -65536;\nPRAGMA temp_store = MEMORY;\nPRAGMA journal_size_limit = 67108864;";
+
 pub fn sqlcipher_key_pragma(key_hex: &str) -> Result<String, String> {
     if !is_valid_hex_key(key_hex) {
         return Err("Invalid SQLCipher hex key length or characters".to_string());
@@ -42,6 +49,8 @@ pub fn open_encrypted_connection(path: &Path, key_hex: Option<&str>) -> Result<C
         ))
         .map_err(|e| format!("Failed unlocking encrypted database: {e}"))?;
     }
+    conn.execute_batch(WRITER_TUNING)
+        .map_err(|e| format!("Failed tuning database connection: {e}"))?;
     Ok(conn)
 }
 
@@ -60,8 +69,9 @@ pub fn open_readonly_encrypted_connection(
         pragmas.push('\n');
     }
     pragmas.push_str(
-        "PRAGMA query_only = ON;\nPRAGMA busy_timeout = 3000;\nSELECT count(*) FROM sqlite_master;",
+        "PRAGMA query_only = ON;\nPRAGMA busy_timeout = 3000;\nSELECT count(*) FROM sqlite_master;\n",
     );
+    pragmas.push_str(READER_TUNING);
     conn.execute_batch(&pragmas)
         .map_err(|e| format!("Failed unlocking read-only encrypted database: {e}"))?;
     Ok(conn)

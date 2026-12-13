@@ -104,7 +104,7 @@ pub(crate) async fn generate_grounded_whatsapp_draft(
     });
 
     let raw = ollama
-        .chat_json_schema_with_opts(&cfg.ollama.chat_model, &system, &user_msg, &schema, 4096, 512)
+        .chat_json_schema_with_opts(&cfg.ollama.chat_model, &system, &user_msg, &schema, 512)
         .await?;
     serde_json::from_str::<GroundedWaDraftResponse>(strip_markdown_json_fence(&raw))
         .map_err(|e| format!("Invalid grounded WhatsApp draft JSON: {e}"))
@@ -199,7 +199,7 @@ pub(crate) async fn generate_grounded_email_draft(
     });
 
     let raw = ollama
-        .chat_json_schema_with_opts(&cfg.ollama.chat_model, &system, &user_msg, &schema, 4096, 512)
+        .chat_json_schema_with_opts(&cfg.ollama.chat_model, &system, &user_msg, &schema, 512)
         .await?;
     serde_json::from_str::<GroundedDraftResponse>(strip_markdown_json_fence(&raw))
         .map_err(|e| format!("Invalid grounded draft JSON: {e}"))

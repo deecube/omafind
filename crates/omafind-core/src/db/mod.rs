@@ -15,6 +15,7 @@ mod query;
 mod schema;
 pub mod sqlcipher;
 mod state;
+mod vector_cache;
 
 pub use audit::{
     RemoteAgySessionRecord, RemoteAuditRecord, RemoteAuditUpdate, REMOTE_AGY_RESET_KV_KEY,
@@ -185,6 +186,7 @@ impl DraftRecord {
 
 pub struct IndexDb {
     pub(crate) conn: Connection,
+    pub(crate) vec_cache: vector_cache::VectorCache,
 }
 
 impl IndexDb {
@@ -209,12 +211,31 @@ impl IndexDb {
         ensure_secure_file(path).map_err(|e| format!("Failed preparing DB path: {e}"))?;
         let conn = open_encrypted_connection(path, key_hex)?;
         schema::init_schema(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            vec_cache: Default::default(),
+        })
     }
 
     pub fn open_readonly_with_key(path: &Path, key_hex: Option<&str>) -> Result<Self, String> {
         let conn = open_readonly_encrypted_connection(path, key_hex)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            vec_cache: Default::default(),
+        })
+    }
+
+    /// Applies connection-level `PRAGMA` tuning (used by benchmarks to compare cache settings).
+    pub fn apply_pragmas(&self, pragmas: &str) -> Result<(), String> {
+        self.conn.execute_batch(pragmas).map_err(|e| e.to_string())
+    }
+
+    /// Builds the in-memory vector indexes and faults the hot message pages into the
+    /// decrypted page cache. Intended for a background task right after the daemon opens.
+    pub fn warm_read_caches(&self) -> Result<(), String> {
+        self.vec_cache.docs(&self.conn)?;
+        self.vec_cache.msgs(&self.conn)?;
+        self.mail_triage_stats().map(|_| ())
     }
 
     pub fn stats(&self, db_file: Option<&Path>) -> Result<IndexStats, String> {

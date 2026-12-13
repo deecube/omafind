@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use super::types::{ipc_call_resilient, truncate_chars};
 
 /// Character-based token budget for multi-step ReAct message compaction.
-/// Roughly ~3.8 chars/token: `9_200` chars fits safely inside `num_ctx: 3072` with room for output.
+/// Roughly ~3.8 chars/token. The local budget is kept tight for CPU prefill speed (~90 tok/s),
+/// well inside the shared `CHAT_NUM_CTX` window.
 #[derive(Debug, Clone, Copy)]
 pub struct ContextBudget {
     pub max_total_chars: usize,

@@ -95,11 +95,19 @@ pub async fn run_daemon(
             if let Ok(rows) = db.list_chat_threads(10) {
                 warm_threads_state.store_recent_threads(&rows);
             }
+            // Build the in-memory vector indexes and fault in hot pages so the first
+            // interactive search after a restart doesn't pay the cold-cache cost.
+            if let Err(e) = db.warm_read_caches() {
+                eprintln!("[omafind-d] read cache warm-up warning: {e}");
+            }
         }
     });
     let warm_ollama_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let _ = embedder::ollama_health(&warm_ollama_state).await;
+        let health = embedder::ollama_health(&warm_ollama_state).await;
+        if health.reachable && health.has_embed_model {
+            embedder::spawn_embed_warmup(&warm_ollama_state);
+        }
     });
 
     let init_state = Arc::clone(&state);

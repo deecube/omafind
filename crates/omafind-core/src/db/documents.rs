@@ -424,52 +424,57 @@ impl IndexDb {
         };
         let terms = extract_search_terms(query);
 
-        // Two-phase zero-allocation vector recall: scan only `(c.id, d.path, c.embedding)`
-        // without decrypting multi-megabyte `c.text` pages, then hydrate winning chunks only.
-        let mut vec_sql = String::from(
-            "SELECT c.id, d.path, c.embedding
-             FROM chunks c JOIN documents d ON d.id = c.doc_id
-             WHERE c.embedding IS NOT NULL",
-        );
-        let mut bind: Vec<Value> = Vec::new();
-        append_doc_filters(&mut vec_sql, &mut bind, path_prefix, file_types, allow_private);
-        vec_sql.push_str(" ORDER BY d.mtime_ns DESC LIMIT 4000");
+        // Vector recall over the cache-resident int8 index (no per-query blob decryption),
+        // then hydrate winning chunks only.
+        let prefix = path_prefix.map(str::trim).filter(|p| !p.is_empty());
+        let prefix_dir = prefix.map(|p| {
+            if p.ends_with('/') {
+                p.to_string()
+            } else {
+                format!("{p}/")
+            }
+        });
+        let type_filter: Vec<&str> = file_types
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
 
-        let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
         let mut by_path: HashMap<String, DocumentHit> = fts_hits
             .iter()
             .map(|h| (h.path.clone(), h.clone()))
             .collect();
         let fts_paths: HashSet<String> = by_path.keys().cloned().collect();
-        let mut best_chunk_by_path: HashMap<String, (i64, f32)> = HashMap::new();
+        let mut best_chunk_by_path: HashMap<&str, (i64, f32)> = HashMap::new();
 
-        let rows = stmt
-            .query_map(params_from_iter(bind), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-
-        for row_res in rows {
-            let (chunk_id, path, blob) = row_res.map_err(|e| e.to_string())?;
-            let sim = cosine_similarity_le_blob(q_vec, &blob);
-            if passes_vector_gate(sim, fts_paths.contains(&path)) {
-                match best_chunk_by_path.get(&path) {
-                    Some(&(_, prev_sim)) if prev_sim >= sim => {}
-                    _ => {
-                        best_chunk_by_path.insert(path, (chunk_id, sim));
+        let in_prefix = |path: &str| match (prefix, prefix_dir.as_deref()) {
+            (Some(p), Some(dir)) => path == p || path.starts_with(dir),
+            _ => true,
+        };
+        let index = self.vec_cache.docs(&self.conn)?;
+        index.scan(
+            q_vec,
+            |m| {
+                (allow_private || !m.private)
+                    && in_prefix(&m.path)
+                    && (type_filter.is_empty() || type_filter.contains(&m.source_type.as_str()))
+            },
+            |m, sim| {
+                if passes_vector_gate(sim, fts_paths.contains(&m.path)) {
+                    match best_chunk_by_path.get(m.path.as_str()) {
+                        Some(&(_, prev_sim)) if prev_sim >= sim => {}
+                        _ => {
+                            best_chunk_by_path.insert(m.path.as_str(), (m.chunk_id, sim));
+                        }
                     }
                 }
-            }
-        }
-        drop(stmt);
+            },
+        );
 
         let mut vec_candidates: Vec<(String, i64, f32)> = best_chunk_by_path
             .into_iter()
-            .map(|(path, (cid, sim))| (path, cid, sim))
+            .map(|(path, (cid, sim))| (path.to_string(), cid, sim))
             .collect();
         vec_candidates
             .sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
@@ -506,6 +511,8 @@ impl IndexDb {
                     })
                     .optional()
                     .map_err(|e| e.to_string())?
+                    // Re-check privacy on live row data: cached vector metadata may lag.
+                    .filter(|h| allow_private || h.sensitivity != "private_local")
                 {
                     by_path.insert(path, hit);
                 }
