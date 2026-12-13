@@ -2,7 +2,7 @@
 //! awaiting-reply detector, and safe local promo/spam pruning.
 
 use super::attention::{is_draft_folder, is_sent_folder};
-use super::contacts::{is_automated_email_address, parse_identity};
+use super::contacts::{is_automated_email_address, parse_identity, unwrap_privacy_relay_email};
 use super::query::{escape_like, trim_snippet};
 use super::{IndexDb, MessageHit};
 use crate::redact::redact_secrets;
@@ -43,14 +43,14 @@ impl MailCategory {
     }
 
     /// Relative ranking boost/penalty applied to FTS5 hits so personal & receipt emails
-    /// naturally outrank incidental marketing matches without hiding promos when directly queried.
+    /// naturally outrank incidental marketing or newsletter matches without hiding them when directly queried.
     pub fn search_bonus(raw: &str) -> f64 {
         match raw.trim() {
-            "personal" | "" => 2.0,
+            "personal" | "" => 2.2,
             "receipt" => 1.8,
-            "newsletter" => 0.4,
-            "automated" => -0.8,
-            "promo" => -2.2,
+            "newsletter" => -0.4,
+            "automated" => -1.0,
+            "promo" => -2.5,
             _ => 0.0,
         }
     }
@@ -90,8 +90,12 @@ pub fn classify_email_message(
     let att_l = attachments_json.to_ascii_lowercase();
 
     let id = parse_identity(sender);
-    let addr = id.email_addr.as_str();
-    let auto_addr = is_automated_email_address(addr)
+    let unwrapped_relay = unwrap_privacy_relay_email(&id.email_addr);
+    let addr = unwrapped_relay
+        .as_deref()
+        .unwrap_or(id.email_addr.as_str());
+    let auto_addr = is_automated_email_address(&id.email_addr)
+        || is_automated_email_address(addr)
         || sender_l.contains("noreply")
         || sender_l.contains("no-reply")
         || sender_l.contains("do-not-reply");
@@ -166,14 +170,31 @@ pub fn classify_email_message(
         "limited-time offer",
         "limited period offer",
         "new year offer",
+        "festive offer",
+        "festive special",
+        "christmas special",
+        "diwali offer",
         "exclusive offer",
         "exclusive deal",
         "special offer",
+        "special offers",
+        "banking privileges",
+        "exclusive privileges",
+        "complimentary access",
+        "pre-approved",
+        "preapproved",
+        "instant loan",
+        "credit card offer",
         "deal of the day",
         "deals for you",
         "shop now",
         "buy now",
         "claim your",
+        "redeem now",
+        "upgrade to pro",
+        "upgrade to premium",
+        "upgrade your plan",
+        "start your free trial",
         "promo code",
         "coupon",
         "discount code",
@@ -192,16 +213,44 @@ pub fn classify_email_message(
         "win a ",
         "prize",
         "you've been selected",
+        "come back to netflix",
+        "restart your membership",
     ];
     let has_promo_subj = promo_kw.iter().any(|k| subj_l.contains(k));
     let has_promo_body = promo_kw.iter().any(|k| body_l.contains(k));
+    let is_pipe_marketing = !subj_l.starts_with("re:")
+        && subj_l.contains(" | ")
+        && [
+            "special",
+            "privileges",
+            "offer",
+            "exclusive",
+            "complimentary",
+            "discount",
+            "sale",
+        ]
+        .iter()
+        .any(|w| subj_l.contains(w));
     let promo_domain = addr.contains("@marketing.")
         || addr.contains("@promo.")
         || addr.contains("@offers.")
         || addr.contains("@deals.")
         || addr.contains("@mailer.")
-        || domain_matches(addr, "agoda-emails.com");
+        || addr.contains("@campaigns.")
+        || addr.contains("@join.")
+        || domain_matches(addr, "agoda-emails.com")
+        || domain_matches(addr, "email.vixen.com")
+        || domain_matches(addr, "xconfessions.com")
+        || domain_matches(addr, "erikalust.com");
     let promo_sender = promo_domain
+        || addr.starts_with("demand@")
+        || addr.starts_with("offers@")
+        || addr.starts_with("promo@")
+        || addr.starts_with("promotions@")
+        || addr.starts_with("marketing@")
+        || addr.starts_with("mailers@")
+        || addr.starts_with("deals@")
+        || addr.starts_with("sales@")
         || sender_l.contains("offers@")
         || sender_l.contains("promo@")
         || sender_l.contains("promotions@")
@@ -209,6 +258,7 @@ pub fn classify_email_message(
         || sender_l.contains("mailers@")
         || sender_l.contains("deals@")
         || sender_l.contains("sales@")
+        || sender_l.contains("special offers")
         || (sender_l.contains("newsletter@") && has_promo_subj);
 
     let is_role_blast = (addr.starts_with("talk@")
@@ -223,80 +273,151 @@ pub fn classify_email_message(
     }
 
     // Receipts/invoices win before automated/promo (unless obvious hard-sell spam subject).
-    if (has_receipt_subj || has_receipt_att || has_receipt_body) && !has_promo_subj {
+    if (has_receipt_subj || has_receipt_att || has_receipt_body)
+        && !has_promo_subj
+        && !is_pipe_marketing
+    {
         return MailCategory::Receipt;
     }
 
     if promo_sender
         || has_promo_subj
+        || is_pipe_marketing
         || (has_unsubscribe && has_promo_body)
         || (has_preheader_pad && has_promo_body)
     {
         return MailCategory::Promo;
     }
 
-    let otp_kw = [
+    let otp_or_notice_kw = [
         "verification code",
         "verify your email",
+        "verify your account",
+        "confirm your email",
         "one-time password",
         "one time password",
         "security code",
         "otp is",
         "your otp",
+        "here's your pin",
+        "here is your pin",
+        "your pin ",
         "login code",
         "passcode",
         "reset your password",
         "password reset",
+        "password was successfully reset",
+        "password has been reset",
+        "your password was",
         "new sign-in",
+        "sign-in alert",
         "security alert",
         "two-factor",
         "2fa",
         "out for delivery",
         "has shipped",
         "tracking number",
+        "rules and regulations",
+        "terms of service",
+        "quarterly notice",
+        "annual notice",
+        "legal notice",
+        "policy update",
+        "your feedback is valuable",
+        "share your feedback",
+        "rate your experience",
+        "how did we do",
+        "customer satisfaction",
     ];
-    if otp_kw.iter().any(|k| subj_l.contains(k) || body_l.contains(k)) {
+    let is_survey_or_social_auto = addr.starts_with("csat@")
+        || addr.starts_with("survey@")
+        || addr.starts_with("security-noreply@")
+        || addr.starts_with("notifications-noreply@")
+        || addr.starts_with("messages-noreply@")
+        || addr.starts_with("updates-noreply@")
+        || addr.starts_with("jobalerts-noreply@")
+        || (domain_matches(addr, "linkedin.com") && !addr.starts_with("newsletters-noreply@"))
+        || domain_matches(addr, "github.com")
+        || addr.contains("@custcomm.")
+        || addr.contains("@customercomm.")
+        || addr.starts_with("services@customer.");
+    if is_survey_or_social_auto
+        || otp_or_notice_kw
+            .iter()
+            .any(|k| subj_l.contains(k) || body_l.contains(k))
+    {
         return MailCategory::Automated;
     }
 
-    let newsletter_kw = [
-        "digest",
-        "weekly",
-        "monthly",
-        "edition",
+    // Strict editorial Newsletter classification: reserved for genuine publications, Substack/Beehiiv/
+    // ConvertKit/Medium/Quora/Juggernaut/Batch digests, and explicit newsletter/digest editions —
+    // never a catch-all for generic automated or ESP-tracked commercial notifications.
+    let editorial_subj_kw = [
+        "daily digest",
+        "weekly digest",
+        "monthly digest",
+        "weekly roundup",
+        "weekly briefing",
+        "morning briefing",
         "issue #",
-        "roundup",
-        "briefing",
+        "edition #",
         "substack",
-        "dispatch",
         "changelog",
     ];
-    let is_newsletter_sender = addr.contains("newsletter")
-        || addr.contains("digest")
-        || sender_l.contains("newsletter")
-        || sender_l.contains("weekly")
-        || sender_l.contains("digest")
-        || sender_l.contains("bulletin")
-        || domain_matches(addr, "substack.com")
-        || domain_matches(addr, "medium.com")
+    let is_editorial_platform = domain_matches(addr, "substack.com")
         || domain_matches(addr, "beehiiv.com")
-        || domain_matches(addr, "github.com")
-        || sender_l.contains("linkedin");
+        || domain_matches(addr, "buttondown.email")
+        || domain_matches(addr, "ghost.io")
+        || domain_matches(addr, "ck.page")
+        || domain_matches(addr, "thejuggernaut.com")
+        || domain_matches(addr, "morningbrew.com")
+        || domain_matches(addr, "tldrnewsletter.com")
+        || domain_matches(addr, "stratechery.com")
+        || addr == "thebatch@deeplearning.ai"
+        || addr.starts_with("newsletters-noreply@linkedin.com")
+        || (domain_matches(addr, "medium.com")
+            && (subj_l.contains("digest")
+                || sender_l.contains("digest")
+                || subj_l.contains("stories")))
+        || (domain_matches(addr, "quora.com")
+            && (subj_l.contains("digest") || sender_l.contains("digest")))
+        || (domain_matches(addr, "readwise.io")
+            && (subj_l.contains("wise") || subj_l.contains("weekly") || sender_l.contains("readwise")))
+        || body_l.contains("convertkit");
+    let is_corporate_notice_domain = domain_matches(addr, "e.zoom.us")
+        || domain_matches(addr, "zoom.us")
+        || domain_matches(addr, "insideapple.apple.com")
+        || domain_matches(addr, "email.apple.com")
+        || domain_matches(addr, "mail.adobe.com")
+        || domain_matches(addr, "netflix.com");
+    let is_editorial_sender = !is_corporate_notice_domain
+        && (addr.starts_with("newsletter@")
+            || addr.starts_with("digest@")
+            || addr.starts_with("daily@")
+            || addr.starts_with("weekly@")
+            || addr.contains("@newsletter.")
+            || sender_l.contains("newsletter")
+            || sender_l.contains("weekly")
+            || sender_l.contains("daily digest")
+            || sender_l.contains("digest")
+            || sender_l.contains("bulletin"));
 
-    if is_newsletter_sender
-        || newsletter_kw.iter().any(|k| subj_l.contains(k))
-        || (has_unsubscribe && (auto_addr || has_esp_tracking))
-        || has_esp_tracking
+    if is_editorial_platform
+        || is_editorial_sender
+        || (!is_corporate_notice_domain && editorial_subj_kw.iter().any(|k| subj_l.contains(k)))
     {
-        // High-frequency marketing digests with unsubscribe & store/offer cues go to Promo;
-        // pure informational digests/lists go to Newsletter.
         if has_promo_body || promo_sender {
             return MailCategory::Promo;
         }
         return MailCategory::Newsletter;
     }
 
-    if auto_addr || has_unsubscribe || is_role_blast || (has_preheader_pad && !subj_l.starts_with("re:")) {
+    if auto_addr
+        || has_unsubscribe
+        || has_esp_tracking
+        || is_role_blast
+        || (has_preheader_pad && !subj_l.starts_with("re:"))
+    {
         return MailCategory::Automated;
     }
 
@@ -544,19 +665,6 @@ impl MailDigest {
                     fmt_ymd(p.sent_at),
                     p.sender.trim(),
                     p.subject.trim()
-                ));
-            }
-            lines.push(String::new());
-        }
-
-        if !self.notable_newsletters.is_empty() {
-            lines.push(format!("#### Notable Newsletters ({})", self.notable_newsletters.len()));
-            for n in &self.notable_newsletters {
-                lines.push(format!(
-                    "• **{}** · {} — {}",
-                    fmt_ymd(n.sent_at),
-                    n.sender.trim(),
-                    n.subject.trim()
                 ));
             }
         }
@@ -927,7 +1035,6 @@ impl IndexDb {
                 }
                 "newsletter" => {
                     stats.newsletter += cnt;
-                    stats.embed_eligible_remaining += cnt.saturating_sub(emb);
                 }
                 "automated" => stats.automated += cnt,
                 "promo" => stats.promo += cnt,
@@ -1047,11 +1154,16 @@ impl IndexDb {
                             && !outbound_addrs.contains(&sid.email_addr)
                             && inbound_counts.get(&sid.email_addr).copied().unwrap_or(0) >= 4
                         {
-                            new_cat = MailCategory::Newsletter;
+                            new_cat = MailCategory::Automated;
                         }
                     }
                     if new_cat.as_str() != old_cat {
-                        if matches!(new_cat, MailCategory::Promo | MailCategory::Automated) {
+                        if matches!(
+                            new_cat,
+                            MailCategory::Promo
+                                | MailCategory::Automated
+                                | MailCategory::Newsletter
+                        ) {
                             upd_clear_emb
                                 .execute(params![new_cat.as_str(), &id])
                                 .map_err(|e| e.to_string())?;
@@ -1060,6 +1172,17 @@ impl IndexDb {
                                 .map_err(|e| e.to_string())?;
                         }
                     }
+                }
+                if force_all {
+                    tx.execute(
+                        "UPDATE messages
+                            SET embedding = NULL
+                          WHERE connector = 'email'
+                            AND mail_category IN ('promo', 'automated', 'newsletter')
+                            AND embedding IS NOT NULL",
+                        [],
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
             }
             tx.commit().map_err(|e| e.to_string())?;
@@ -1694,7 +1817,25 @@ impl IndexDb {
             )
             .unwrap_or(0) as usize;
         let awaiting_reply = self.unified_awaiting_reply(user_email, days, cap)?;
-        let recent_receipts = self.mail_receipts(Some(days), cap)?;
+        let raw_receipts = self.mail_receipts(Some(days), cap * 3)?;
+        let mut receipt_per_sender: HashMap<String, usize> = HashMap::new();
+        let mut recent_receipts = Vec::with_capacity(cap);
+        for r in raw_receipts {
+            let sid = parse_identity(&r.sender);
+            let key = if !sid.email_addr.is_empty() {
+                sid.email_addr
+            } else {
+                r.sender.trim().to_ascii_lowercase()
+            };
+            let n = receipt_per_sender.entry(key).or_insert(0);
+            if *n < 2 {
+                *n += 1;
+                recent_receipts.push(r);
+                if recent_receipts.len() >= cap {
+                    break;
+                }
+            }
+        }
 
         let await_threads: HashSet<String> = awaiting_reply
             .iter()
@@ -1710,26 +1851,52 @@ impl IndexDb {
         )
         .unwrap_or_default();
 
-        let personal_all = self.search_emails_by_category("", Some("personal"), true, cap * 4)?;
-        let recent_personal: Vec<MessageHit> = personal_all
+        let personal_all = self.search_emails_by_category("", Some("personal"), true, cap * 6)?;
+        let mut seen_personal_threads: HashSet<String> = HashSet::new();
+        let mut scored_personal: Vec<(f64, MessageHit)> = Vec::new();
+        for m in personal_all {
+            let sl = m.sender.to_ascii_lowercase();
+            if m.sent_at < cutoff
+                || await_threads.contains(&m.thread_id)
+                || is_sent_folder(&m.chat_or_folder)
+                || is_draft_folder(&m.chat_or_folder)
+                || (!user_email_l.is_empty() && sl.contains(&user_email_l))
+            {
+                continue;
+            }
+            let sid = parse_identity(&m.sender);
+            let unwrapped = unwrap_privacy_relay_email(&sid.email_addr);
+            let eff_addr = unwrapped.as_deref().unwrap_or(sid.email_addr.as_str());
+            let (addr_aff, forced) = affinities
+                .get(&format!("addr:{}", sid.email_addr))
+                .cloned()
+                .unwrap_or((0.0, String::new()));
+            let is_vip = forced == "personal" || addr_aff >= 2.0;
+            if !is_vip
+                && (matches!(forced.as_str(), "promo" | "automated" | "newsletter")
+                    || addr_aff <= -1.0
+                    || is_automated_email_address(&sid.email_addr)
+                    || is_automated_email_address(eff_addr))
+            {
+                continue;
+            }
+            if !seen_personal_threads.insert(m.thread_id.clone()) {
+                continue;
+            }
+            let bonus = affinity_bonus_for_message(&affinities, &m.sender, &m.subject, &m.snippet);
+            scored_personal.push((bonus, m));
+        }
+        scored_personal.sort_by(|a, b| {
+            let a_tier = (a.0 >= 0.4) as u8;
+            let b_tier = (b.0 >= 0.4) as u8;
+            b_tier
+                .cmp(&a_tier)
+                .then_with(|| b.1.sent_at.cmp(&a.1.sent_at))
+        });
+        let recent_personal: Vec<MessageHit> = scored_personal
             .into_iter()
-            .filter(|m| {
-                let sl = m.sender.to_ascii_lowercase();
-                m.sent_at >= cutoff
-                    && !await_threads.contains(&m.thread_id)
-                    && !is_sent_folder(&m.chat_or_folder)
-                    && !is_draft_folder(&m.chat_or_folder)
-                    && (user_email_l.is_empty() || !sl.contains(&user_email_l))
-            })
+            .map(|(_, m)| m)
             .take(cap)
-            .collect();
-
-        let newsletters_all =
-            self.search_emails_by_category("", Some("newsletter"), true, cap * 2)?;
-        let notable_newsletters: Vec<MessageHit> = newsletters_all
-            .into_iter()
-            .filter(|m| m.sent_at >= cutoff)
-            .take(cap.min(4))
             .collect();
 
         Ok(MailDigest {
@@ -1741,7 +1908,7 @@ impl IndexDb {
             wa_highlights,
             recent_receipts,
             recent_personal,
-            notable_newsletters,
+            notable_newsletters: Vec::new(),
         })
     }
 }
@@ -2228,5 +2395,141 @@ mod tests {
             !promos.iter().any(|m| m.thread_id == "t-u2"),
             "LIKE wildcard '_' must not match unrelated sender userx1@corp.example"
         );
+    }
+
+    #[test]
+    fn unwraps_apple_private_relay_and_keeps_automated_notifications_out_of_newsletters_and_digest() {
+        assert_eq!(
+            unwrap_privacy_relay_email(
+                "demand_at_mail_adobe_com_8cj4bqehi2_86c89eee@privaterelay.appleid.com"
+            )
+            .as_deref(),
+            Some("demand@mail.adobe.com")
+        );
+        assert_eq!(
+            unwrap_privacy_relay_email(
+                "team_at_team_sanctuaryworld_co_wufcfwrucb_0f35155b@privaterelay.appleid.com"
+            )
+            .as_deref(),
+            Some("team@team.sanctuaryworld.co")
+        );
+        assert_eq!(
+            unwrap_privacy_relay_email(
+                "teamzoom_at_e_zoom_us_rqfjfzyrsd_10d07235@privaterelay.appleid.com"
+            )
+            .as_deref(),
+            Some("teamzoom@e.zoom.us")
+        );
+
+        // LinkedIn security PIN, password reset, and profile-search pings -> Automated (never Newsletter).
+        assert_eq!(
+            classify_email_message(
+                "LinkedIn <security-noreply@linkedin.com>",
+                "Agnee, here's your PIN 926946",
+                "Enter this PIN to verify. Unsubscribe.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Automated
+        );
+        assert_eq!(
+            classify_email_message(
+                "LinkedIn <security-noreply@linkedin.com>",
+                "Agnee, your password was successfully reset",
+                "Your LinkedIn password was changed.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Automated
+        );
+        assert_eq!(
+            classify_email_message(
+                "LinkedIn <notifications-noreply@linkedin.com>",
+                "You appeared in 3 searches",
+                "See who searched for you. Unsubscribe.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Automated
+        );
+
+        // Zoom legal notice via Apple Private Relay -> Automated (never Newsletter).
+        assert_eq!(
+            classify_email_message(
+                "Zoom <teamzoom_at_e_zoom_us_rqfjfzyrsd_10d07235@privaterelay.appleid.com>",
+                "Quarterly notice about Zoom’s rules and regulations of service",
+                "You are receiving this legal notice. Unsubscribe.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Automated
+        );
+
+        // Bank relationship-manager sales blast & CSAT survey -> never leak into Personal!
+        assert_eq!(
+            classify_email_message(
+                "MAHENDRA S <prasad.i@icici.bank.in>",
+                "CHRISTMAS Special | Banking Privileges for GCC Employees - ICICI",
+                "Enjoy exclusive banking benefits.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Promo
+        );
+        assert_eq!(
+            classify_email_message(
+                "CSAT@hdfcergo.com",
+                "Your feedback is valuable",
+                "Please rate our service.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Automated
+        );
+        assert_eq!(
+            classify_email_message(
+                "Adobe Special Offers <demand_at_mail_adobe_com_8cj4bqehi2_86c89eee@privaterelay.appleid.com>",
+                "Creative Cloud update for you",
+                "Unsubscribe from Adobe emails.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Promo
+        );
+
+        // Genuine editorial digest via Private Relay STILL classifies as Newsletter,
+        // and `MailDigest` never renders a noisy Notable Newsletters section.
+        assert_eq!(
+            classify_email_message(
+                "Quora Digest <english-personalized-digest_at_quora_com_5zxnrzmfgc_2015444c@privaterelay.appleid.com>",
+                "What makes Rust memory safe?",
+                "Top stories for you today. Unsubscribe.",
+                "[]",
+                "INBOX"
+            ),
+            MailCategory::Newsletter
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = IndexDb::open_with_key(&dir.path().join("dig.db"), None).expect("db");
+        let now = unix_secs();
+        db.upsert_messages_batch(&[MessageInput {
+            id: "nl1".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t-nl1".into(),
+            sender: "Pragmatic Engineer <newsletter@substack.com>".into(),
+            recipients: vec!["me@acme.org".into()],
+            subject: "Weekly Issue #150".into(),
+            sent_at: now - 3600,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Engineering notes. Unsubscribe.".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .expect("upsert");
+        let dig = db.mail_digest("me@acme.org", 7, 5).expect("digest");
+        assert!(dig.notable_newsletters.is_empty());
+        assert!(!dig.format_markdown().contains("Notable Newsletters"));
     }
 }

@@ -670,7 +670,7 @@ impl IndexDb {
             .prepare(
                 "SELECT id, (subject || '\nFrom: ' || sender || '\n' || body_text) FROM messages
                  WHERE embedding IS NULL
-                   AND (connector != 'email' OR mail_category NOT IN ('promo', 'automated'))
+                   AND (connector != 'email' OR mail_category NOT IN ('promo', 'automated', 'newsletter'))
                  ORDER BY sent_at DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -1015,7 +1015,8 @@ impl IndexDb {
 
         let passes: &[Option<&str>] = if prioritize_non_promo {
             &[
-                Some(" AND NOT (m.connector = 'email' AND m.mail_category IN ('promo', 'automated'))"),
+                Some(" AND NOT (m.connector = 'email' AND m.mail_category IN ('promo', 'automated', 'newsletter'))"),
+                Some(" AND m.connector = 'email' AND m.mail_category = 'newsletter'"),
                 Some(" AND m.connector = 'email' AND m.mail_category IN ('promo', 'automated')"),
             ]
         } else {

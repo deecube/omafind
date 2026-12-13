@@ -129,6 +129,13 @@ fn is_generic_role_token(raw: &str) -> bool {
             | "bounce"
             | "bounces"
             | "feedback"
+            | "csat"
+            | "survey"
+            | "surveys"
+            | "nps"
+            | "estatement"
+            | "estatements"
+            | "demand"
             | "security"
             | "verify"
             | "verification"
@@ -189,10 +196,60 @@ fn is_generic_role_token(raw: &str) -> bool {
         return true;
     }
     compact.starts_with("noreply")
+        || compact.ends_with("noreply")
         || compact.starts_with("donotreply")
+        || compact.ends_with("donotreply")
         || compact.starts_with("mailerdaemon")
         || compact.starts_with("notifications")
         || compact.starts_with("newsletter")
+        || compact.starts_with("custcomm")
+        || compact.starts_with("customercomm")
+}
+
+/// Unwraps Apple Hide-My-Email (`<local>_at_<domain_parts>_<10alnum>_<8hex>@privaterelay.appleid.com`)
+/// and DuckDuckGo (`<local>_at_<domain>_<user>@duck.com`) relay addresses into their real underlying
+/// `local@domain` sender so classification and hygiene rules see the actual origin domain.
+pub fn unwrap_privacy_relay_email(email: &str) -> Option<String> {
+    let lower = email.trim().to_ascii_lowercase();
+    if let Some(local_all) = lower.strip_suffix("@privaterelay.appleid.com") {
+        let (orig_local, rest) = local_all.split_once("_at_")?;
+        if orig_local.is_empty() || rest.is_empty() {
+            return None;
+        }
+        let mut segs: Vec<&str> = rest.split('_').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 4 {
+            let last = segs[segs.len() - 1];
+            let prev = segs[segs.len() - 2];
+            let is_apple_tail = last.len() == 8
+                && last.bytes().all(|b| b.is_ascii_hexdigit())
+                && prev.len() == 10
+                && prev.bytes().all(|b| b.is_ascii_alphanumeric());
+            if is_apple_tail {
+                segs.truncate(segs.len() - 2);
+            }
+        } else if segs.len() >= 3 {
+            let last = segs[segs.len() - 1];
+            if (last.len() == 8 && last.bytes().all(|b| b.is_ascii_hexdigit()))
+                || (last.len() == 10
+                    && last.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && last.bytes().any(|b| b.is_ascii_digit()))
+            {
+                segs.pop();
+            }
+        }
+        if segs.len() >= 2 {
+            return Some(format!("{orig_local}@{}", segs.join(".")));
+        }
+    }
+    if let Some(local_all) = lower.strip_suffix("@duck.com") {
+        let (orig_local, rest) = local_all.split_once("_at_")?;
+        if let Some((dom, _user)) = rest.rsplit_once('_') {
+            if !orig_local.is_empty() && dom.contains('.') {
+                return Some(format!("{orig_local}@{dom}"));
+            }
+        }
+    }
+    None
 }
 
 fn is_relay_email(email: &str) -> bool {
