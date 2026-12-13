@@ -238,7 +238,7 @@ impl<'a> ToolExecCtx<'a> {
     pub fn snapshot_env(&self) -> ToolDispatchEnv {
         ToolDispatchEnv {
             original_query: self.original_query.clone(),
-            own_email: self.cfg.connectors.email.email_address.clone(),
+            own_email: self.cfg.connectors.own_emails_csv(),
             tavily_api_key: self.creds.tavily_api_key.clone(),
             web_search_max_results: self.cfg.ai.web_search_max_results,
             allow_private: self.allow_private,
@@ -273,11 +273,12 @@ impl<'a> ToolExecCtx<'a> {
                 }
             }
             self.messages.truncate(10);
+            let own_emails = self.cfg.connectors.own_emails_csv();
             self.memory.record_entities_with_self(
                 &[],
                 &outcome.messages,
                 None,
-                &self.cfg.connectors.email.email_address,
+                &own_emails,
             );
         }
         for c in &outcome.active_contacts {

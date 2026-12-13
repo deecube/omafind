@@ -1805,7 +1805,7 @@ impl IndexDb {
         let days = since_days.clamp(1, 365);
         let cap = limit_per_section.clamp(1, 15);
         let cutoff = now.saturating_sub((days as i64) * 86_400);
-        let user_email_l = user_email.trim().to_ascii_lowercase();
+        let own_emails = crate::config::parse_own_email_list(user_email);
 
         let stats = self.mail_triage_stats()?;
         let whatsapp_total: usize = self
@@ -1860,7 +1860,7 @@ impl IndexDb {
                 || await_threads.contains(&m.thread_id)
                 || is_sent_folder(&m.chat_or_folder)
                 || is_draft_folder(&m.chat_or_folder)
-                || (!user_email_l.is_empty() && sl.contains(&user_email_l))
+                || own_emails.iter().any(|u| sl.contains(u.as_str()))
             {
                 continue;
             }

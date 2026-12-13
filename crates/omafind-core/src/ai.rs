@@ -676,7 +676,7 @@ pub fn resolve_reply_target_grounded(
 ) -> ReplyTarget {
     let own_trimmed = own_email.map(str::trim).filter(|s| !s.is_empty());
     let is_own_addr = |addr: &str| -> bool {
-        own_trimmed.is_some_and(|own| addr.eq_ignore_ascii_case(own))
+        own_trimmed.is_some_and(|own| crate::config::email_matches_own_list(addr, own))
     };
 
     // 1. Explicit email address written directly in the user's prompt always takes precedence.

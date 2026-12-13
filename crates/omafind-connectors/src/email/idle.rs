@@ -70,8 +70,15 @@ pub async fn run_email_idle_listener(
     let idle_keepalive = Duration::from_secs(cfg.sync_interval_secs.clamp(120, 300));
     let fallback_secs = cfg.sync_interval_secs.max(60);
     let mut backoff_secs = 5u64;
-    let mut logged_idle_active = false;
+    let acct_label = if cfg.account_name.trim().is_empty() {
+        cfg.email_address.as_str()
+    } else {
+        cfg.account_name.as_str()
+    };
+    let sync_label = format!("Email sync ({acct_label})");
+    let push_label = format!("Email IDLE push ({acct_label})");
 
+    let mut logged_idle_active = false;
     loop {
         let creds = match vault.load_email_credentials(&cfg.account_name).await {
             Ok(Some(c)) => c,
@@ -120,7 +127,7 @@ pub async fn run_email_idle_listener(
             &db,
             &sync_lock,
             on_change.as_ref(),
-            "Email sync",
+            &sync_label,
         )
         .await
         {
@@ -164,7 +171,7 @@ pub async fn run_email_idle_listener(
                 }
             }
             if !logged_idle_active {
-                eprintln!("[omafind-d] Email IMAP IDLE push active on INBOX (RFC 2177 pub/sub).");
+                eprintln!("[omafind-d] Email ({acct_label}) IMAP IDLE push active on INBOX (RFC 2177 pub/sub).");
                 logged_idle_active = true;
             }
 
@@ -203,7 +210,7 @@ pub async fn run_email_idle_listener(
                         &db,
                         &sync_lock,
                         on_change.as_ref(),
-                        "Email IDLE push",
+                        &push_label,
                     )
                     .await
                     {

@@ -23,23 +23,75 @@ use tokio::net::UnixStream;
 const MAX_IPC_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) async fn sync_email_now(state: &DaemonState) -> Result<EmailSyncSummary, String> {
-    let _guard = state.email_sync_lock.lock().await;
-    let email_cfg = &state.config.connectors.email;
-    if !email_cfg.enabled {
+    let enabled: Vec<omafind_core::config::EmailConnectorConfig> = state
+        .config
+        .connectors
+        .enabled_email_accounts()
+        .into_iter()
+        .cloned()
+        .collect();
+    if enabled.is_empty() {
         return Err("Email connector is disabled in ~/.config/omafind/config.toml".into());
     }
-    let creds = state
-        .vault
-        .load_email_credentials(&email_cfg.account_name)
-        .await?
-        .ok_or_else(|| {
-            "No email credentials stored in Secret Service (run: omafind auth add-email)".to_string()
-        })?;
-    let summary = sync_email_account(email_cfg, &creds, &state.db).await?;
-    if summary.messages_upserted > 0 {
+    let started = std::time::Instant::now();
+    let mut folders_synced = 0usize;
+    let mut messages_upserted = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for email_cfg in &enabled {
+        let lock = state.email_sync_lock_for(&email_cfg.account_name);
+        let _guard = lock.lock().await;
+        let creds = match state
+            .vault
+            .load_email_credentials(&email_cfg.account_name)
+            .await
+        {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let msg = format!(
+                    "{}: no credentials stored in Secret Service (run: omafind auth add-email)",
+                    email_cfg.account_name
+                );
+                state
+                    .email_health_for(&email_cfg.account_name)
+                    .set_error(msg.clone());
+                errors.push(msg);
+                continue;
+            }
+            Err(e) => {
+                let msg = format!("{}: vault error: {e}", email_cfg.account_name);
+                state
+                    .email_health_for(&email_cfg.account_name)
+                    .set_error(msg.clone());
+                errors.push(msg);
+                continue;
+            }
+        };
+        match sync_email_account(email_cfg, &creds, &state.db).await {
+            Ok(s) => {
+                state.email_health_for(&email_cfg.account_name).set_ok();
+                folders_synced += s.folders_synced;
+                messages_upserted += s.messages_upserted;
+            }
+            Err(e) => {
+                let msg = format!("{}: {e}", email_cfg.account_name);
+                state
+                    .email_health_for(&email_cfg.account_name)
+                    .set_error(e);
+                errors.push(msg);
+            }
+        }
+    }
+    if messages_upserted > 0 {
         state.notify_update("email");
     }
-    Ok(summary)
+    if !errors.is_empty() && folders_synced == 0 {
+        return Err(errors.join("; "));
+    }
+    Ok(EmailSyncSummary {
+        folders_synced,
+        messages_upserted,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 pub(crate) async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
@@ -110,17 +162,16 @@ async fn dispatch_request(
                 .iter()
                 .map(|(p, s)| format!("{} ({})", p.display(), s.as_str()))
                 .collect();
-            let email_cfg = &state.config.connectors.email;
-            let email_address = (!email_cfg.email_address.trim().is_empty())
-                .then(|| email_cfg.email_address.clone());
+            let email_enabled = state.config.connectors.has_enabled_email();
+            let email_address = state.config.connectors.email_display_summary();
             let wa_enabled = state.config.connectors.whatsapp.enabled;
             Ok(DaemonResponse::Status {
                 pid: std::process::id(),
                 stats,
                 roots,
-                email_enabled: email_cfg.enabled,
+                email_enabled,
                 email_address,
-                email_error: email_cfg.enabled.then(|| state.email_health.error()).flatten(),
+                email_error: email_enabled.then(|| state.combined_email_error()).flatten(),
                 whatsapp_enabled: wa_enabled,
                 whatsapp_error: wa_enabled.then(|| state.whatsapp_health.error()).flatten(),
                 ollama,
@@ -1007,7 +1058,7 @@ async fn dispatch_request(
         }
         DaemonRequest::MailAwaitReply { since_days, limit } => {
             let st = Arc::clone(&state);
-            let user_email = state.config.connectors.email.email_address.clone();
+            let user_email = state.config.connectors.own_emails_csv();
             let items = tokio::task::spawn_blocking(move || {
                 st.db_reader
                     .lock()
@@ -1020,7 +1071,7 @@ async fn dispatch_request(
         }
         DaemonRequest::MailDigest { since_days, limit } => {
             let st = Arc::clone(&state);
-            let user_email = state.config.connectors.email.email_address.clone();
+            let user_email = state.config.connectors.own_emails_csv();
             let digest = tokio::task::spawn_blocking(move || {
                 st.db_reader
                     .lock()

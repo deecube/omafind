@@ -403,14 +403,13 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let email_addr = (!cfg.connectors.email.email_address.trim().is_empty())
-                .then(|| cfg.connectors.email.email_address.clone());
+            let email_addr = cfg.connectors.email_display_summary();
             (
                 false,
                 None,
                 stats,
                 roots,
-                cfg.connectors.email.enabled,
+                cfg.connectors.has_enabled_email(),
                 email_addr,
                 None,
                 cfg.connectors.whatsapp.enabled,

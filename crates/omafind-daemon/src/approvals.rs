@@ -170,16 +170,23 @@ pub(crate) async fn request_send_approval(
             return Err("WhatsApp session is not currently connected in omafind-d.".into());
         }
     } else {
-        if !state.config.connectors.email.enabled || !state.config.connectors.email.allow_send {
+        let send_cfg = state
+            .config
+            .connectors
+            .resolve_send_account(draft.reply_to_message_id.as_deref(), None)
+            .ok_or_else(|| "Email sending is not enabled in config.toml".to_string())?;
+        if !send_cfg.allow_send {
             return Err("Email sending is not enabled in config.toml".into());
         }
         state
             .vault
-            .load_email_credentials(&state.config.connectors.email.account_name)
+            .load_email_credentials(&send_cfg.account_name)
             .await?
             .ok_or_else(|| {
-                "No email credentials stored in Secret Service (run: omafind auth add-email)"
-                    .to_string()
+                format!(
+                    "No email credentials stored in Secret Service for '{}' (run: omafind auth add-email)",
+                    send_cfg.account_name
+                )
             })?;
     }
 
@@ -371,18 +378,29 @@ pub(crate) async fn resolve_draft(
         }
         msg_id
     } else {
-        // Enforce email connector & send policy consistently on every send path.
-        if !state.config.connectors.email.enabled || !state.config.connectors.email.allow_send {
+        // Enforce email connector & send policy consistently on every send path, routing replies
+        // back through the exact account (`primary`, `gmail`, ...) that received the original email.
+        let send_cfg = state
+            .config
+            .connectors
+            .resolve_send_account(draft.reply_to_message_id.as_deref(), None)
+            .ok_or_else(|| revert_on_err("Email sending is disabled in config.toml".into()))?;
+        if !send_cfg.allow_send {
             return Err(revert_on_err("Email sending is disabled in config.toml".into()));
         }
         let creds = state
             .vault
-            .load_email_credentials(&state.config.connectors.email.account_name)
+            .load_email_credentials(&send_cfg.account_name)
             .await
             .map_err(&revert_on_err)?
-            .ok_or_else(|| revert_on_err("No email credentials stored in Secret Service".to_string()))?;
+            .ok_or_else(|| {
+                revert_on_err(format!(
+                    "No email credentials stored in Secret Service for '{}'",
+                    send_cfg.account_name
+                ))
+            })?;
         let msg_id = send_draft_via_smtp(
-            &state.config.connectors.email,
+            send_cfg,
             &creds,
             &state.policy,
             state.config.indexer.max_file_size_mb,
@@ -400,9 +418,9 @@ pub(crate) async fn resolve_draft(
             .to_string();
         if !bare_wire_id.is_empty() {
             let db_arc = Arc::clone(&state.db);
-            let acct = state.config.connectors.email.account_name.clone();
-            let own_addr = state.config.connectors.email.email_address.clone();
-            let sens = state.config.connectors.email.sensitivity;
+            let acct = send_cfg.account_name.clone();
+            let own_addr = send_cfg.email_address.clone();
+            let sens = send_cfg.sensitivity;
             let reply_ref = draft.reply_to_message_id.clone();
             let subj = draft.subject.clone();
             let body = draft.body.clone();

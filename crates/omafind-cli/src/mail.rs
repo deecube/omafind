@@ -216,7 +216,7 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             {
                 Ok(DaemonResponse::MailAwaitReply { items }) => items,
                 _ => IndexDb::open(&db_path())?.mail_awaiting_reply(
-                    &cfg.connectors.email.email_address,
+                    &cfg.connectors.own_emails_csv(),
                     days,
                     limit,
                 )?,
@@ -300,7 +300,7 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             {
                 Ok(DaemonResponse::MailDigest(d)) => d,
                 _ => IndexDb::open(&db_path())?.mail_digest(
-                    &cfg.connectors.email.email_address,
+                    &cfg.connectors.own_emails_csv(),
                     days,
                     limit,
                 )?,

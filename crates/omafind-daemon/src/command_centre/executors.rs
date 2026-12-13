@@ -362,7 +362,7 @@ pub(super) async fn dispatch_command(
             );
         }
         RemoteCommand::Digest { since_days } => {
-            let user_email = state.config.connectors.email.email_address.clone();
+            let user_email = state.config.connectors.own_emails_csv();
             let text = match state.db_reader.lock() {
                 Ok(db) => match db.mail_digest(&user_email, since_days, 6) {
                     Ok(digest) => digest.format_markdown(),
@@ -1173,7 +1173,7 @@ async fn handle_run_request(
                 .and_then(|a| a.trim_end_matches('d').parse::<u32>().ok())
                 .unwrap_or(7)
                 .clamp(1, 90);
-            let user_email = state.config.connectors.email.email_address.clone();
+            let user_email = state.config.connectors.own_emails_csv();
             let text = match state.db_reader.lock() {
                 Ok(db) => match db.mail_digest(&user_email, days, 6) {
                     Ok(d) => d.format_markdown(),

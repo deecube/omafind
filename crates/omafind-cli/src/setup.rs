@@ -396,13 +396,15 @@ pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
 
     // 3. Email (IMAP + SMTP)
     println!("{}", bold(&cyan("3/5 · Email Connector (IMAP Sync + SMTP Draft Gate)")));
-    if cfg.connectors.email.enabled {
+    if cfg.connectors.has_enabled_email() {
         println!(
             "  {} Email active ({})",
             green("[ok]"),
-            cfg.connectors.email.email_address
+            cfg.connectors
+                .email_display_summary()
+                .unwrap_or_else(|| "configured".into())
         );
-        if interactive && prompt_yes_no("Reconfigure email credentials?", false) {
+        if interactive && prompt_yes_no("Add another or reconfigure an email account?", false) {
             crate::run_daemon_subcommand(&["auth", "add-email"])?;
             cfg = load_or_init_config()?;
         }

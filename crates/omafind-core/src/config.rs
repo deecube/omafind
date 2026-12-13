@@ -282,11 +282,336 @@ impl Default for WhatsAppConnectorConfig {
     }
 }
 
+/// Parses a comma- or semicolon-separated list of the user's own email addresses into
+/// lowercase trimmed tokens (deduplicated while preserving order).
+pub fn parse_own_email_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';']) {
+        let norm = part.trim().to_ascii_lowercase();
+        if !norm.is_empty() && !out.iter().any(|x| x == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Returns true if `addr` matches any address inside a comma/semicolon-separated `own_csv` list.
+pub fn email_matches_own_list(addr: &str, own_csv: &str) -> bool {
+    let target = addr.trim();
+    if target.is_empty() {
+        return false;
+    }
+    own_csv
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|own| target.eq_ignore_ascii_case(own))
+}
+
+/// Extracts `<account_name>` from canonical omafind email IDs formatted as `email:<account_name>:<rest>`.
+pub fn extract_email_account_from_message_id(message_id: &str) -> Option<&str> {
+    let rest = message_id.trim().strip_prefix("email:")?;
+    let (acct, _) = rest.split_once(':')?;
+    let acct = acct.trim();
+    (!acct.is_empty()).then_some(acct)
+}
+
+fn sanitize_account_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '.' || ch == ' ') && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectorsConfig {
+    /// Primary email account (kept under `[connectors.email]` for backwards compatibility).
     pub email: EmailConnectorConfig,
+    /// Additional email accounts configured under `[[connectors.email_accounts]]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub email_accounts: Vec<EmailConnectorConfig>,
     pub whatsapp: WhatsAppConnectorConfig,
+}
+
+impl ConnectorsConfig {
+    /// Returns all configured email accounts (primary `[connectors.email]` when configured,
+    /// followed by `[[connectors.email_accounts]]`), deduplicated by `account_name`.
+    pub fn all_email_accounts(&self) -> Vec<&EmailConnectorConfig> {
+        let mut out = Vec::new();
+        let primary_configured = self.email.enabled
+            || !self.email.email_address.trim().is_empty()
+            || !self.email.imap_host.trim().is_empty();
+        if primary_configured {
+            out.push(&self.email);
+        }
+        for acct in &self.email_accounts {
+            if !out
+                .iter()
+                .any(|existing| existing.account_name.eq_ignore_ascii_case(&acct.account_name))
+            {
+                out.push(acct);
+            }
+        }
+        out
+    }
+
+    /// Returns all enabled email accounts.
+    pub fn enabled_email_accounts(&self) -> Vec<&EmailConnectorConfig> {
+        self.all_email_accounts()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .collect()
+    }
+
+    /// True if at least one email account is enabled.
+    pub fn has_enabled_email(&self) -> bool {
+        self.email.enabled || self.email_accounts.iter().any(|a| a.enabled)
+    }
+
+    /// Returns all configured user email addresses across active/configured accounts
+    /// (deduplicated case-insensitively, primary first).
+    pub fn own_email_addresses(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for acct in self.all_email_accounts() {
+            let addr = acct.email_address.trim();
+            if !addr.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(addr)) {
+                out.push(addr.to_string());
+            }
+        }
+        out
+    }
+
+    /// Comma-separated list of all user email addresses for self-identity & reply checks.
+    pub fn own_emails_csv(&self) -> String {
+        self.own_email_addresses().join(", ")
+    }
+
+    /// Human-readable summary of enabled email addresses (e.g. `a@icloud.com, b@gmail.com`).
+    pub fn email_display_summary(&self) -> Option<String> {
+        let addrs: Vec<String> = self
+            .enabled_email_accounts()
+            .into_iter()
+            .map(|a| a.email_address.trim())
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .collect();
+        if addrs.is_empty() {
+            let fallback: Vec<String> = self.own_email_addresses();
+            (!fallback.is_empty()).then(|| fallback.join(", "))
+        } else {
+            Some(addrs.join(", "))
+        }
+    }
+
+    /// Finds an email account by `account_name` or `email_address` (case-insensitive).
+    pub fn find_email_account(&self, selector: &str) -> Option<&EmailConnectorConfig> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return None;
+        }
+        self.all_email_accounts().into_iter().find(|a| {
+            a.account_name.eq_ignore_ascii_case(sel) || a.email_address.eq_ignore_ascii_case(sel)
+        })
+    }
+
+    /// Resolves which enabled email account should send a draft:
+    /// 1. Explicit account selector (if provided)
+    /// 2. The account encoded in `reply_to_message_id` (`email:<account_name>:...`)
+    /// 3. First enabled account with `allow_send = true` (falling back to first enabled account).
+    pub fn resolve_send_account(
+        &self,
+        reply_to_message_id: Option<&str>,
+        explicit_account: Option<&str>,
+    ) -> Option<&EmailConnectorConfig> {
+        let enabled = self.enabled_email_accounts();
+        if enabled.is_empty() {
+            return None;
+        }
+        if let Some(sel) = explicit_account.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = enabled.iter().copied().find(|a| {
+                a.account_name.eq_ignore_ascii_case(sel)
+                    || a.email_address.eq_ignore_ascii_case(sel)
+            }) {
+                return Some(found);
+            }
+        }
+        if let Some(reply_acct) = reply_to_message_id.and_then(extract_email_account_from_message_id)
+        {
+            if let Some(found) = enabled
+                .iter()
+                .copied()
+                .find(|a| a.account_name.eq_ignore_ascii_case(reply_acct))
+            {
+                return Some(found);
+            }
+        }
+        enabled
+            .iter()
+            .copied()
+            .find(|a| a.allow_send)
+            .or_else(|| enabled.into_iter().next())
+    }
+
+    /// Derives a unique `account_name` slug for a new email account based on provider hint or email domain.
+    pub fn derive_unique_account_name(&self, provider_hint: &str, email_address: &str) -> String {
+        let mut base = sanitize_account_slug(provider_hint);
+        if base.is_empty() || base == "custom" {
+            let domain_part = email_address
+                .trim()
+                .split_once('@')
+                .map(|(_, d)| d.split('.').next().unwrap_or(d))
+                .unwrap_or("email");
+            base = sanitize_account_slug(domain_part);
+        }
+        if base.is_empty() || base == "primary" {
+            base = "email".into();
+        }
+        let existing: Vec<String> = self
+            .all_email_accounts()
+            .into_iter()
+            .map(|a| a.account_name.to_ascii_lowercase())
+            .collect();
+        if !existing.contains(&base) {
+            return base;
+        }
+        if let Some((local, _)) = email_address.trim().split_once('@') {
+            let local_slug = sanitize_account_slug(local);
+            if !local_slug.is_empty() {
+                let candidate = format!("{base}-{local_slug}");
+                if !existing.contains(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+        for n in 2..=99 {
+            let candidate = format!("{base}-{n}");
+            if !existing.contains(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}-extra")
+    }
+
+    /// Inserts or updates an email account while preserving existing accounts and their `account_name`s.
+    /// Returns the final `account_name` under which credentials should be stored.
+    pub fn upsert_email_account(
+        &mut self,
+        mut acct: EmailConnectorConfig,
+        provider_hint: &str,
+        explicit_account: Option<&str>,
+    ) -> String {
+        let explicit_slug = explicit_account
+            .map(sanitize_account_slug)
+            .filter(|s| !s.is_empty());
+
+        let primary_configured = self.email.enabled
+            || !self.email.email_address.trim().is_empty()
+            || !self.email.imap_host.trim().is_empty();
+
+        // 1. Match existing primary slot by explicit account_name or email address.
+        let matches_primary = primary_configured
+            && (explicit_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.email.account_name))
+                || (!acct.email_address.trim().is_empty()
+                    && self
+                        .email
+                        .email_address
+                        .eq_ignore_ascii_case(acct.email_address.trim())));
+        if matches_primary {
+            acct.account_name = self.email.account_name.clone();
+            self.email = acct;
+            return self.email.account_name.clone();
+        }
+
+        // 2. Match existing extra account slot by explicit account_name or email address.
+        if let Some(existing) = self.email_accounts.iter_mut().find(|e| {
+            explicit_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&e.account_name))
+                || (!acct.email_address.trim().is_empty()
+                    && e.email_address
+                        .eq_ignore_ascii_case(acct.email_address.trim()))
+        }) {
+            acct.account_name = existing.account_name.clone();
+            *existing = acct;
+            return existing.account_name.clone();
+        }
+
+        // 3. Brand-new setup with no accounts yet -> populate `[connectors.email]`.
+        if !primary_configured && self.email_accounts.is_empty() {
+            acct.account_name = explicit_slug.unwrap_or_else(|| "primary".into());
+            self.email = acct;
+            return self.email.account_name.clone();
+        }
+
+        // 4. Add as an additional account under `[[connectors.email_accounts]]`.
+        let final_name = explicit_slug.unwrap_or_else(|| {
+            self.derive_unique_account_name(provider_hint, &acct.email_address)
+        });
+        acct.account_name = final_name.clone();
+        self.email_accounts.push(acct);
+        final_name
+    }
+
+    /// Removes or disables a single email account selected by `account_name` or `email_address`.
+    /// When `selector` is `None`, succeeds only if exactly one account is configured.
+    pub fn remove_email_account(
+        &mut self,
+        selector: Option<&str>,
+    ) -> Result<EmailConnectorConfig, String> {
+        let configured: Vec<(String, String)> = self
+            .all_email_accounts()
+            .into_iter()
+            .map(|a| (a.account_name.clone(), a.email_address.clone()))
+            .collect();
+        if configured.is_empty() {
+            return Err("No email accounts are currently configured.".into());
+        }
+        let target = match selector.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sel) => sel.to_string(),
+            None if configured.len() == 1 => configured[0].0.clone(),
+            None => {
+                let list = configured
+                    .iter()
+                    .map(|(n, addr)| format!("{n} ({addr})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "Multiple email accounts are configured ({list}). Specify one: `omafind auth remove-email <account|email>`"
+                ));
+            }
+        };
+
+        if let Some(pos) = self.email_accounts.iter().position(|a| {
+            a.account_name.eq_ignore_ascii_case(&target)
+                || a.email_address.eq_ignore_ascii_case(&target)
+        }) {
+            return Ok(self.email_accounts.remove(pos));
+        }
+
+        if self.email.account_name.eq_ignore_ascii_case(&target)
+            || self.email.email_address.eq_ignore_ascii_case(&target)
+        {
+            let removed = self.email.clone();
+            self.email.enabled = false;
+            self.email.email_address.clear();
+            self.email.imap_host.clear();
+            self.email.smtp_host.clear();
+            return Ok(removed);
+        }
+
+        Err(format!("No configured email account matched '{target}'."))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -499,4 +824,86 @@ pub fn load_or_init_config() -> Result<OmafindConfig, String> {
     let cfg = OmafindConfig::default();
     let _ = save_config(&cfg);
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_account_upsert_routing_and_removal_preserve_primary() {
+        let mut connectors = ConnectorsConfig::default();
+
+        // 1. First account populates `[connectors.email]` as `primary`.
+        let mut icloud = EmailConnectorConfig::default();
+        icloud.apply_provider_preset("icloud");
+        icloud.enabled = true;
+        icloud.email_address = "alice@icloud.com".into();
+        let icloud_name = connectors.upsert_email_account(icloud, "icloud", None);
+        assert_eq!(icloud_name, "primary");
+        assert_eq!(connectors.enabled_email_accounts().len(), 1);
+
+        // 2. Adding Gmail appends under `email_accounts` as `gmail`, keeping iCloud intact.
+        let mut gmail = EmailConnectorConfig::default();
+        gmail.apply_provider_preset("gmail");
+        gmail.enabled = true;
+        gmail.email_address = "alice.work@gmail.com".into();
+        let gmail_name = connectors.upsert_email_account(gmail, "gmail", None);
+        assert_eq!(gmail_name, "gmail");
+        assert_eq!(connectors.enabled_email_accounts().len(), 2);
+        assert_eq!(
+            connectors.email_display_summary().as_deref(),
+            Some("alice@icloud.com, alice.work@gmail.com")
+        );
+
+        // 3. Re-adding Gmail updates in place without duplicating.
+        let mut gmail_updated = EmailConnectorConfig::default();
+        gmail_updated.apply_provider_preset("gmail");
+        gmail_updated.enabled = true;
+        gmail_updated.email_address = "ALICE.WORK@GMAIL.COM".into();
+        let updated_name = connectors.upsert_email_account(gmail_updated, "gmail", None);
+        assert_eq!(updated_name, "gmail");
+        assert_eq!(connectors.enabled_email_accounts().len(), 2);
+
+        // 4. Reply routing dispatches replies through the matching account.
+        let reply_gmail = connectors
+            .resolve_send_account(Some("email:gmail:<abc@mail.gmail.com>"), None)
+            .expect("gmail send account");
+        assert_eq!(reply_gmail.account_name, "gmail");
+        let reply_icloud = connectors
+            .resolve_send_account(Some("email:primary:<xyz@icloud.com>"), None)
+            .expect("icloud send account");
+        assert_eq!(reply_icloud.account_name, "primary");
+        let compose_default = connectors
+            .resolve_send_account(None, None)
+            .expect("default send account");
+        assert_eq!(compose_default.account_name, "primary");
+
+        // 5. Own-email matching recognizes both accounts.
+        let own_csv = connectors.own_emails_csv();
+        assert!(email_matches_own_list("alice@icloud.com", &own_csv));
+        assert!(email_matches_own_list("alice.work@gmail.com", &own_csv));
+        assert!(!email_matches_own_list("bob@example.com", &own_csv));
+
+        // 6. TOML round-trip preserves both accounts cleanly.
+        let cfg = OmafindConfig {
+            connectors: connectors.clone(),
+            ..Default::default()
+        };
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize toml");
+        let decoded: OmafindConfig = toml::from_str(&encoded).expect("deserialize toml");
+        assert_eq!(decoded.connectors.enabled_email_accounts().len(), 2);
+
+        // 7. Ambiguous remove errors; targeted remove deletes only Gmail and keeps iCloud.
+        assert!(connectors.remove_email_account(None).is_err());
+        let removed = connectors
+            .remove_email_account(Some("gmail"))
+            .expect("remove gmail");
+        assert_eq!(removed.account_name, "gmail");
+        assert_eq!(connectors.enabled_email_accounts().len(), 1);
+        assert_eq!(
+            connectors.enabled_email_accounts()[0].email_address,
+            "alice@icloud.com"
+        );
+    }
 }

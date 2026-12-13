@@ -1074,7 +1074,8 @@ impl IndexDb {
         let now = unix_secs();
         let days = since_days.max(1);
         let cutoff = now.saturating_sub((days as i64) * 86_400);
-        let user_email_l = user_email.trim().to_ascii_lowercase();
+        let own_emails = crate::config::parse_own_email_list(user_email);
+        let is_own_addr = |addr: &str| !addr.is_empty() && own_emails.iter().any(|u| u == addr);
 
         // 1. Build cross-channel reciprocity graph + verified reply index (Email Sent + Drafts + Inbound).
         let mut replied_addrs: HashSet<String> = HashSet::new();
@@ -1114,9 +1115,7 @@ impl IndexDb {
                 }
                 let s_id = parse_identity(&sender);
                 let is_user_msg = is_sent_folder(&folder)
-                    || (!user_email_l.is_empty()
-                        && s_id.email_addr == user_email_l
-                        && !is_draft_folder(&folder));
+                    || (is_own_addr(&s_id.email_addr) && !is_draft_folder(&folder));
                 if is_user_msg {
                     let mut parsed_recips = Vec::new();
                     let mut saw_any_recip = false;
@@ -1125,7 +1124,7 @@ impl IndexDb {
                             let rid = parse_identity(&rec);
                             if !rid.email_addr.is_empty() {
                                 saw_any_recip = true;
-                                if rid.email_addr != user_email_l {
+                                if !is_own_addr(&rid.email_addr) {
                                     let dom = super::mail_triage::email_domain_of(&rid.email_addr)
                                         .to_string();
                                     parsed_recips.push(rid.email_addr.clone());
@@ -1182,7 +1181,7 @@ impl IndexDb {
                     let cc_list = serde_json::from_str::<Vec<String>>(&raw_cc).unwrap_or_default();
                     for addr_raw in to_list.into_iter().chain(cc_list) {
                         let rid = parse_identity(&addr_raw);
-                        if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
+                        if !rid.email_addr.is_empty() && !is_own_addr(&rid.email_addr) {
                             let dom =
                                 super::mail_triage::email_domain_of(&rid.email_addr).to_string();
                             draft_recips.push(rid.email_addr.clone());
@@ -1253,7 +1252,7 @@ impl IndexDb {
                 continue;
             }
             let sender_id = parse_identity(&sender);
-            if !user_email_l.is_empty() && sender_id.email_addr == user_email_l {
+            if is_own_addr(&sender_id.email_addr) {
                 continue;
             }
             let dom = super::mail_triage::email_domain_of(&sender_id.email_addr);

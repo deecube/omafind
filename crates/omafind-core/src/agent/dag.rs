@@ -600,7 +600,7 @@ where
             });
 
             let orig_q = original_query.to_string();
-            let own_email = cfg.connectors.email.email_address.clone();
+            let own_email = cfg.connectors.own_emails_csv();
             let tavily_key = ai_creds.tavily_api_key.clone();
             let web_max = cfg.ai.web_search_max_results;
             let rec_snap = records.clone();

@@ -240,11 +240,11 @@ pub(crate) fn is_self_identity(raw: &str, own_email: &str) -> bool {
     }
     let own = own_email.trim();
     if !own.is_empty() {
-        if trimmed.eq_ignore_ascii_case(own) {
+        if crate::config::email_matches_own_list(trimmed, own) {
             return true;
         }
         if let Some(addr) = extract_email_address(trimmed) {
-            if addr.eq_ignore_ascii_case(own) {
+            if crate::config::email_matches_own_list(&addr, own) {
                 return true;
             }
         }

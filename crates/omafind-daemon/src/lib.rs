@@ -131,15 +131,16 @@ pub async fn run_daemon(
         Arc::new(move |kind| notify_state.notify_update(kind))
     };
 
-    let (email_tx, email_rx) = oneshot::channel::<()>();
-    let email_handle = state.config.connectors.email.enabled.then(|| {
-        let email_cfg = state.config.connectors.email.clone();
+    let mut email_listeners: Vec<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = Vec::new();
+    for acct in state.config.connectors.enabled_email_accounts() {
+        let (email_tx, email_rx) = oneshot::channel::<()>();
+        let email_cfg = acct.clone();
         let email_vault = state.vault.clone();
         let email_db = Arc::clone(&state.db);
-        let email_lock = Arc::clone(&state.email_sync_lock);
-        let email_health = state.email_health.clone();
+        let email_lock = state.email_sync_lock_for(&email_cfg.account_name);
+        let email_health = state.email_health_for(&email_cfg.account_name);
         let cb = make_cb(&state);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             run_email_idle_listener(
                 email_cfg,
                 email_vault,
@@ -150,8 +151,9 @@ pub async fn run_daemon(
                 Some(email_health),
             )
             .await;
-        })
-    });
+        });
+        email_listeners.push((email_tx, handle));
+    }
 
     let (emb_tx, emb_rx) = oneshot::channel::<()>();
     let emb_handle = embedder::spawn_background_embedder(Arc::clone(&state), emb_rx);
@@ -232,13 +234,17 @@ pub async fn run_daemon(
 
     state.command_centre.gate.kill_all_jobs();
     let _ = tokio::time::timeout(Duration::from_secs(5), state.agy_planner.shutdown()).await;
-    let _ = email_tx.send(());
+    let mut email_handles = Vec::with_capacity(email_listeners.len());
+    for (tx, handle) in email_listeners {
+        let _ = tx.send(());
+        email_handles.push(handle);
+    }
     let _ = emb_tx.send(());
     let _ = wa_tx.send(());
     let _ = watch_tx.send(());
     drop(fs_watcher);
 
-    if let Some(h) = email_handle {
+    for h in email_handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
     }
     if let Some(h) = emb_handle {

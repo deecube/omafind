@@ -446,7 +446,7 @@ where
                     hydrate_thread_into_hit(
                         &mut pinned_hit,
                         &thread,
-                        &cfg.connectors.email.email_address,
+                        &cfg.connectors.own_emails_csv(),
                     );
                     max_sens =
                         max_sens.max(Sensitivity::from_str_loose(&pinned_hit.sensitivity));
@@ -482,7 +482,7 @@ where
             })
             .await
             {
-                hydrate_thread_into_hit(m1, &thread, &cfg.connectors.email.email_address);
+                hydrate_thread_into_hit(m1, &thread, &cfg.connectors.own_emails_csv());
                 on_event(AgentEvent::ToolFinished {
                     id: tid,
                     summary: format!("{} msg hydrated", thread.len()),
@@ -544,7 +544,7 @@ where
             effective_query,
             &messages,
             cfg.connectors.whatsapp.can_send(),
-            Some(&cfg.connectors.email.email_address),
+            Some(&cfg.connectors.own_emails_csv()),
         ) {
             if index_1based > 1 {
                 if let Some(target_msg) = messages.get_mut(index_1based - 1) {
@@ -560,7 +560,7 @@ where
                         hydrate_thread_into_hit(
                             target_msg,
                             &thread,
-                            &cfg.connectors.email.email_address,
+                            &cfg.connectors.own_emails_csv(),
                         );
                     }
                 }
@@ -918,7 +918,7 @@ where
         &docs,
         &messages,
         None,
-        &cfg.connectors.email.email_address,
+        &cfg.connectors.own_emails_csv(),
     );
     memory.active_sensitivity = memory.active_sensitivity.max(max_sens);
     if memory.active_sensitivity == Sensitivity::PrivateLocal {
@@ -1340,7 +1340,7 @@ where
                             hydrate_thread_into_hit(
                                 m1,
                                 &thread,
-                                &cfg.connectors.email.email_address,
+                                &cfg.connectors.own_emails_csv(),
                             );
                         }
                     }
@@ -1366,7 +1366,7 @@ where
                     &docs,
                     &messages,
                     None,
-                    &cfg.connectors.email.email_address,
+                    &cfg.connectors.own_emails_csv(),
                 );
                 memory.active_sensitivity = Sensitivity::PrivateLocal;
                 memory.ever_touched_private = true;
@@ -1436,7 +1436,7 @@ where
                         &docs,
                         &messages,
                         None,
-                        &cfg.connectors.email.email_address,
+                        &cfg.connectors.own_emails_csv(),
                     );
                     memory.active_sensitivity = memory.active_sensitivity.max(max_sens);
                     if memory.active_sensitivity == Sensitivity::PrivateLocal {
@@ -1587,7 +1587,7 @@ where
         let verified_recipients = collect_verified_recipients(
             &effective_query,
             &messages,
-            Some(&cfg.connectors.email.email_address),
+            Some(&cfg.connectors.own_emails_csv()),
         );
         let pre_react_memory = memory.clone();
         let mut exec_ctx = ToolExecCtx {
@@ -1719,7 +1719,7 @@ where
             &effective_query,
             &messages,
             cfg.connectors.whatsapp.can_send(),
-            Some(&cfg.connectors.email.email_address),
+            Some(&cfg.connectors.own_emails_csv()),
         )
     } else {
         ReplyTarget::None
@@ -2016,7 +2016,7 @@ where
             let verified = collect_verified_recipients(
                 &effective_query,
                 &messages,
-                Some(&cfg.connectors.email.email_address),
+                Some(&cfg.connectors.own_emails_csv()),
             );
             suggested
                 .to

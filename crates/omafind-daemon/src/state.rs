@@ -38,12 +38,12 @@ pub struct DaemonState {
     pub vault: SecretVault,
     pub ollama: OllamaClient,
     pub wa_sender: WaSender,
-    pub email_health: ConnectorHealthSlot,
+    pub email_healths: Mutex<HashMap<String, ConnectorHealthSlot>>,
     pub whatsapp_health: ConnectorHealthSlot,
     pub agy_planner: AgyPlannerWorker,
     pub command_centre: CommandCentre,
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
-    pub(crate) email_sync_lock: Arc<AsyncMutex<()>>,
+    pub(crate) email_sync_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub(crate) embedding_busy: AtomicBool,
     pub(crate) embed_warming: Arc<AtomicBool>,
     query_embed_cache: Mutex<VecDeque<(String, Vec<f32>)>>,
@@ -107,12 +107,12 @@ impl DaemonState {
             vault,
             ollama,
             wa_sender: WaSender::new(),
-            email_health: ConnectorHealthSlot::new(),
+            email_healths: Mutex::new(HashMap::new()),
             whatsapp_health: ConnectorHealthSlot::new(),
             agy_planner: AgyPlannerWorker::new(),
             command_centre: CommandCentre::new(),
             pending_approvals: Mutex::new(HashMap::new()),
-            email_sync_lock: Arc::new(AsyncMutex::new(())),
+            email_sync_locks: Mutex::new(HashMap::new()),
             embedding_busy: AtomicBool::new(false),
             embed_warming: Arc::new(AtomicBool::new(false)),
             query_embed_cache: Mutex::new(VecDeque::with_capacity(QUERY_EMBED_CACHE_CAP)),
@@ -129,6 +129,43 @@ impl DaemonState {
             update_seq: AtomicU64::new(1),
             update_tx,
         })
+    }
+
+    pub fn email_sync_lock_for(&self, account_name: &str) -> Arc<AsyncMutex<()>> {
+        let key = account_name.trim().to_ascii_lowercase();
+        let mut guard = self.email_sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    pub fn email_health_for(&self, account_name: &str) -> ConnectorHealthSlot {
+        let key = account_name.trim().to_ascii_lowercase();
+        let mut guard = self.email_healths.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key).or_default().clone()
+    }
+
+    pub fn combined_email_error(&self) -> Option<String> {
+        let enabled = self.config.connectors.enabled_email_accounts();
+        if enabled.is_empty() {
+            return None;
+        }
+        let multi = enabled.len() > 1;
+        let guard = self.email_healths.lock().ok()?;
+        let mut errs = Vec::new();
+        for acct in enabled {
+            let key = acct.account_name.trim().to_ascii_lowercase();
+            if let Some(err) = guard.get(&key).and_then(ConnectorHealthSlot::error) {
+                if multi {
+                    errs.push(format!("{}: {err}", acct.account_name));
+                } else {
+                    errs.push(err);
+                }
+            }
+        }
+        (!errs.is_empty()).then(|| errs.join("; "))
     }
 
     /// Returns the cached in-memory `EntityIndex` in `<50ns` when fresh, or lazily rebuilds it

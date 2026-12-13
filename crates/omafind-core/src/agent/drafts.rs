@@ -41,7 +41,9 @@ pub(crate) fn collect_verified_recipients(
     for m in messages {
         if m.connector == "email" {
             if let Some(addr) = extract_email_address(&m.sender) {
-                if own_trimmed.is_some_and(|own| own.eq_ignore_ascii_case(&addr)) {
+                if own_trimmed
+                    .is_some_and(|own| crate::config::email_matches_own_list(&addr, own))
+                {
                     continue;
                 }
                 if !out.iter().any(|x| x.eq_ignore_ascii_case(&addr)) {
@@ -135,7 +137,7 @@ pub(crate) async fn generate_grounded_email_draft(
     target_index: Option<usize>,
     scoped_history: &[(String, String)],
 ) -> Result<GroundedDraftResponse, String> {
-    let own_email = cfg.connectors.email.email_address.trim();
+    let own_email = cfg.connectors.own_emails_csv();
     let user_identity = if own_email.is_empty() {
         "the user".to_string()
     } else {

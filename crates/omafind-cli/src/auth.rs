@@ -45,8 +45,11 @@ pub enum AuthSubcommand {
     },
     /// Show configured connectors, AI providers, and whether secrets/sessions exist
     Status,
-    /// Disable email connector and remove saved credentials from Secret Service
-    RemoveEmail,
+    /// Disable an email account and remove its saved credentials from Secret Service
+    RemoveEmail {
+        /// Account label or email address (required when multiple accounts are configured)
+        account: Option<String>,
+    },
     /// Disable WhatsApp connector and remove local linked session database
     RemoveWhatsapp,
     /// Remove stored Cloud AI & Tavily API keys from Secret Service
@@ -133,7 +136,7 @@ pub async fn run_auth_command(sub: AuthSubcommand) -> Result<(), String> {
             base_url,
         } => add_ai(provider, model, base_url).await,
         AuthSubcommand::Status => show_auth_status().await,
-        AuthSubcommand::RemoveEmail => remove_email().await,
+        AuthSubcommand::RemoveEmail { account } => remove_email(account).await,
         AuthSubcommand::RemoveWhatsapp => remove_whatsapp(),
         AuthSubcommand::RemoveAi => remove_ai().await,
     }
@@ -201,41 +204,48 @@ pub async fn add_ai(
 
 async fn show_auth_status() -> Result<(), String> {
     let cfg = load_or_init_config()?;
-    let ec = &cfg.connectors.email;
+    let email_accounts = cfg.connectors.all_email_accounts();
     let wc = &cfg.connectors.whatsapp;
     let vault = SecretVault::Keyring;
-    let has_email_creds = vault
-        .load_email_credentials(&ec.account_name)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
     let ai_creds = vault.load_ai_credentials().await;
 
-    println!("Email connector:");
-    println!("  enabled:     {}", ec.enabled);
-    println!(
-        "  address:     {}",
-        if ec.email_address.is_empty() {
-            "(unset)"
-        } else {
-            &ec.email_address
+    if email_accounts.is_empty() {
+        println!("Email connectors: (none configured)");
+    } else {
+        println!("Email connectors ({}):", email_accounts.len());
+        for ec in email_accounts {
+            let has_email_creds = vault
+                .load_email_credentials(&ec.account_name)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            println!("  [{}]", ec.account_name);
+            println!("    enabled:     {}", ec.enabled);
+            println!(
+                "    address:     {}",
+                if ec.email_address.is_empty() {
+                    "(unset)"
+                } else {
+                    &ec.email_address
+                }
+            );
+            println!("    IMAP:        {}:{}", ec.imap_host, ec.imap_port);
+            println!(
+                "    SMTP:        {}:{} ({:?})",
+                ec.smtp_host, ec.smtp_port, ec.smtp_security
+            );
+            println!("    sensitivity: {}", ec.sensitivity.as_str());
+            println!(
+                "    keyring:     {}",
+                if has_email_creds {
+                    "stored in Secret Service"
+                } else {
+                    "missing"
+                }
+            );
         }
-    );
-    println!("  IMAP:        {}:{}", ec.imap_host, ec.imap_port);
-    println!(
-        "  SMTP:        {}:{} ({:?})",
-        ec.smtp_host, ec.smtp_port, ec.smtp_security
-    );
-    println!("  sensitivity: {}", ec.sensitivity.as_str());
-    println!(
-        "  keyring:     {}",
-        if has_email_creds {
-            "stored in Secret Service"
-        } else {
-            "missing"
-        }
-    );
+    }
 
     println!("WhatsApp connector:");
     println!("  enabled:     {}", wc.enabled);
@@ -272,16 +282,17 @@ async fn show_auth_status() -> Result<(), String> {
     Ok(())
 }
 
-async fn remove_email() -> Result<(), String> {
+async fn remove_email(account: Option<String>) -> Result<(), String> {
     let mut cfg = load_or_init_config()?;
-    let acct = cfg.connectors.email.account_name.clone();
-    cfg.connectors.email.enabled = false;
-    cfg.connectors.email.email_address.clear();
+    let removed_acct = cfg.connectors.remove_email_account(account.as_deref())?;
     save_config(&cfg)?;
     let removed = SecretVault::Keyring
-        .delete_account_secrets("email", &acct)
+        .delete_account_secrets("email", &removed_acct.account_name)
         .await?;
-    println!("[omafind] Disabled email connector and deleted {removed} keyring item(s).");
+    println!(
+        "[omafind] Removed email account '{}' ({}) and deleted {removed} keyring item(s).",
+        removed_acct.account_name, removed_acct.email_address
+    );
     try_restart_daemon();
     Ok(())
 }

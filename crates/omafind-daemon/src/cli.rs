@@ -101,6 +101,9 @@ enum ConnectorAuthSub {
     AddEmail {
         #[arg(long, value_enum)]
         provider: Option<EmailProviderArg>,
+        /// Optional short account label (e.g. `gmail`, `work`). Auto-derived if omitted.
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long)]
         email: Option<String>,
         #[arg(long)]
@@ -245,6 +248,7 @@ fn parse_provider_input(raw: &str) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 async fn handle_add_email(
     provider: Option<EmailProviderArg>,
+    account: Option<String>,
     email: Option<String>,
     username: Option<String>,
     imap_host: Option<String>,
@@ -256,7 +260,7 @@ async fn handle_add_email(
     sensitivity: Sensitivity,
 ) -> Result<(), String> {
     let mut cfg = load_or_init_config()?;
-    let mut email_cfg: EmailConnectorConfig = cfg.connectors.email.clone();
+    let mut email_cfg = EmailConnectorConfig::default();
     let preset: &'static str = match provider {
         Some(p) => p.as_preset(),
         None if imap_host.is_some() => "custom",
@@ -274,10 +278,7 @@ async fn handle_add_email(
 
     let email_address = match email {
         Some(v) => v,
-        None => prompt_line(
-            "Email address",
-            (!email_cfg.email_address.is_empty()).then_some(&email_cfg.email_address),
-        )?,
+        None => prompt_line("Email address", None)?,
     };
     if email_address.trim().is_empty() {
         return Err("Email address is required".into());
@@ -314,7 +315,7 @@ async fn handle_add_email(
     email_cfg.sensitivity = sensitivity;
     email_cfg.enabled = true;
 
-    let password = if password_stdin {
+    let raw_password = if password_stdin {
         let mut buf = String::new();
         io::stdin()
             .lock()
@@ -328,7 +329,7 @@ async fn handle_add_email(
     } else {
         match preset {
             "gmail" => println!(
-                "  Hint: Gmail requires 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords)."
+                "  Hint: Gmail requires 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords). Spaces are stripped automatically."
             ),
             "icloud" => println!(
                 "  Hint: iCloud requires an App-Specific Password from account.apple.com."
@@ -340,6 +341,20 @@ async fn handle_add_email(
         }
         prompt_secret("IMAP/SMTP password or app password (hidden)")?
     };
+
+    // Google displays App Passwords grouped in 4s (`abcd efgh ijkl mnop`); strip whitespace cleanly.
+    let password = if preset == "gmail" || email_cfg.imap_host.eq_ignore_ascii_case("imap.gmail.com")
+    {
+        raw_password
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect()
+    } else {
+        raw_password
+    };
+    if password.is_empty() {
+        return Err("Password cannot be empty".into());
+    }
 
     if email_cfg.smtp_username.trim().is_empty() {
         email_cfg.smtp_username = email_cfg.email_address.clone();
@@ -384,12 +399,18 @@ async fn handle_add_email(
         folders.join(", ")
     );
 
+    let saved_addr = email_cfg.email_address.clone();
+    let final_account = cfg
+        .connectors
+        .upsert_email_account(email_cfg, preset, account.as_deref());
     SecretVault::Keyring
-        .store_email_credentials(&email_cfg.account_name, &creds)
+        .store_email_credentials(&final_account, &creds)
         .await?;
-    cfg.connectors.email = email_cfg;
     save_config(&cfg)?;
-    println!("[omafind] Saved credentials in Secret Service and ~/.config/omafind/config.toml.");
+    let total_enabled = cfg.connectors.enabled_email_accounts().len();
+    println!(
+        "[omafind] Saved '{final_account}' ({saved_addr}) in Secret Service and ~/.config/omafind/config.toml ({total_enabled} email account(s) active)."
+    );
     try_restart_daemon();
     Ok(())
 }
@@ -458,19 +479,51 @@ async fn run_cli_async() -> i32 {
                 Ok(omafind_core::ipc::DaemonResponse::Error { message }) => return Err(message),
                 _ => {
                     let cfg = load_or_init_config()?;
-                    if !cfg.connectors.email.enabled {
+                    let enabled = cfg.connectors.enabled_email_accounts();
+                    if enabled.is_empty() {
                         return Err(
                             "Email connector is disabled (run: omafind auth add-email)".into()
                         );
                     }
-                    let creds = SecretVault::Keyring
-                        .load_email_credentials(&cfg.connectors.email.account_name)
-                        .await?
-                        .ok_or_else(|| {
-                            "No email credentials stored in Secret Service".to_string()
-                        })?;
                     let db = Mutex::new(IndexDb::open(&db_path())?);
-                    sync_email_account(&cfg.connectors.email, &creds, &db).await?
+                    let started = std::time::Instant::now();
+                    let mut folders_synced = 0usize;
+                    let mut messages_upserted = 0usize;
+                    let mut errors = Vec::new();
+                    for acct in enabled {
+                        let creds = match SecretVault::Keyring
+                            .load_email_credentials(&acct.account_name)
+                            .await
+                        {
+                            Ok(Some(c)) => c,
+                            Ok(None) => {
+                                errors.push(format!(
+                                    "{}: no email credentials stored in Secret Service",
+                                    acct.account_name
+                                ));
+                                continue;
+                            }
+                            Err(e) => {
+                                errors.push(format!("{}: {e}", acct.account_name));
+                                continue;
+                            }
+                        };
+                        match sync_email_account(acct, &creds, &db).await {
+                            Ok(s) => {
+                                folders_synced += s.folders_synced;
+                                messages_upserted += s.messages_upserted;
+                            }
+                            Err(e) => errors.push(format!("{}: {e}", acct.account_name)),
+                        }
+                    }
+                    if !errors.is_empty() && folders_synced == 0 {
+                        return Err(errors.join("; "));
+                    }
+                    omafind_core::ipc::EmailSyncSummary {
+                        folders_synced,
+                        messages_upserted,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }
                 }
             };
             if json {
@@ -490,6 +543,7 @@ async fn run_cli_async() -> i32 {
         Some(DaemonCommands::Auth { sub }) => match sub {
             ConnectorAuthSub::AddEmail {
                 provider,
+                account,
                 email,
                 username,
                 imap_host,
@@ -502,6 +556,7 @@ async fn run_cli_async() -> i32 {
             } => {
                 handle_add_email(
                     provider,
+                    account,
                     email,
                     username,
                     imap_host,

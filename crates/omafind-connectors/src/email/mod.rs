@@ -22,4 +22,5 @@ pub fn is_archive_folder(name: &str) -> bool {
         || lower == "archives"
         || lower.ends_with("/archive")
         || lower == "[gmail]/all mail"
+        || lower == "[google mail]/all mail"
 }
