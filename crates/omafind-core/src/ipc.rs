@@ -1,9 +1,10 @@
 //! Unix-socket NDJSON IPC protocol DTOs, same-UID peer authentication, and client transport.
 
 use crate::db::{
-    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAffinityRecord,
-    MailAwaitReplyItem, MailCursor, MailDigest, MailPageResult, MailPruneResult, MailSenderStat,
-    MailTriageStats, MailUndoResult, MessageHit, MessageRecord, RemoteAuditRecord,
+    ArtifactHit, ContactDossier, ContactSummary, DbCompactionStats, DocumentHit, DraftRecord,
+    IndexStats, MailAffinityRecord, MailAwaitReplyItem, MailCursor, MailDigest, MailPageResult,
+    MailPruneResult, MailSenderStat, MailTriageStats, MailUndoResult, MessageHit, MessageRecord,
+    RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -22,6 +23,10 @@ const MAX_IPC_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn default_email_connector() -> String {
     "email".into()
+}
+
+fn default_dossier_limit() -> usize {
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +102,19 @@ pub enum DaemonRequest {
     ListContacts {
         query: String,
         limit: usize,
+    },
+    /// Unified cross-channel Contact Dossier (inbound+outbound Gmail/iCloud/WA, awaiting replies, related docs).
+    ContactDossier {
+        raw_senders: Vec<String>,
+        emails: Vec<String>,
+        display_name: String,
+        #[serde(default = "default_dossier_limit")]
+        limit: usize,
+    },
+    /// Optimizes FTS5 segments, refreshes contact graph, checkpoints WAL, and reclaims free SQLCipher pages.
+    CompactDb {
+        #[serde(default)]
+        full_vacuum: bool,
     },
     GetThread {
         thread_id: String,
@@ -405,6 +423,8 @@ pub enum DaemonResponse {
     ContactsList {
         contacts: Vec<ContactSummary>,
     },
+    ContactDossier(ContactDossier),
+    DbCompacted(DbCompactionStats),
     ThreadMessages {
         messages: Vec<MessageRecord>,
         #[serde(default)]

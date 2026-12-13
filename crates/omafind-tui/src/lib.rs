@@ -1240,9 +1240,10 @@ fn apply_worker_event(
             }
             input::maybe_load_selected_contact_messages(app, tx);
         }
-        WorkerEvent::ContactRecentMessages { key, hits } => {
+        WorkerEvent::ContactRecentMessages { key, hits, dossier } => {
             if app.contacts_recent_key.as_deref() == Some(key.as_str()) {
                 app.contacts_recent_messages = hits;
+                app.contacts_dossier = dossier;
                 app.contacts_recent_loading = false;
             }
         }

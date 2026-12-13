@@ -170,6 +170,7 @@ pub enum WorkerEvent {
     ContactRecentMessages {
         key: String,
         hits: Vec<MessageHit>,
+        dossier: Option<omafind_core::db::ContactDossier>,
     },
     ProtocolsLoaded {
         protocols: Vec<ProtocolSpec>,
@@ -1153,24 +1154,42 @@ pub fn spawn_load_contacts(tx: mpsc::UnboundedSender<WorkerEvent>) -> tokio::tas
 pub fn spawn_load_contact_messages(
     tx: mpsc::UnboundedSender<WorkerEvent>,
     key: String,
+    raw_senders: Vec<String>,
+    emails: Vec<String>,
+    display_name: String,
     lookup_token: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let hits = match ipc_call_resilient(&DaemonRequest::SearchMessages {
-            query: String::new(),
-            connector: None,
-            sender: Some(lookup_token),
-            since_ts: None,
-            archived: None,
-            allow_private: true,
-            limit: 8,
+        let dossier = match ipc_call_resilient(&DaemonRequest::ContactDossier {
+            raw_senders,
+            emails,
+            display_name,
+            limit: 10,
         })
         .await
         {
-            Ok(DaemonResponse::MessageResults { hits }) => hits,
-            _ => Vec::new(),
+            Ok(DaemonResponse::ContactDossier(d)) => Some(d),
+            _ => None,
         };
-        let _ = tx.send(WorkerEvent::ContactRecentMessages { key, hits });
+        let hits = if let Some(ref d) = dossier {
+            d.recent_messages.clone()
+        } else {
+            match ipc_call_resilient(&DaemonRequest::SearchMessages {
+                query: String::new(),
+                connector: None,
+                sender: Some(lookup_token),
+                since_ts: None,
+                archived: None,
+                allow_private: true,
+                limit: 8,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MessageResults { hits }) => hits,
+                _ => Vec::new(),
+            }
+        };
+        let _ = tx.send(WorkerEvent::ContactRecentMessages { key, hits, dossier });
     })
 }
 

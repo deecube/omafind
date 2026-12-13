@@ -35,6 +35,10 @@ pub struct OllamaConfig {
     pub enabled: bool,
     pub url: String,
     pub chat_model: String,
+    /// Optional larger local Ollama model for `/deep` / `Ctrl+R` / complex multi-source synthesis
+    /// (e.g. `qwen3.5:4b` or `qwen2.5:7b`). Falls back cleanly to `chat_model` if unset or missing.
+    #[serde(default)]
+    pub deep_chat_model: Option<String>,
     pub embed_model: String,
     pub fail_closed_on_private: bool,
     /// Enable reasoning chains on thinking-capable Ollama models (e.g. `qwen3:*`, `qwen3.5:*`).
@@ -49,10 +53,45 @@ impl Default for OllamaConfig {
             enabled: true,
             url: "http://127.0.0.1:11434".to_string(),
             chat_model: "qwen2.5:3b".to_string(),
+            deep_chat_model: None,
             embed_model: "nomic-embed-text".to_string(),
             fail_closed_on_private: true,
             thinking: false,
         }
+    }
+}
+
+impl OllamaConfig {
+    /// Selects `deep_chat_model` for deep/multi-source synthesis when configured and installed,
+    /// otherwise falls back cleanly to `chat_model`.
+    pub fn synth_model_for(&self, use_deep: bool, available_models: &[String]) -> &str {
+        if use_deep {
+            if let Some(deep) = self
+                .deep_chat_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let present = available_models.iter().any(|m| {
+                    m.eq_ignore_ascii_case(deep)
+                        || m.strip_suffix(":latest")
+                            .is_some_and(|base| base.eq_ignore_ascii_case(deep))
+                });
+                if present {
+                    return deep;
+                }
+            }
+        }
+        self.chat_model.as_str()
+    }
+
+    /// Returns `true` for compact local models (`<= 3B` parameters) that benefit from tighter
+    /// global prompt budgets on CPU-bound laptops.
+    pub fn is_small_model(model: &str) -> bool {
+        let low = model.trim().to_ascii_lowercase();
+        [":0.5b", ":1b", ":1.5b", ":1.7b", ":2b", ":2.7b", ":3b", "-2b", "-3b", "tiny", "mini"]
+            .iter()
+            .any(|tag| low.contains(tag))
     }
 }
 

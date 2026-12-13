@@ -95,6 +95,32 @@ pub struct IndexStats {
     pub db_size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DbCompactionStats {
+    pub size_before_bytes: u64,
+    pub size_after_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub freelist_before: usize,
+    pub freelist_after: usize,
+    pub auto_vacuum_mode: i64,
+    pub full_vacuum: bool,
+    pub contacts_rebuilt: usize,
+    pub fts_optimized: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContactDossier {
+    #[serde(default)]
+    pub accounts: Vec<String>,
+    #[serde(default)]
+    pub awaiting_reply: Vec<MailAwaitReplyItem>,
+    #[serde(default)]
+    pub recent_messages: Vec<MessageHit>,
+    #[serde(default)]
+    pub related_docs: Vec<DocumentHit>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageInput {
     pub id: String,
@@ -252,6 +278,82 @@ impl IndexDb {
         self.vec_cache.docs(&self.conn)?;
         self.vec_cache.msgs(&self.conn)?;
         self.mail_triage_stats().map(|_| ())
+    }
+
+    /// Optimizes FTS5 segments, refreshes `contact_identities`, checkpoints the WAL, and reclaims
+    /// free SQLCipher pages (`VACUUM` when `full_vacuum == true`, otherwise bounded online
+    /// `PRAGMA incremental_vacuum` when incremental mode is enabled).
+    pub fn compact_database(
+        &mut self,
+        db_file: Option<&Path>,
+        full_vacuum: bool,
+    ) -> Result<DbCompactionStats, String> {
+        let t0 = std::time::Instant::now();
+        let file_len = |p: Option<&Path>| -> u64 {
+            p.and_then(|path| std::fs::metadata(path).ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        let freelist = |conn: &Connection| -> usize {
+            conn.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                .max(0) as usize
+        };
+
+        let size_before_bytes = file_len(db_file);
+        let freelist_before = freelist(&self.conn);
+
+        let fts_msg_ok = self
+            .conn
+            .execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')", [])
+            .is_ok();
+        let fts_chunk_ok = self
+            .conn
+            .execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')", [])
+            .is_ok();
+        let fts_optimized = fts_msg_ok && fts_chunk_ok;
+
+        let contacts_rebuilt = self.rebuild_contact_identities().unwrap_or(0);
+
+        let mut auto_vacuum_mode: i64 = self
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        if full_vacuum {
+            if auto_vacuum_mode != 2 {
+                self.conn
+                    .execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+                    .map_err(|e| format!("Failed enabling incremental auto_vacuum: {e}"))?;
+            }
+            self.conn
+                .execute_batch("VACUUM;")
+                .map_err(|e| format!("SQLCipher VACUUM failed: {e}"))?;
+            auto_vacuum_mode = self
+                .conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap_or(auto_vacuum_mode);
+        } else if auto_vacuum_mode == 2 {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(4096);");
+        }
+
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let freelist_after = freelist(&self.conn);
+        let size_after_bytes = file_len(db_file);
+        let reclaimed_bytes = size_before_bytes.saturating_sub(size_after_bytes);
+
+        Ok(DbCompactionStats {
+            size_before_bytes,
+            size_after_bytes,
+            reclaimed_bytes,
+            freelist_before,
+            freelist_after,
+            auto_vacuum_mode,
+            full_vacuum,
+            contacts_rebuilt,
+            fts_optimized,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        })
     }
 
     pub fn stats(&self, db_file: Option<&Path>) -> Result<IndexStats, String> {

@@ -10,7 +10,9 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-const BG_BATCH_LIMIT: usize = 2;
+const BG_MSG_BATCH_LIMIT: usize = 4;
+const BG_DOC_BATCH_LIMIT: usize = 4;
+const BG_ARTIFACT_BATCH_LIMIT: usize = 4;
 const BG_TEXT_MAX_CHARS: usize = 700;
 
 pub(crate) async fn ollama_health(state: &DaemonState) -> OllamaHealth {
@@ -126,6 +128,7 @@ pub(crate) async fn embed_query_if_ready_with_timeout(
 
 async fn embed_pending_batch<Id, FList, FSave>(
     state: &DaemonState,
+    batch_limit: usize,
     list_fn: FList,
     save_fn: FSave,
 ) -> bool
@@ -139,7 +142,7 @@ where
         let Ok(db) = reader_arc.lock() else {
             return Vec::new();
         };
-        list_fn(&db, BG_BATCH_LIMIT).unwrap_or_default()
+        list_fn(&db, batch_limit).unwrap_or_default()
     })
     .await
     .unwrap_or_default();
@@ -182,7 +185,7 @@ where
 
 async fn run_background_embeddings(state: &DaemonState) -> bool {
     // Yield CPU & Ollama completely during active interactive search/AI sessions.
-    if !state.is_interactive_quiet(60) {
+    if !state.is_interactive_quiet(20) {
         return false;
     }
 
@@ -191,40 +194,55 @@ async fn run_background_embeddings(state: &DaemonState) -> bool {
         return false;
     }
 
-    // Yield CPU completely while the interactive chat model is loaded in Ollama so
-    // background embedding never starves live chat inference on CPU-only laptops.
-    if state
+    // If a heavy optional `deep_chat_model` is resident in Ollama, yield to avoid RAM pressure.
+    // Compact default `chat_model` (e.g. qwen3.5:2b) + `nomic-embed-text` (~274 MB) coexist safely
+    // once interactive activity has been quiet for >= 20s.
+    if let Some(deep) = state
+        .config
         .ollama
-        .is_model_loaded(&state.config.ollama.chat_model)
-        .await
+        .deep_chat_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        return false;
+        if state.ollama.is_model_loaded(deep).await {
+            return false;
+        }
     }
 
     state.embedding_busy.store(true, Ordering::SeqCst);
     let _busy_guard = BusyFlagGuard(&state.embedding_busy);
 
-    // Embed one small batch per cycle (documents -> messages -> artifacts) in a single transaction.
-    if embed_pending_batch(
+    // Priority-interleaved embedding: NEVER starve high-signal personal/receipt mail & WhatsApp
+    // behind a large document-chunk backlog. Run one small message batch AND one recent doc-chunk
+    // batch per idle cycle (re-checking interactive quietness in between), then artifacts.
+    let did_msgs = embed_pending_batch(
         state,
-        |db, lim| db.list_chunks_missing_embeddings(lim),
-        |db, items| db.set_chunk_embeddings_batch(items),
-    )
-    .await
-    {
-        return true;
-    }
-    if embed_pending_batch(
-        state,
+        BG_MSG_BATCH_LIMIT,
         |db, lim| db.list_messages_missing_embeddings(lim),
         |db, items| db.set_message_embeddings_batch(items),
     )
-    .await
-    {
+    .await;
+
+    let did_docs = if state.is_interactive_quiet(20) {
+        embed_pending_batch(
+            state,
+            BG_DOC_BATCH_LIMIT,
+            |db, lim| db.list_chunks_missing_embeddings(lim),
+            |db, items| db.set_chunk_embeddings_batch(items),
+        )
+        .await
+    } else {
+        false
+    };
+
+    if did_msgs || did_docs {
         return true;
     }
+
     embed_pending_batch(
         state,
+        BG_ARTIFACT_BATCH_LIMIT,
         |db, lim| db.list_artifacts_missing_embeddings(lim),
         |db, items| db.set_artifact_embeddings_batch(items),
     )
@@ -248,7 +266,7 @@ pub(crate) fn spawn_background_embedder(
                 res = run_background_embeddings(&state) => res,
                 _ = &mut shutdown_rx => return,
             };
-            let next_secs = if had_backlog { 45 } else { 120 };
+            let next_secs = if had_backlog { 15 } else { 120 };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(next_secs)) => {}
                 _ = &mut shutdown_rx => return,

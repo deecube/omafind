@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 
 const BASE_SCHEMA: &str = "
+PRAGMA auto_vacuum = INCREMENTAL;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
@@ -372,6 +373,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_idx ON chunks(doc_id, chunk_index);
          CREATE INDEX IF NOT EXISTS idx_chunks_embedded ON chunks(doc_id) WHERE embedding IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_chunks_unembedded ON chunks(doc_id) WHERE embedding IS NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_connector ON messages(connector);
          CREATE INDEX IF NOT EXISTS idx_messages_connector_sent ON messages(connector, sent_at DESC);
          CREATE INDEX IF NOT EXISTS idx_messages_category ON messages(connector, mail_category, sent_at DESC);
@@ -379,6 +381,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_messages_chat_lower ON messages(LOWER(chat_or_folder));
          CREATE INDEX IF NOT EXISTS idx_messages_thread_archived ON messages(thread_id, archived);
          CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_messages_unembedded ON messages(sent_at DESC) WHERE embedding IS NULL;
          -- Covering index for the digest's per-thread WhatsApp scans (archive-as-signal,
          -- bilateral detection): index-only GROUP BY thread_id without reading message bodies.
          CREATE INDEX IF NOT EXISTS idx_messages_thread_cover

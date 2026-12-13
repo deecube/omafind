@@ -833,6 +833,7 @@ pub struct AppState {
     pub contacts_preview_max_scroll: u16,
     pub contacts_recent_key: Option<String>,
     pub contacts_recent_messages: Vec<MessageHit>,
+    pub contacts_dossier: Option<omafind_core::db::ContactDossier>,
     pub contacts_recent_loading: bool,
     pub contacts_recent_task: Option<tokio::task::JoinHandle<()>>,
 
@@ -999,6 +1000,7 @@ impl AppState {
             contacts_preview_max_scroll: 0,
             contacts_recent_key: None,
             contacts_recent_messages: Vec::new(),
+            contacts_dossier: None,
             contacts_recent_loading: false,
             contacts_recent_task: None,
             protocols_list: Vec::new(),

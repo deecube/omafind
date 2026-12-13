@@ -479,6 +479,7 @@ pub fn maybe_load_selected_contact_messages(
         app.cancel_contacts_recent();
         app.contacts_recent_key = None;
         app.contacts_recent_messages.clear();
+        app.contacts_dossier = None;
         return;
     };
     let key = AppState::contact_primary_key(&c);
@@ -488,10 +489,14 @@ pub fn maybe_load_selected_contact_messages(
     app.cancel_contacts_recent();
     app.contacts_recent_key = Some(key.clone());
     app.contacts_recent_messages.clear();
+    app.contacts_dossier = None;
     app.contacts_recent_loading = true;
     app.contacts_recent_task = Some(spawn_load_contact_messages(
         tx.clone(),
         key,
+        c.raw_senders.clone(),
+        c.emails.clone(),
+        c.display_name.clone(),
         AppState::contact_lookup_token(&c),
     ));
 }
@@ -1473,6 +1478,30 @@ fn handle_contacts_key(
             app.contacts_loaded = false;
             spawn_load_contacts(tx.clone());
             app.status_banner = Some("Refreshing contacts…".into());
+            AppAction::None
+        }
+        (KeyCode::Char('r'), KeyModifiers::ALT) => {
+            if let Some(c) = app.selected_contact().cloned() {
+                let target = c
+                    .emails
+                    .first()
+                    .or_else(|| c.handles.first())
+                    .cloned()
+                    .unwrap_or_else(|| c.display_name.clone());
+                let via = if c.emails.is_empty() && !c.handles.is_empty() {
+                    "WhatsApp message"
+                } else {
+                    "email"
+                };
+                let prompt = format!(
+                    "Draft a concise {via} to {} ({target}) following up on our latest thread.",
+                    c.display_name
+                );
+                app.mode = UiMode::Chat;
+                app.clear_query();
+                app.record_input_history(&prompt);
+                trigger_ai(app, prompt, false, tx);
+            }
             AppAction::None
         }
         (KeyCode::Enter, _) => {

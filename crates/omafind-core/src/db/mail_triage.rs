@@ -504,11 +504,14 @@ pub struct MailAffinityRecord {
     pub last_reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailPruneResult {
     pub matched: usize,
     pub deleted: usize,
     pub dry_run: bool,
+    /// Estimated raw payload + FTS overhead bytes recoverable for matched rows.
+    #[serde(default)]
+    pub estimated_bytes: u64,
 }
 
 /// Shared cap on sources exposed by `/digest` (used by both markdown `[M#]` formatting and the
@@ -1748,20 +1751,27 @@ impl IndexDb {
             bind.push(Value::Integer(cutoff));
         }
 
-        let count_sql = format!("SELECT COUNT(*) FROM messages WHERE {where_sql}");
-        let matched = self
+        let stats_sql = format!(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(body_text) + LENGTH(subject) + LENGTH(envelope_json) + 512), 0) FROM messages WHERE {where_sql}"
+        );
+        let (matched, raw_bytes) = self
             .conn
-            .query_row(&count_sql, params_from_iter(bind.clone()), |r| {
-                r.get::<_, i64>(0)
+            .query_row(&stats_sql, params_from_iter(bind.clone()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as usize,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
             })
-            .map(|c| c as usize)
             .map_err(|e| e.to_string())?;
+        // Include ~1.33x FTS5 inverted-index + B-tree page overhead estimate.
+        let estimated_bytes = raw_bytes.saturating_add(raw_bytes / 3);
 
         if dry_run || matched == 0 {
             return Ok(MailPruneResult {
                 matched,
                 deleted: 0,
                 dry_run,
+                estimated_bytes,
             });
         }
 
@@ -1770,10 +1780,25 @@ impl IndexDb {
             .conn
             .execute(&del_sql, params_from_iter(bind))
             .map_err(|e| e.to_string())?;
+        if deleted > 0 {
+            let _ = self
+                .conn
+                .execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')", []);
+            let _ = self.rebuild_contact_identities();
+            let auto_vac: i64 = self
+                .conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap_or(0);
+            if auto_vac == 2 {
+                let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(4096);");
+            }
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(MailPruneResult {
             matched,
             deleted,
             dry_run: false,
+            estimated_bytes,
         })
     }
 

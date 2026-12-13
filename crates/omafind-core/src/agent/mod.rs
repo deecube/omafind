@@ -2025,9 +2025,20 @@ where
             user_prompt = format!("{mem_note}\n\n{user_prompt}");
         }
     }
-    let chat_msgs = build_chat_messages(scoped_history, user_prompt);
+    let mut chat_msgs = build_chat_messages(scoped_history, user_prompt);
+    let use_deep_synth = opts.deep_plan
+        || (ran_dag_plan && (docs.len() + messages.len() + web_sources.len() >= 4));
+    let synth_model = cfg
+        .ollama
+        .synth_model_for(use_deep_synth, &health.available_models);
+    let model_budget = if crate::config::OllamaConfig::is_small_model(synth_model) {
+        8_800
+    } else {
+        16_000
+    };
+    crate::ai::compact_chat_messages_to_budget(&mut chat_msgs, model_budget);
     let full = match ollama
-        .chat_stream(&cfg.ollama.chat_model, &chat_msgs, |tok| {
+        .chat_stream(synth_model, &chat_msgs, |tok| {
             on_event(AgentEvent::Token(tok.to_string()));
         })
         .await
@@ -2044,7 +2055,7 @@ where
                 eprintln!(
                     "[omafind] slow local synthesis notice: {}ms on {} (docs:{}, msgs:{}, web:{})",
                     synth_ms,
-                    cfg.ollama.chat_model,
+                    synth_model,
                     docs.len(),
                     messages.len(),
                     web_sources.len()

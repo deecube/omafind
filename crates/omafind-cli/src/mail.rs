@@ -75,9 +75,20 @@ pub enum MailSubcommand {
         older_than_days: Option<u32>,
         #[arg(long)]
         include_automated: bool,
-        /// Actually delete matched rows from local index.db (omit to preview dry-run counts)
+        /// Actually delete matched rows from local index.db (omit to preview dry-run counts & MB savings)
         #[arg(long)]
         apply: bool,
+        /// Run full SQLCipher VACUUM + FTS5 optimize after deleting to immediately shrink index.db on disk
+        #[arg(long)]
+        vacuum: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Optimize FTS5 segments, rebuild contact graph, checkpoint WAL, and reclaim SQLCipher free pages
+    Compact {
+        /// Run full in-place SQLCipher VACUUM (enables incremental auto_vacuum and shrinks file immediately)
+        #[arg(long)]
+        full_vacuum: bool,
         #[arg(long)]
         json: bool,
     },
@@ -445,6 +456,7 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             older_than_days,
             include_automated,
             apply,
+            vacuum,
             json,
         } => {
             let dry_run = !apply;
@@ -464,20 +476,73 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                     dry_run,
                 )?,
             };
+            let compaction = if !dry_run && vacuum && res.deleted > 0 {
+                let c = match send_ipc_request(&DaemonRequest::CompactDb { full_vacuum: true }).await
+                {
+                    Ok(DaemonResponse::DbCompacted(s)) => s,
+                    _ => IndexDb::open(&db_path())?.compact_database(Some(&db_path()), true)?,
+                };
+                Some(c)
+            } else {
+                None
+            };
             if json {
+                let payload = if let Some(ref c) = compaction {
+                    serde_json::json!({ "prune": res, "compaction": c })
+                } else {
+                    serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}))
+                };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
                 );
             } else if res.dry_run {
+                let est_mb = res.estimated_bytes as f64 / (1024.0 * 1024.0);
+                let cur_mb = std::fs::metadata(db_path())
+                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
                 println!(
-                    "[dry-run] Matched {} local promo/noise email(s) (0 deleted; remote IMAP untouched).\nRe-run with `--apply` to remove them from local index.db.",
+                    "[dry-run] Matched {} local promo/noise email(s) (~{est_mb:.1} MiB estimated savings; current index.db: {cur_mb:.1} MiB; remote IMAP untouched).\nRe-run with `--apply --vacuum` to prune and reclaim disk space.",
                     res.matched
                 );
             } else {
                 println!(
                     "[omafind] Deleted {} promo/noise email(s) from local index.db (remote IMAP untouched).",
                     res.deleted
+                );
+                if let Some(c) = compaction {
+                    let before_mb = c.size_before_bytes as f64 / (1024.0 * 1024.0);
+                    let after_mb = c.size_after_bytes as f64 / (1024.0 * 1024.0);
+                    let saved_mb = c.reclaimed_bytes as f64 / (1024.0 * 1024.0);
+                    println!(
+                        "[omafind] Compacted index.db in {}ms: {before_mb:.1} MiB → {after_mb:.1} MiB (reclaimed {saved_mb:.1} MiB, {} contacts rebuilt).",
+                        c.duration_ms, c.contacts_rebuilt
+                    );
+                }
+            }
+            Ok(())
+        }
+        MailSubcommand::Compact { full_vacuum, json } => {
+            let stats = match send_ipc_request(&DaemonRequest::CompactDb { full_vacuum }).await {
+                Ok(DaemonResponse::DbCompacted(s)) => s,
+                _ => IndexDb::open(&db_path())?.compact_database(Some(&db_path()), full_vacuum)?,
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                let before_mb = stats.size_before_bytes as f64 / (1024.0 * 1024.0);
+                let after_mb = stats.size_after_bytes as f64 / (1024.0 * 1024.0);
+                let saved_mb = stats.reclaimed_bytes as f64 / (1024.0 * 1024.0);
+                println!(
+                    "[omafind] Compacted index.db in {}ms ({}): {before_mb:.1} MiB → {after_mb:.1} MiB (reclaimed {saved_mb:.1} MiB · freelist {} → {} · {} contacts rebuilt).",
+                    stats.duration_ms,
+                    if stats.full_vacuum { "full VACUUM + incremental enabled" } else { "incremental + FTS optimize" },
+                    stats.freelist_before,
+                    stats.freelist_after,
+                    stats.contacts_rebuilt
                 );
             }
             Ok(())

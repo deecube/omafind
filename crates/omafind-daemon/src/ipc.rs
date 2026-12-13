@@ -402,6 +402,34 @@ async fn dispatch_request(
             .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::ContactsList { contacts })
         }
+        DaemonRequest::ContactDossier {
+            raw_senders,
+            emails,
+            display_name,
+            limit,
+        } => {
+            let st = Arc::clone(&state);
+            let dossier = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                let owner = st.config.connectors.own_emails_csv();
+                db.contact_dossier(&raw_senders, &emails, &display_name, &owner, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::ContactDossier(dossier))
+        }
+        DaemonRequest::CompactDb { full_vacuum } => {
+            let st = Arc::clone(&state);
+            let stats = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.compact_database(Some(&st.db_file), full_vacuum)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.invalidate_mail_digest_cache();
+            state.notify_update("index");
+            Ok(DaemonResponse::DbCompacted(stats))
+        }
         DaemonRequest::GetThread {
             thread_id,
             allow_private,
@@ -1129,6 +1157,7 @@ async fn dispatch_request(
             .await
             .map_err(|e| e.to_string())??;
             if !dry_run && result.deleted > 0 {
+                state.invalidate_mail_digest_cache();
                 state.notify_update("email");
             }
             Ok(DaemonResponse::MailPruned(result))

@@ -285,6 +285,63 @@ pub fn build_chat_messages(history: &[(String, String)], current_user_prompt: St
     msgs
 }
 
+/// Enforces a strict global character budget over assembled chat messages before local LLM
+/// streaming synthesis, preventing slow CPU prefill and attention dilution on compact `<= 3B`
+/// models (`qwen3.5:2b`, etc.):
+/// 1. Always preserves `msgs[0]` (`system`) and the final `user` message.
+/// 2. Drops oldest `(user, assistant)` history turns first.
+/// 3. If the final user prompt still exceeds the remaining budget, trims middle evidence tail
+///    while preserving both the leading question/top `[D1]`/`[M1]` block AND any trailing
+///    `EXECUTION BLUEPRINT` section verbatim.
+pub fn compact_chat_messages_to_budget(messages: &mut Vec<ChatMessage>, max_total_chars: usize) {
+    let budget = max_total_chars.max(2_400);
+    let total_chars =
+        |ms: &[ChatMessage]| -> usize { ms.iter().map(|m| m.content.chars().count()).sum() };
+
+    if total_chars(messages) <= budget {
+        return;
+    }
+
+    // 1. Evict oldest history turns (indices 1..len-1) in pairs first.
+    while messages.len() > 2 && total_chars(messages) > budget {
+        if messages.len() > 3 && messages[1].role == "user" && messages[2].role == "assistant" {
+            messages.drain(1..3);
+        } else {
+            messages.remove(1);
+        }
+    }
+
+    // 2. If still over budget, compress the final user message while protecting its head & blueprint.
+    if total_chars(messages) <= budget || messages.len() < 2 {
+        return;
+    }
+    let sys_chars = messages[0].content.chars().count();
+    let allowed_user = budget.saturating_sub(sys_chars).max(1_200);
+    let last = messages.last_mut().unwrap();
+    if last.content.chars().count() <= allowed_user {
+        return;
+    }
+
+    let bp_marker = "\n\nEXECUTION BLUEPRINT";
+    if let Some(bp_idx) = last.content.find(bp_marker) {
+        let tail = last.content[bp_idx..].to_string();
+        let tail_chars = tail.chars().count();
+        let head_budget = allowed_user
+            .saturating_sub(tail_chars)
+            .saturating_sub(36)
+            .max(600);
+        let head: String = last.content[..bp_idx].chars().take(head_budget).collect();
+        last.content = format!("{head}\n… [context trimmed to model budget]{tail}");
+    } else {
+        let head: String = last
+            .content
+            .chars()
+            .take(allowed_user.saturating_sub(38))
+            .collect();
+        last.content = format!("{head}\n… [context trimmed to model budget]");
+    }
+}
+
 /// Strips conversational wrappers (`"can you "`, `"could you "`, `"please "`, etc.)
 /// so natural phrasing hits the exact same zero-LLM fast-path as terse commands.
 pub fn strip_polite_prefix(lower: &str) -> &str {
@@ -1624,5 +1681,50 @@ mod tests {
         assert!(!query_wants_images("summarize the lattice architecture paper"));
         assert!(is_raster_image_url("https://upload.wikimedia.org/a/b.jpg"));
         assert!(!is_raster_image_url("https://upload.wikimedia.org/a/b.svg"));
+    }
+
+    #[test]
+    fn compact_chat_messages_enforces_budget_and_preserves_blueprint() {
+        let mut msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "SYS".repeat(200),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "old question 1".repeat(80),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "old answer 1".repeat(120),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: format!(
+                    "User question:\nSummarize [D1]\n\n[D1] {}\n\nEXECUTION BLUEPRINT:\n- Keep concise\n",
+                    "evidence ".repeat(600)
+                ),
+            },
+        ];
+        compact_chat_messages_to_budget(&mut msgs, 3_200);
+        let total: usize = msgs.iter().map(|m| m.content.chars().count()).sum();
+        assert!(total <= 3_250, "expected compacted total <= 3250, got {total}");
+        assert_eq!(msgs.len(), 2, "oldest history pair should be evicted first");
+        assert!(msgs[1].content.contains("Summarize [D1]"));
+        assert!(msgs[1].content.contains("EXECUTION BLUEPRINT:"));
+
+        let mut ocfg = crate::config::OllamaConfig {
+            chat_model: "qwen3.5:2b".into(),
+            deep_chat_model: Some("qwen3.5:4b".into()),
+            ..Default::default()
+        };
+        assert!(crate::config::OllamaConfig::is_small_model(&ocfg.chat_model));
+        assert!(!crate::config::OllamaConfig::is_small_model("qwen3.5:4b"));
+        let avail = vec!["qwen3.5:2b".into(), "qwen3.5:4b".into()];
+        assert_eq!(ocfg.synth_model_for(false, &avail), "qwen3.5:2b");
+        assert_eq!(ocfg.synth_model_for(true, &avail), "qwen3.5:4b");
+        assert_eq!(ocfg.synth_model_for(true, &["qwen3.5:2b".into()]), "qwen3.5:2b");
+        ocfg.deep_chat_model = None;
+        assert_eq!(ocfg.synth_model_for(true, &avail), "qwen3.5:2b");
     }
 }

@@ -986,6 +986,19 @@ pub(super) fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, are
                 inner_w,
             );
         }
+        if let Some(ref dos) = app.contacts_dossier {
+            if !dos.accounts.is_empty() {
+                push_meta_kv(
+                    &mut detail_lines,
+                    "Accounts",
+                    &dos.accounts.join(" · "),
+                    Style::default().fg(t.fg),
+                    t.cyan,
+                    &t,
+                    inner_w,
+                );
+            }
+        }
         if !c.aliases.is_empty() {
             push_meta_kv(
                 &mut detail_lines,
@@ -1035,6 +1048,38 @@ pub(super) fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, are
                     Style::default().fg(t.fg_bright),
                     inner_w,
                 );
+            }
+        }
+
+        if let Some(ref dos) = app.contacts_dossier {
+            if !dos.awaiting_reply.is_empty() {
+                detail_lines.push(Line::raw(""));
+                detail_lines.push(Line::styled(
+                    format!("AWAITING REPLY ({})", dos.awaiting_reply.len()),
+                    Style::default()
+                        .fg(t.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for item in &dos.awaiting_reply {
+                    let age = if item.days_waiting <= 0 {
+                        "today".to_string()
+                    } else {
+                        format!("{}d", item.days_waiting)
+                    };
+                    let title = if item.subject.trim().is_empty() {
+                        item.snippet.trim()
+                    } else {
+                        item.subject.trim()
+                    };
+                    push_wrapped_prefixed(
+                        &mut detail_lines,
+                        ("  · ", Style::default().fg(t.accent)),
+                        ("    ", Style::default()),
+                        &format!("{title} ({age})"),
+                        Style::default().fg(t.fg_bright),
+                        inner_w,
+                    );
+                }
             }
         }
 
@@ -1106,13 +1151,36 @@ pub(super) fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, are
             }
         }
 
+        if let Some(ref dos) = app.contacts_dossier {
+            if !dos.related_docs.is_empty() {
+                detail_lines.push(Line::raw(""));
+                detail_lines.push(Line::styled(
+                    format!("RELATED DOCUMENTS ({})", dos.related_docs.len()),
+                    Style::default()
+                        .fg(t.fg_dim)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for d in &dos.related_docs {
+                    let disp = short_path_display(&d.path);
+                    push_wrapped_prefixed(
+                        &mut detail_lines,
+                        ("  · ", Style::default().fg(t.fg_dim)),
+                        ("    ", Style::default()),
+                        &format!("{} ({disp})", d.title),
+                        Style::default().fg(t.fg),
+                        inner_w,
+                    );
+                }
+            }
+        }
+
         if app.show_inline_hints {
             detail_lines.push(Line::raw(""));
             push_wrapped_prefixed(
                 &mut detail_lines,
                 ("", Style::default()),
                 ("", Style::default()),
-                "Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
+                "Enter searches messages · Alt+R drafts reply · Ctrl+Y copies card",
                 Style::default().fg(t.border_muted),
                 inner_w,
             );

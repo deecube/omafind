@@ -950,6 +950,192 @@ fn score_contact_cluster(
     best
 }
 
+fn account_label_from_message_id(connector: &str, id: &str) -> Option<String> {
+    if connector == "whatsapp" {
+        return Some("WhatsApp".to_string());
+    }
+    if connector != "email" {
+        return None;
+    }
+    let rest = id.strip_prefix("email:")?;
+    let acct = rest.split(':').next().unwrap_or("").trim();
+    if acct.is_empty() {
+        return Some("Email".to_string());
+    }
+    let low = acct.to_ascii_lowercase();
+    if low == "primary" {
+        Some("Primary Mail".to_string())
+    } else if low.contains("gmail") {
+        Some("Gmail".to_string())
+    } else if low.contains("icloud") {
+        Some("iCloud".to_string())
+    } else {
+        let mut chars = acct.chars();
+        let label = match chars.next() {
+            Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+            None => "Email".to_string(),
+        };
+        Some(label)
+    }
+}
+
+impl IndexDb {
+    /// Builds a unified cross-channel Contact Dossier linking inbound + outbound messages
+    /// across Gmail, iCloud, and WhatsApp (matched directly by cluster `raw_senders` & `emails`),
+    /// open awaiting-reply threads involving the contact, account provenance, and related local docs.
+    pub fn contact_dossier(
+        &self,
+        raw_senders: &[String],
+        emails: &[String],
+        display_name: &str,
+        user_email: &str,
+        limit: usize,
+    ) -> Result<super::ContactDossier, String> {
+        use super::query::escape_like;
+        use rusqlite::{params_from_iter, types::Value};
+
+        let lim = limit.clamp(1, 30);
+        let mut sender_keys: Vec<String> = Vec::new();
+        let mut seen_sk: HashSet<String> = HashSet::new();
+        for s in raw_senders.iter().chain(emails.iter()) {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if seen_sk.insert(low.clone()) {
+                sender_keys.push(low);
+            }
+        }
+        if sender_keys.is_empty() && !display_name.trim().is_empty() {
+            sender_keys.push(display_name.trim().to_ascii_lowercase());
+        }
+
+        let mut email_needles: Vec<String> = Vec::new();
+        let mut seen_em: HashSet<String> = HashSet::new();
+        for e in emails {
+            let low = e.trim().to_ascii_lowercase();
+            if low.contains('@') && seen_em.insert(low.clone()) {
+                email_needles.push(low);
+            }
+        }
+
+        let mut recent_messages = Vec::new();
+        if !sender_keys.is_empty() || !email_needles.is_empty() {
+            let mut clauses: Vec<String> = Vec::new();
+            let mut bind: Vec<Value> = Vec::new();
+            for sk in sender_keys.iter().take(24) {
+                clauses.push("LOWER(sender) = ? OR LOWER(chat_or_folder) = ?".to_string());
+                bind.push(Value::Text(sk.clone()));
+                bind.push(Value::Text(sk.clone()));
+            }
+            for em in email_needles.iter().take(8) {
+                let pat = format!("%{}%", escape_like(em));
+                clauses.push(
+                    "(LOWER(sender) LIKE ? ESCAPE '\\' OR LOWER(recipients_json) LIKE ? ESCAPE '\\')"
+                        .to_string(),
+                );
+                bind.push(Value::Text(pat.clone()));
+                bind.push(Value::Text(pat));
+            }
+            bind.push(Value::Integer(lim as i64));
+
+            let sql = format!(
+                "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at,
+                        sensitivity, body_text, attachments_json, archived, mail_category
+                 FROM messages
+                 WHERE ({})
+                 ORDER BY sent_at DESC
+                 LIMIT ?",
+                clauses.join(" OR ")
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(bind), |row| {
+                    let body: String = row.get(8)?;
+                    let att_json: String = row.get(9)?;
+                    let attachments: Vec<String> =
+                        serde_json::from_str(&att_json).unwrap_or_default();
+                    let snippet: String = body.chars().take(240).collect();
+                    Ok(super::MessageHit {
+                        id: row.get(0)?,
+                        connector: row.get(1)?,
+                        chat_or_folder: row.get(2)?,
+                        thread_id: row.get(3)?,
+                        sender: row.get(4)?,
+                        subject: row.get(5)?,
+                        sent_at: row.get(6)?,
+                        sensitivity: row.get(7)?,
+                        snippet,
+                        attachments,
+                        score: 10.0,
+                        archived: row.get::<_, i64>(10)? != 0,
+                        mail_category: row.get(11)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                recent_messages.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // Distinct accounts (iCloud / Gmail / WhatsApp) seen across recent messages.
+        let mut accounts: Vec<String> = Vec::new();
+        let mut seen_accts: HashSet<String> = HashSet::new();
+        for m in &recent_messages {
+            if let Some(lbl) = account_label_from_message_id(&m.connector, &m.id) {
+                if seen_accts.insert(lbl.clone()) {
+                    accounts.push(lbl);
+                }
+            }
+        }
+
+        // Surface any open awaiting-reply threads involving this contact (fast covering-index scan).
+        let mut awaiting_reply = Vec::new();
+        if let Ok(all_await) = self.unified_awaiting_reply(user_email, 30, 40) {
+            let disp_low = display_name.trim().to_ascii_lowercase();
+            for item in all_await {
+                let s_low = item.sender.to_ascii_lowercase();
+                let subj_low = item.subject.to_ascii_lowercase();
+                let matched = sender_keys
+                    .iter()
+                    .any(|k| s_low == *k || subj_low == *k || s_low.contains(k.as_str()))
+                    || email_needles.iter().any(|e| s_low.contains(e.as_str()))
+                    || (disp_low.len() >= 4
+                        && (s_low.contains(&disp_low) || subj_low.contains(&disp_low)));
+                if matched {
+                    awaiting_reply.push(item);
+                    if awaiting_reply.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Surface up to 4 local documents mentioning this contact's name or email.
+        let mut related_docs = Vec::new();
+        let doc_query = if display_name.trim().len() >= 4
+            && !display_name.trim().eq_ignore_ascii_case("me (self)")
+        {
+            Some(display_name.trim().to_string())
+        } else {
+            email_needles.first().cloned()
+        };
+        if let Some(dq) = doc_query {
+            if let Ok(docs) = self.search_documents(&dq, None, None, true, 4) {
+                related_docs = docs;
+            }
+        }
+
+        Ok(super::ContactDossier {
+            accounts,
+            awaiting_reply,
+            recent_messages,
+            related_docs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1287,5 +1473,82 @@ mod tests {
             "MicroMasters® Program in Data, Economics, and Design of Policy"
         );
         assert_eq!(edx.emails, vec!["no-reply@edx.example"]);
+    }
+
+    #[test]
+    fn contact_dossier_links_inbound_outbound_docs_and_db_compacts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("dossier.db");
+        let mut db = IndexDb::open_with_key(&db_path, None).unwrap();
+
+        let chunks = vec![crate::chunker::ChunkInput {
+            chunk_index: 0,
+            start_line: 1,
+            end_line: 3,
+            text: "Contract notes reviewed with Priya Sharma for Q4 delivery.".into(),
+        }];
+        db.upsert_document(&crate::db::DocumentUpsert {
+            path: "/ws/priya_contract.md",
+            source_type: "markdown",
+            sensitivity: Sensitivity::Workspace,
+            title: "Priya Contract",
+            mtime_ns: 1_796_900_000_000_000_000,
+            size_bytes: 60,
+            content_hash: "h1",
+            chunks: &chunks,
+        })
+        .unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "email:gmail:m_in".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "thr_priya".into(),
+                sender: "Priya Sharma <priya@studio.example>".into(),
+                recipients: vec!["me@example.com".into()],
+                subject: "Contract question".into(),
+                sent_at: 1_796_800_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Can you confirm the start date?".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:primary:m_out".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent Messages".into(),
+                thread_id: "thr_priya_out".into(),
+                sender: "Me <me@example.com>".into(),
+                recipients: vec!["Priya Sharma <priya@studio.example>".into()],
+                subject: "Following up".into(),
+                sent_at: 1_796_850_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Sent the draft over.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let dos = db
+            .contact_dossier(
+                &["Priya Sharma <priya@studio.example>".into()],
+                &["priya@studio.example".into()],
+                "Priya Sharma",
+                "me@example.com",
+                10,
+            )
+            .unwrap();
+        assert_eq!(dos.recent_messages.len(), 2, "must match both inbound and outbound");
+        assert!(dos.accounts.contains(&"Gmail".to_string()));
+        assert!(dos.accounts.contains(&"Primary Mail".to_string()));
+        assert_eq!(dos.related_docs.len(), 1);
+        assert!(dos.related_docs[0].path.ends_with("priya_contract.md"));
+
+        let stats = db.compact_database(Some(&db_path), true).unwrap();
+        assert!(stats.fts_optimized);
+        assert!(stats.full_vacuum);
+        assert_eq!(stats.auto_vacuum_mode, 2);
     }
 }

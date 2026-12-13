@@ -359,6 +359,12 @@ impl DaemonState {
         Ok(digest)
     }
 
+    pub(crate) fn invalidate_mail_digest_cache(&self) {
+        if let Ok(mut guard) = self.mail_digest_cache.lock() {
+            guard.clear();
+        }
+    }
+
     pub(crate) fn spawn_mail_digest_refresh_if_needed(
         self: &Arc<Self>,
         since_days: u32,
