@@ -102,6 +102,8 @@ struct OpenAiStreamChunk {
 #[derive(Deserialize)]
 struct OpenAiStreamChoice {
     delta: Option<OpenAiDelta>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,23 +144,28 @@ pub fn wants_web_enrichment(query: &str) -> bool {
     .any(|w| contains_word(&lower, w))
 }
 
-pub fn prefers_local_only(query: &str) -> bool {
+/// True when the query references personal/local data sources (emails, WhatsApp, files, etc.).
+pub fn mentions_personal_data(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
-    let mentions_personal = [
+    [
         "email", "emails", "mail", "inbox", "whatsapp", "message", "messages", "chat", "chats",
         "draft", "drafts", "notes", "file", "files", "document", "documents", "pdf", "desktop",
         "paper", "papers", "machine", "laptop", "computer", "local", "folder", "directory",
         "downloads",
     ]
     .iter()
-    .any(|w| contains_word(&lower, w));
+    .any(|w| contains_word(&lower, w))
+}
+
+pub fn prefers_local_only(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
     let mentions_web = [
         "web", "online", "internet", "google", "tavily", "verify", "price", "pricing", "weather",
         "news", "stock", "release",
     ]
     .iter()
     .any(|w| contains_word(&lower, w));
-    mentions_personal && !mentions_web
+    mentions_personal_data(&lower) && !mentions_web
 }
 
 /// Detects pure general-knowledge / encyclopedic questions with no personal-data markers
@@ -166,7 +173,7 @@ pub fn prefers_local_only(query: &str) -> bool {
 /// matches don't hijack them as `private_local`.
 pub fn is_general_knowledge_query(query: &str) -> bool {
     let lower = query.trim().to_ascii_lowercase();
-    if prefers_local_only(&lower) {
+    if mentions_personal_data(&lower) {
         return false;
     }
     let has_personal_pronoun = ["my", "me", "mine", "i", "our", "we"]
@@ -804,7 +811,8 @@ pub fn build_user_context_prompt(
     parts.push(format!("Current local date/time: {}", format_unix_local(unix_secs())));
 
     if let Some(extra) = extra_context.filter(|s| !s.trim().is_empty()) {
-        parts.push(wrap_untrusted("screen_or_stdin", "context", extra));
+        let capped: String = extra.chars().take(4000).collect();
+        parts.push(wrap_untrusted("screen_or_stdin", "context", &capped));
     }
 
     if !docs.is_empty() {
@@ -891,14 +899,19 @@ pub fn build_user_context_prompt(
                 index_1based,
                 ..
             } => {
+                let to_json = serde_json::to_string(&to_addr)
+                    .unwrap_or_else(|_| "\"\"".to_string());
+                let subj_json = serde_json::to_string(&reply_subject)
+                    .unwrap_or_else(|_| "\"Re:\"".to_string());
                 parts.push(format!(
-                    "Reply to [M{index_1based}] on behalf of the user (addressing the sender/team appropriately; never sign with the sender's name). Summarize [M{index_1based}] briefly (Date, From, Subject), then emit ONE JSON block: <omafind_draft>{{\"to\":[\"{to_addr}\"],\"cc\":[],\"subject\":\"{}\",\"body\":\"...\",\"attachments\":[]}}</omafind_draft> with a polite, contextual reply body.",
-                    reply_subject.replace('"', "\\\"")
+                    "Reply to [M{index_1based}] on behalf of the user (addressing the sender/team appropriately; never sign with the sender's name). Summarize [M{index_1based}] briefly (Date, From, Subject), then emit ONE JSON block: <omafind_draft>{{\"to\":[{to_json}],\"cc\":[],\"subject\":{subj_json},\"body\":\"...\",\"attachments\":[]}}</omafind_draft> with a polite, contextual reply body."
                 ));
             }
             ReplyTarget::ComposeEmail { to_addr } => {
+                let to_json = serde_json::to_string(&to_addr)
+                    .unwrap_or_else(|_| "\"\"".to_string());
                 parts.push(format!(
-                    "Draft a concise, polite email to {to_addr} on behalf of the user, then emit ONE JSON block: <omafind_draft>{{\"to\":[\"{to_addr}\"],\"cc\":[],\"subject\":\"...\",\"body\":\"...\",\"attachments\":[]}}</omafind_draft>."
+                    "Draft a concise, polite email to {to_addr} on behalf of the user, then emit ONE JSON block: <omafind_draft>{{\"to\":[{to_json}],\"cc\":[],\"subject\":\"...\",\"body\":\"...\",\"attachments\":[]}}</omafind_draft>."
                 ));
             }
             ReplyTarget::ReadOnlyChannel {
@@ -1335,35 +1348,42 @@ where
 
     let mut framer = crate::util::LineByteBuffer::new();
     let mut full = String::new();
-    while let Some(bytes) = res
-        .chunk()
-        .await
-        .map_err(|e| format!("AI stream error: {e}"))?
-    {
-        framer.push_chunk(&bytes, |raw_line| {
-            let line = raw_line.trim();
-            let Some(payload) = line.strip_prefix("data:") else {
-                return;
-            };
-            let data = payload.trim();
-            if data.is_empty() || data == "[DONE]" {
-                return;
-            }
-            if let Ok(chunk) = serde_json::from_str::<OpenAiStreamChunk>(data) {
-                if let Some(tok) = chunk
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|c| c.delta)
-                    .and_then(|d| d.content)
-                {
+    let mut hit_length_limit = false;
+    let mut handle_line = |raw_line: &str| {
+        let line = raw_line.trim();
+        let Some(payload) = line.strip_prefix("data:") else {
+            return;
+        };
+        let data = payload.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        if let Ok(chunk) = serde_json::from_str::<OpenAiStreamChunk>(data) {
+            if let Some(choice) = chunk.choices.into_iter().next() {
+                if choice.finish_reason.as_deref() == Some("length") {
+                    hit_length_limit = true;
+                }
+                if let Some(tok) = choice.delta.and_then(|d| d.content) {
                     if !tok.is_empty() {
                         on_chunk(&tok);
                         full.push_str(&tok);
                     }
                 }
             }
-        });
+        }
+    };
+    while let Some(bytes) = tokio::time::timeout(Duration::from_secs(90), res.chunk())
+        .await
+        .map_err(|_| "AI stream stalled (timed out waiting for next chunk)".to_string())?
+        .map_err(|e| format!("AI stream error: {e}"))?
+    {
+        framer.push_chunk(&bytes, &mut handle_line);
+    }
+    framer.finish(&mut handle_line);
+    if hit_length_limit {
+        let notice = "\n\n*(Response reached the model output limit.)*";
+        on_chunk(notice);
+        full.push_str(notice);
     }
 
     Ok(full)

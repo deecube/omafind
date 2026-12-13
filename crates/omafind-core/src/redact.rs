@@ -58,6 +58,19 @@ fn redact_pem_blocks(input: &str) -> Cow<'_, str> {
         // Ensure `window_end` lands on a valid UTF-8 char boundary.
         let safe_end = text.floor_char_boundary(window_end);
         let Some(end_marker_rel) = text[pem_start..safe_end].find("-----END ") else {
+            // If output was truncated mid-PEM before `-----END `, still redact any private key header
+            // through `safe_end` so truncated command output never leaks key material.
+            let hdr_end = text[pem_start..safe_end]
+                .find('\n')
+                .map(|o| pem_start + o)
+                .unwrap_or(safe_end);
+            let hdr = &text[pem_start..hdr_end];
+            if hdr.contains("PRIVATE KEY-----") || hdr.contains("PGP PRIVATE KEY BLOCK-----") {
+                const REPLACEMENT: &str = "[REDACTED_PRIVATE_KEY]";
+                text.replace_range(pem_start..safe_end, REPLACEMENT);
+                search_from = pem_start + REPLACEMENT.len();
+                continue;
+            }
             search_from = pem_start + "-----BEGIN ".len();
             continue;
         };

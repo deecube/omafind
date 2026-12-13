@@ -86,10 +86,7 @@ pub async fn run_email_idle_listener(
         )
         .await
         {
-            Ok(s) => {
-                backoff_secs = 5;
-                s
-            }
+            Ok(s) => s,
             Err(err) => {
                 eprintln!("[omafind-d] email connect notice: {err}");
                 tokio::select! {
@@ -101,6 +98,7 @@ pub async fn run_email_idle_listener(
             }
         };
 
+        let session_started = std::time::Instant::now();
         if let Err(err) = run_sync_pass(
             &mut session,
             &cfg,
@@ -112,16 +110,24 @@ pub async fn run_email_idle_listener(
         .await
         {
             eprintln!("[omafind-d] email sync notice: {err}");
-            let _ = session.logout().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = &mut shutdown_rx => return,
+            }
+            backoff_secs = (backoff_secs * 2).min(120);
             continue;
         }
+        backoff_secs = 5;
 
+        let mut had_error = false;
         loop {
-            if ! matches!(
+            if !matches!(
                 tokio::time::timeout(Duration::from_secs(20), session.select("INBOX")).await,
                 Ok(Ok(_))
             ) {
                 let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+                had_error = true;
                 break;
             }
             let mut idle = session.idle();
@@ -129,14 +135,12 @@ pub async fn run_email_idle_listener(
                 tokio::time::timeout(Duration::from_secs(15), idle.init()).await,
                 Ok(Ok(_))
             ) {
+                // Never call `idle.done()` if `idle.init()` failed or timed out — `async-imap`
+                // panics if `self.id` was not initialized. Drop the handle cleanly instead.
                 eprintln!(
                     "[omafind-d] IMAP IDLE unavailable; falling back to {fallback_secs}s sync interval."
                 );
-                if let Ok(Ok(mut s)) =
-                    tokio::time::timeout(Duration::from_secs(10), idle.done()).await
-                {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), s.logout()).await;
-                }
+                drop(idle);
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(fallback_secs)) => break,
                     _ = &mut shutdown_rx => return,
@@ -147,11 +151,18 @@ pub async fn run_email_idle_listener(
                 logged_idle_active = true;
             }
 
-            let (wait_fut, stop_src) = idle.wait_with_timeout(idle_keepalive);
+            // Drive the keepalive deadline externally via `tokio::time::sleep` because
+            // `async-imap`'s internal `wait_with_timeout` resets on every `* OK Still here`,
+            // which would otherwise starve `Sent Messages` sync indefinitely.
+            let (wait_fut, stop_src) = idle.wait_with_timeout(idle_keepalive + Duration::from_secs(30));
             let idle_outcome = tokio::select! {
                 res = wait_fut => {
                     drop(stop_src);
                     res
+                }
+                _ = tokio::time::sleep(idle_keepalive) => {
+                    drop(stop_src);
+                    Ok(IdleResponse::Timeout)
                 }
                 _ = &mut shutdown_rx => {
                     drop(stop_src);
@@ -161,7 +172,10 @@ pub async fn run_email_idle_listener(
 
             session = match tokio::time::timeout(Duration::from_secs(15), idle.done()).await {
                 Ok(Ok(s)) => s,
-                _ => break,
+                _ => {
+                    had_error = true;
+                    break;
+                }
             };
 
             match idle_outcome {
@@ -177,17 +191,30 @@ pub async fn run_email_idle_listener(
                     .await
                     {
                         eprintln!("[omafind-d] email IDLE sync notice: {err}");
-                        let _ = session.logout().await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+                        had_error = true;
                         break;
                     }
                 }
                 Ok(IdleResponse::ManualInterrupt) => {}
                 Err(err) => {
                     eprintln!("[omafind-d] email IDLE connection notice: {err}");
-                    let _ = session.logout().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+                    had_error = true;
                     break;
                 }
             }
+        }
+        if had_error {
+            if session_started.elapsed() >= Duration::from_secs(30) {
+                backoff_secs = 5;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = &mut shutdown_rx => return,
+            }
+            backoff_secs = (backoff_secs * 2).min(120);
         }
     }
 }

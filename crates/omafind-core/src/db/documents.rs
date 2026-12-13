@@ -491,8 +491,8 @@ impl IndexDb {
                 )
                 .map_err(|e| e.to_string())?;
             for (path, chunk_id, sim) in vec_candidates {
-                vec_scored.push((path.clone(), sim));
                 if fts_paths.contains(&path) {
+                    vec_scored.push((path, sim));
                     continue;
                 }
                 if let Some(hit) = hyd
@@ -511,9 +511,16 @@ impl IndexDb {
                     })
                     .optional()
                     .map_err(|e| e.to_string())?
-                    // Re-check privacy on live row data: cached vector metadata may lag.
-                    .filter(|h| allow_private || h.sensitivity != "private_local")
+                    // Re-check all live filters on hydrated row: cached vector metadata may lag.
+                    .filter(|h| {
+                        (allow_private || h.sensitivity != "private_local")
+                            && h.path == path
+                            && in_prefix(&h.path)
+                            && (type_filter.is_empty()
+                                || type_filter.contains(&h.source_type.as_str()))
+                    })
                 {
+                    vec_scored.push((path.clone(), sim));
                     by_path.insert(path, hit);
                 }
             }
@@ -844,7 +851,9 @@ impl IndexDb {
             let (path, title, source_type, sensitivity, start_line, end_line, text, blob) =
                 row_res.map_err(|e| e.to_string())?;
             let sim = cosine_similarity_le_blob(q_vec, &blob);
-            if let Some(existing) = chunk_hits.iter_mut().find(|h| h.start_line == start_line) {
+            if let Some(existing) = chunk_hits.iter_mut().find(|h| {
+                h.start_line >= start_line && h.start_line <= end_line && h.end_line == end_line
+            }) {
                 if sim > 0.0 {
                     existing.score += (sim as f64) * 6.0;
                 }

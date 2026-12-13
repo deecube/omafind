@@ -36,19 +36,27 @@ pub fn wa_media_cache_dir() -> PathBuf {
     data_dir().join("wa_media")
 }
 
-/// Infers a clean image extension from magic bytes, falling back to MIME subtype.
-pub fn infer_image_ext(mime: Option<&str>, bytes: &[u8]) -> &'static str {
+/// Detects image extension strictly from magic bytes (returns `None` for non-image or empty bytes).
+pub fn detect_image_magic_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return "png";
+        return Some("png");
     }
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return "jpg";
+        return Some("jpg");
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "gif";
+        return Some("gif");
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "webp";
+        return Some("webp");
+    }
+    None
+}
+
+/// Infers a clean image extension from magic bytes, falling back to MIME subtype.
+pub fn infer_image_ext(mime: Option<&str>, bytes: &[u8]) -> &'static str {
+    if let Some(ext) = detect_image_magic_ext(bytes) {
+        return ext;
     }
     match mime.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "image/png" => "png",
@@ -69,18 +77,21 @@ fn wa_media_safe_stem(msg_id: &str) -> String {
             }
         })
         .collect();
+    if safe.is_empty() {
+        return crate::util::sha256_hex("empty");
+    }
     if safe.len() > 80 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        msg_id.hash(&mut h);
-        safe = format!("{}_{:016x}", &safe[..40], h.finish());
+        let digest = crate::util::sha256_hex(msg_id);
+        safe = format!("{}_{}", &safe[..40], &digest[..16]);
     }
     safe
 }
 
 /// Checks if a decrypted WhatsApp image copy already exists in `wa_media_cache_dir()`.
 pub fn find_cached_wa_media(msg_id: &str) -> Option<PathBuf> {
+    if msg_id.trim().is_empty() {
+        return None;
+    }
     let dir = wa_media_cache_dir();
     let stem = wa_media_safe_stem(msg_id);
     for ext in ["jpg", "png", "webp", "gif"] {
@@ -92,19 +103,40 @@ pub fn find_cached_wa_media(msg_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Atomically persists decrypted WhatsApp media bytes inside `wa_media_cache_dir()` (`0600`)
-/// keyed by a filename-safe hash/slug of `msg_id`.
-pub fn write_cached_wa_media(msg_id: &str, mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, String> {
+/// Atomically persists decrypted WhatsApp image bytes inside `wa_media_cache_dir()` (`0600`)
+/// after validating real image magic headers and using a unique temp filename per write.
+pub fn write_cached_wa_media(msg_id: &str, _mime: Option<&str>, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if msg_id.trim().is_empty() {
+        return Err("Refusing to cache WhatsApp media with empty message id.".into());
+    }
+    let Some(ext) = detect_image_magic_ext(bytes) else {
+        return Err("Refusing to cache non-image or corrupt WhatsApp media bytes.".into());
+    };
     let dir = wa_media_cache_dir();
     ensure_secure_dir(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
-    let ext = infer_image_ext(mime, bytes);
     let safe = wa_media_safe_stem(msg_id);
     let path = dir.join(format!("{safe}.{ext}"));
     if !path.is_file() {
-        let tmp = dir.join(format!(".tmp_{safe}_{}.{ext}", std::process::id()));
-        fs::write(&tmp, bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp, &path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
+        let nonce = crate::util::generate_random_hex(8);
+        let tmp = dir.join(format!(".tmp_{safe}_{}_{nonce}.{ext}", std::process::id()));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("Failed creating {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed writing {}: {e}", tmp.display()));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed saving {}: {e}", path.display()));
+        }
     }
     Ok(path)
 }

@@ -32,11 +32,13 @@ impl ContextBudget {
     }
 }
 
+const COMPACTED_TOOL_PREFIX: &str = "[compacted earlier tool output]\n";
+
 fn msg_content_len(msg: &Value) -> usize {
     let base = msg
         .get("content")
         .and_then(Value::as_str)
-        .map(str::len)
+        .map(|s| s.chars().count())
         .unwrap_or(0);
     let tc = msg.get("tool_calls").map(|v| v.to_string().len()).unwrap_or(0);
     base + tc + 24
@@ -44,83 +46,109 @@ fn msg_content_len(msg: &Value) -> usize {
 
 /// Compacts `messages` cleanly to fit inside `budget.max_total_chars` while always preserving:
 /// - `messages[0]` (`system` prompt)
-/// - The initial `user` request for the current turn
-/// - The most recent tool round (`assistant` + `tool` observations)
+/// - The current turn's `user` request (never pruned even when a trailing steering `user` note exists)
+/// - Role alternation of prior `(user, assistant)` pairs
+/// - The entire most recent tool round (`assistant(tool_calls)` + all its `tool` observations)
 pub fn compact_messages_to_budget(messages: &mut Vec<Value>, budget: ContextBudget) {
     let mut total: usize = messages.iter().map(msg_content_len).sum();
     if total <= budget.max_total_chars {
         return;
     }
 
-    // Pass 1: Trim older tool observations (keeping the newest 2 tool outputs verbatim).
-    let last_tool_idx = messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("tool"));
-    let second_last_tool_idx = last_tool_idx.and_then(|end| {
-        messages[..end]
-            .iter()
-            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+    // Locate the start of the active ReAct turn: the `user` prompt immediately preceding the
+    // first `assistant` carrying `tool_calls` (or the last `user` message if no tool calls ran).
+    let first_tool_turn_idx = messages.iter().position(|m| {
+        m.get("role").and_then(Value::as_str) == Some("assistant")
+            && m.get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
     });
-    let keep_from = second_last_tool_idx.or(last_tool_idx).unwrap_or(messages.len());
+    let current_turn_user_idx = first_tool_turn_idx
+        .and_then(|end| {
+            messages[..end]
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .or_else(|| {
+            messages
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .unwrap_or(1);
 
+    // Protect the entire latest tool round (last assistant with tool_calls + all its tool results),
+    // or the newest 2 tool messages when no assistant tool_calls wrapper precedes them.
+    let latest_tool_round_start = messages
+        .iter()
+        .rposition(|m| {
+            m.get("role").and_then(Value::as_str) == Some("assistant")
+                && m.get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        })
+        .or_else(|| {
+            let last_tool = messages
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("tool"))?;
+            messages[..last_tool]
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                .or(Some(last_tool))
+        })
+        .unwrap_or(messages.len());
+
+    // Pass 1: Trim older tool observations before `latest_tool_round_start` (idempotently — never
+    // re-compact already-compacted outputs or grow short observations).
     for (idx, msg) in messages.iter_mut().enumerate() {
         if total <= budget.max_total_chars {
             break;
         }
-        if idx < keep_from && msg.get("role").and_then(Value::as_str) == Some("tool") {
+        if idx < latest_tool_round_start && msg.get("role").and_then(Value::as_str) == Some("tool") {
+            let raw = msg.get("content").and_then(Value::as_str).unwrap_or("");
+            if raw.starts_with(COMPACTED_TOOL_PREFIX) || raw.chars().count() <= 260 {
+                continue;
+            }
             let old_len = msg_content_len(msg);
-            if old_len > 260 {
-                let raw = msg.get("content").and_then(Value::as_str).unwrap_or("");
-                let compacted = format!(
-                    "[compacted earlier tool output]\n{}",
-                    truncate_chars(raw, 220)
-                );
-                msg["content"] = json!(compacted);
-                let new_len = msg_content_len(msg);
-                total = total.saturating_sub(old_len.saturating_sub(new_len));
-            }
+            let compacted = format!("{COMPACTED_TOOL_PREFIX}{}", truncate_chars(raw, 220));
+            msg["content"] = json!(compacted);
+            let new_len = msg_content_len(msg);
+            total = total.saturating_add(new_len).saturating_sub(old_len);
         }
     }
 
-    // Pass 2: Drop oldest prior conversation turn pairs (between system index 0 and latest user turn)
-    // if still over budget.
-    if total > budget.max_total_chars && messages.len() > 4 {
-        let idx = 1usize;
-        while total > budget.max_total_chars && idx + 2 < messages.len() {
-            let role = messages[idx]
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if role == "assistant" && messages[idx].get("tool_calls").is_some() {
-                // Stop before pruning active ReAct turn tool traces.
-                break;
-            }
-            if role == "tool" {
-                break;
-            }
-            // Keep at least one user prompt in the conversation.
-            let remaining_users = messages[idx + 1..]
-                .iter()
-                .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-                .count();
-            if role == "user" && remaining_users == 0 {
-                break;
-            }
-            let removed = messages.remove(idx);
-            total = total.saturating_sub(msg_content_len(&removed));
+    // Pass 2: Drop oldest prior `(user, assistant)` conversation history pairs strictly BEFORE
+    // `current_turn_user_idx`, preserving strict role alternation and never touching the current turn.
+    let mut active_user_idx = current_turn_user_idx;
+    while total > budget.max_total_chars && active_user_idx >= 3 {
+        let r1 = messages[1].get("role").and_then(Value::as_str).unwrap_or("");
+        let r2 = messages[2].get("role").and_then(Value::as_str).unwrap_or("");
+        let has_tc = messages[2]
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if r1 == "user" && r2 == "assistant" && !has_tc {
+            let removed_u = messages.remove(1);
+            let removed_a = messages.remove(1);
+            total = total
+                .saturating_sub(msg_content_len(&removed_u))
+                .saturating_sub(msg_content_len(&removed_a));
+            active_user_idx -= 2;
+        } else {
+            break;
         }
     }
 
-    // Pass 3: Clamp individual oversized tool contents if one huge single response blew the budget.
+    // Pass 3: Clamp individual oversized tool contents if a single huge response blew the budget.
     if total > budget.max_total_chars {
         for msg in messages.iter_mut().skip(1) {
             if msg.get("role").and_then(Value::as_str) == Some("tool") {
                 let raw = msg.get("content").and_then(Value::as_str).unwrap_or("");
                 if raw.chars().count() > budget.max_observation_chars {
-                    let trimmed = truncate_chars(raw, budget.max_observation_chars);
                     let old_len = msg_content_len(msg);
+                    let trimmed = truncate_chars(raw, budget.max_observation_chars);
                     msg["content"] = json!(trimmed);
-                    total = total.saturating_sub(old_len.saturating_sub(msg_content_len(msg)));
+                    let new_len = msg_content_len(msg);
+                    total = total.saturating_add(new_len).saturating_sub(old_len);
                 }
             }
         }

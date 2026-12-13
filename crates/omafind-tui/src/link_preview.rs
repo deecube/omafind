@@ -9,11 +9,11 @@
 
 use crate::state::ThreadLinkThumb;
 use serde::{Deserialize, Serialize};
-use std::collections::{hash_map::DefaultHasher, HashMap};
-use std::fs;
-use std::hash::{Hash, Hasher};
-use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +27,8 @@ fn link_meta_memo() -> &'static Mutex<HashMap<String, CachedMetaVal>> {
 }
 
 const MAX_HTML_PEEK_BYTES: usize = 96 * 1024;
+const MAX_OEMBED_JSON_BYTES: usize = 64 * 1024;
+const MAX_PUBLIC_REDIRECTS: usize = 4;
 const CACHE_TTL_SECS: i64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,9 +61,7 @@ fn cache_dir() -> PathBuf {
 }
 
 fn url_cache_stem(url: &str) -> String {
-    let mut h = DefaultHasher::new();
-    url.hash(&mut h);
-    format!("{:016x}", h.finish())
+    omafind_core::util::sha256_hex(url)[..32].to_string()
 }
 
 fn now_unix_secs() -> i64 {
@@ -103,7 +103,11 @@ pub fn extract_public_https_urls(text: &str) -> Vec<String> {
 pub fn url_host(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
     let auth = rest.split(['/', '?', '#']).next()?;
-    if auth.is_empty() || auth.contains('@') {
+    if auth.is_empty()
+        || auth.contains('@')
+        || auth.contains('\\')
+        || auth.chars().any(char::is_control)
+    {
         return None;
     }
     if let Some(bracketed) = auth.strip_prefix('[') {
@@ -120,31 +124,182 @@ pub fn url_domain_display(url: &str) -> String {
         .to_string()
 }
 
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10
+    let is_this_network = a == 0; // 0.0.0.0/8
+    let is_benchmark = a == 198 && (b == 18 || b == 19); // 198.18.0.0/15
+    let is_reserved = a >= 240; // 240.0.0.0/4 + broadcast
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0; // 192.0.0.0/24
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && !v4.is_documentation()
+        && !is_cgnat
+        && !is_this_network
+        && !is_benchmark
+        && !is_reserved
+        && !is_ietf_protocol
+}
+
+/// True only when `ip` is a globally routable public unicast IPv4/IPv6 address.
+/// Blocks loopback, RFC1918, CGNAT, link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`),
+/// IPv4-mapped IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`), documentation, and multicast ranges.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            if is_nat64_well_known {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_public_ipv4(embedded);
+            }
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unique_local()
+                && !v6.is_multicast()
+                && !is_link_local
+                && !is_site_local
+                && !is_doc
+        }
+    }
+}
+
 pub fn is_safe_public_https_url(url: &str) -> bool {
-    let Some(host_raw) = url_host(url) else {
+    if url.contains('\\') || url.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };
-    let host = host_raw.trim().to_ascii_lowercase();
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    let host = unbracketed.trim().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".local")
         || host.ends_with(".internal")
         || host.ends_with(".localhost")
+        || host.ends_with(".home.arpa")
     {
         return false;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                !v4.is_private()
-                    && !v4.is_loopback()
-                    && !v4.is_link_local()
-                    && !v4.is_unspecified()
-            }
-            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unique_local(),
-        };
+        return is_public_ip(ip);
     }
     host.contains('.')
+}
+
+/// Performs an SSRF-hardened HTTPS `GET` with manual redirect validation and DNS-pinned socket
+/// addresses: every redirect hop and every DNS-resolved IP must pass `is_safe_public_https_url`
+/// and `is_public_ip`, preventing DNS rebinding and private-network redirects.
+pub(crate) async fn fetch_public_https_checked(
+    start_url: &str,
+    accept: &str,
+    user_agent: &str,
+    timeout: Duration,
+) -> Result<(reqwest::Response, String), String> {
+    let mut current_url = start_url.trim().to_string();
+    for hop in 0..=MAX_PUBLIC_REDIRECTS {
+        if !is_safe_public_https_url(&current_url) {
+            return Err("Blocked unsafe or non-public HTTPS URL.".into());
+        }
+        let parsed =
+            reqwest::Url::parse(&current_url).map_err(|e| format!("Invalid URL: {e}"))?;
+        let raw_host = parsed
+            .host_str()
+            .ok_or_else(|| "URL missing host.".to_string())?;
+        let host_unbracketed = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let port = parsed.port_or_known_default().unwrap_or(443);
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(user_agent);
+
+        if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+            if !is_public_ip(ip) {
+                return Err("Blocked non-public IP address.".into());
+            }
+        } else {
+            let resolved = tokio::time::timeout(
+                timeout,
+                tokio::net::lookup_host((host_unbracketed, port)),
+            )
+            .await
+            .map_err(|_| "DNS lookup timed out.".to_string())?
+            .map_err(|e| format!("DNS lookup failed: {e}"))?;
+            let addrs: Vec<std::net::SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err("DNS returned no addresses.".into());
+            }
+            if !addrs.iter().all(|a| is_public_ip(a.ip())) {
+                return Err("Blocked URL resolving to a private or non-public IP.".into());
+            }
+            builder = builder.resolve_to_addrs(host_unbracketed, &addrs);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client
+            .get(&current_url)
+            .header(reqwest::header::ACCEPT, accept)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP request failed: {e}"))?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_PUBLIC_REDIRECTS {
+                return Err("Too many HTTP redirects.".into());
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(format!("Redirect {} missing Location header.", resp.status()));
+            };
+            let next = parsed
+                .join(loc.trim())
+                .map_err(|e| format!("Invalid redirect target: {e}"))?;
+            current_url = next.to_string();
+            continue;
+        }
+        return Ok((resp, current_url));
+    }
+    Err("Too many HTTP redirects.".into())
 }
 
 /// Extracts a clean YouTube video ID from `youtube.com/watch?v=`, `/live/`, `/shorts/`,
@@ -271,7 +426,15 @@ pub fn decode_html_entities(raw: &str) -> String {
         rest = &after[1..];
     }
     out.push_str(rest);
-    out.replace('\u{a0}', " ").trim().to_string()
+    let cleaned: String = out
+        .chars()
+        .filter_map(|ch| match ch {
+            '\u{a0}' | '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.trim().to_string()
 }
 
 pub fn clean_link_title(raw: &str, site_name: Option<&str>) -> String {
@@ -586,8 +749,30 @@ fn persist_link_meta(
     };
     if let Ok(json) = serde_json::to_string(&meta) {
         let meta_path = dir.join(format!("{stem}.json"));
-        if fs::write(&meta_path, json).is_ok() {
-            let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600));
+        let tmp_path = dir.join(format!(
+            ".{stem}.{}.tmp",
+            omafind_core::util::generate_random_hex(6)
+        ));
+        let write_res = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .and_then(|mut f| f.write_all(json.as_bytes()));
+        let renamed = match write_res {
+            Ok(()) => match fs::rename(&tmp_path, &meta_path) {
+                Ok(()) => true,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    false
+                }
+            },
+            Err(_) => {
+                let _ = fs::remove_file(&tmp_path);
+                false
+            }
+        };
+        if renamed {
             if let Ok(mut memo) = link_meta_memo().lock() {
                 if memo.len() >= 512 {
                     memo.clear();
@@ -613,35 +798,54 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
 
     let domain = url_domain_display(&url);
     if let Some(yt_id) = parse_youtube_video_id(&url) {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .user_agent("omafind/0.6 (Linux desktop assistant; +https://omarchy.org)")
-            .build()
-            .ok()?;
         let oembed_url = format!(
             "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={yt_id}&format=json"
         );
-        if let Ok(resp) = client.get(&oembed_url).send().await {
+        if let Ok((mut resp, _)) = fetch_public_https_checked(
+            &oembed_url,
+            "application/json",
+            "omafind/0.6 (Linux desktop assistant; +https://omarchy.org)",
+            Duration::from_secs(3),
+        )
+        .await
+        {
             if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    let title = val
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| clean_meta_text(s, 120));
-                    let author = val
-                        .get("author_name")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| clean_meta_text(s, 48));
-                    let site_name = author.map(|a| format!("YouTube · {a}"));
-                    if title.is_some() {
-                        persist_link_meta(&url, &domain, title.as_deref(), site_name.as_deref(), None);
-                        return Some(ThreadLinkThumb {
-                            url,
-                            domain,
-                            title,
-                            site_name,
-                            description: None,
-                        });
+                let mut body = Vec::new();
+                let mut truncated = false;
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if body.len().saturating_add(chunk.len()) > MAX_OEMBED_JSON_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                if !truncated {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        let title = val
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| clean_meta_text(s, 120));
+                        let author = val
+                            .get("author_name")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| clean_meta_text(s, 48));
+                        let site_name = author.map(|a| format!("YouTube · {a}"));
+                        if title.is_some() {
+                            persist_link_meta(
+                                &url,
+                                &domain,
+                                title.as_deref(),
+                                site_name.as_deref(),
+                                None,
+                            );
+                            return Some(ThreadLinkThumb {
+                                url,
+                                domain,
+                                title,
+                                site_name,
+                                description: None,
+                            });
+                        }
                     }
                 }
             }
@@ -653,23 +857,15 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
         return None;
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) omafind/0.6")
-        .build()
-        .ok()?;
-    let mut resp = client
-        .get(&url)
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
-        )
-        .send()
-        .await
-        .ok()?;
-    let final_url = resp.url().to_string();
-    if !is_safe_public_https_url(&final_url) || !resp.status().is_success() {
+    let (mut resp, final_url) = fetch_public_https_checked(
+        &url,
+        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5",
+        "Mozilla/5.0 (X11; Linux x86_64) omafind/0.6",
+        Duration::from_secs(4),
+    )
+    .await
+    .ok()?;
+    if !resp.status().is_success() {
         return None;
     }
     let ct = resp
@@ -684,12 +880,20 @@ pub async fn resolve_link_thumbnail(url: String) -> Option<ThreadLinkThumb> {
 
     let mut html_bytes = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
-        html_bytes.extend_from_slice(&chunk);
+        let prev_len = html_bytes.len();
+        let remaining = MAX_HTML_PEEK_BYTES.saturating_sub(prev_len);
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        html_bytes.extend_from_slice(&chunk[..take]);
         if html_bytes.len() >= MAX_HTML_PEEK_BYTES {
             break;
         }
-        let peek = String::from_utf8_lossy(&html_bytes);
-        if peek.to_ascii_lowercase().contains("</head>") {
+        // Only scan the newly appended tail (+7 bytes overlap for `</head>` split across chunks).
+        let scan_start = prev_len.saturating_sub(7);
+        let tail = String::from_utf8_lossy(&html_bytes[scan_start..]);
+        if tail.to_ascii_lowercase().contains("</head>") {
             break;
         }
     }
@@ -801,6 +1005,56 @@ mod tests {
                 None,
             ),
             ""
+        );
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_private_ipv6_mapped_cgnat_userinfo_and_control_chars() {
+        for bad_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fc00::1",
+            "64:ff9b::127.0.0.1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(!is_public_ip(ip), "must block non-public IP: {bad_ip}");
+        }
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        for bad_url in [
+            "https://user:pass@example.com/a",
+            "https://localhost./secret",
+            "https://printer.local./status",
+            "https://router.home.arpa/admin",
+            "https://[::ffff:127.0.0.1]/meta",
+            "https://[fe80::1]/meta",
+            "https://0x7f000001/meta",
+            "https://example.com\\evil/x",
+            "https://example.com/a\nb",
+            "http://example.com/insecure",
+        ] {
+            assert!(
+                !is_safe_public_https_url(bad_url),
+                "must block unsafe URL: {bad_url}"
+            );
+        }
+        assert!(is_safe_public_https_url("https://example.org/news/123"));
+
+        // Terminal escape / control characters (literal or entity-encoded) must be stripped.
+        assert_eq!(
+            decode_html_entities("Title\x1b]52;c;abc\x07&#x1b;\tLine2\nEnd"),
+            "Title]52;c;abc Line2 End"
         );
     }
 }

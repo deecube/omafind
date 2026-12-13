@@ -20,9 +20,10 @@ pub use types::{
 
 use crate::ai::{
     build_chat_messages, build_user_context_prompt, build_web_deidentify_clues,
-    classify_privacy_route, extract_inline_draft, filter_context_for_query, prefers_local_only,
-    query_wants_images, resolve_reply_target_grounded, search_tavily, strip_inline_draft,
-    try_zero_llm_lookup, wants_email_draft, PrivacyRoute, ReplyTarget, WebSource,
+    classify_privacy_route, extract_inline_draft, filter_context_for_query, mentions_personal_data,
+    prefers_local_only, query_wants_images, resolve_reply_target_grounded, search_tavily,
+    strip_inline_draft, try_zero_llm_lookup, wants_email_draft, PrivacyRoute, ReplyTarget,
+    WebSource,
 };
 use crate::config::{OmafindConfig, PlannerMode};
 use crate::db::{ArtifactHit, DocumentHit, DraftRecord, MessageHit};
@@ -414,6 +415,7 @@ where
     let (mut docs, mut messages, artifacts, mut max_sens) =
         filter_context_for_query(effective_query, raw_docs, raw_messages, raw_artifacts);
 
+    let mut pinned_hydrated_tid: Option<String> = None;
     if let Some(pinned_tid) = pinned_thread_id {
         if messages.first().map(|m| m.thread_id.as_str()) != Some(pinned_tid) {
             if let Ok(DaemonResponse::ThreadMessages {
@@ -450,48 +452,51 @@ where
                         max_sens.max(Sensitivity::from_str_loose(&pinned_hit.sensitivity));
                     messages.retain(|existing| existing.thread_id != pinned_tid);
                     messages.insert(0, pinned_hit);
+                    pinned_hydrated_tid = Some(pinned_tid.to_string());
                 }
             }
         }
     }
 
     if let Some(m1) = messages.first_mut() {
-        let tid = *next_tool_id;
-        *next_tool_id += 1;
-        let t0 = Instant::now();
-        let label = if m1.subject.trim().is_empty() {
-            m1.chat_or_folder.clone()
-        } else {
-            m1.subject.clone()
-        };
-        on_event(AgentEvent::ToolStarted {
-            id: tid,
-            tool: "get_thread".into(),
-            arg: truncate_chars(&label, 44),
-        });
-        if let Ok(DaemonResponse::ThreadMessages {
-            messages: thread, ..
-        }) = ipc_call_resilient(&DaemonRequest::GetThread {
-            thread_id: m1.thread_id.clone(),
-            allow_private: true,
-            max_messages: 4,
-        })
-        .await
-        {
-            hydrate_thread_into_hit(m1, &thread, &cfg.connectors.email.email_address);
-            on_event(AgentEvent::ToolFinished {
+        if pinned_hydrated_tid.as_deref() != Some(m1.thread_id.as_str()) {
+            let tid = *next_tool_id;
+            *next_tool_id += 1;
+            let t0 = Instant::now();
+            let label = if m1.subject.trim().is_empty() {
+                m1.chat_or_folder.clone()
+            } else {
+                m1.subject.clone()
+            };
+            on_event(AgentEvent::ToolStarted {
                 id: tid,
-                summary: format!("{} msg hydrated", thread.len()),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                ok: true,
+                tool: "get_thread".into(),
+                arg: truncate_chars(&label, 44),
             });
-        } else {
-            on_event(AgentEvent::ToolFinished {
-                id: tid,
-                summary: "snippet used".into(),
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                ok: true,
-            });
+            if let Ok(DaemonResponse::ThreadMessages {
+                messages: thread, ..
+            }) = ipc_call_resilient(&DaemonRequest::GetThread {
+                thread_id: m1.thread_id.clone(),
+                allow_private: true,
+                max_messages: 4,
+            })
+            .await
+            {
+                hydrate_thread_into_hit(m1, &thread, &cfg.connectors.email.email_address);
+                on_event(AgentEvent::ToolFinished {
+                    id: tid,
+                    summary: format!("{} msg hydrated", thread.len()),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    ok: true,
+                });
+            } else {
+                on_event(AgentEvent::ToolFinished {
+                    id: tid,
+                    summary: "snippet used".into(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    ok: true,
+                });
+            }
         }
     }
 
@@ -511,6 +516,7 @@ where
     for img_path in explicit_imgs.iter().rev() {
         if !docs.iter().any(|d| d.path == *img_path) {
             if let Some(hit) = hydrate_document_via_ipc(img_path, Some(1), 3200, true).await {
+                max_sens = max_sens.max(Sensitivity::from_str_loose(&hit.sensitivity));
                 docs.insert(0, hit);
             } else if let Ok(Some(ex)) =
                 crate::extract::extract_document_text(std::path::Path::new(img_path), 25)
@@ -603,9 +609,6 @@ where
             .collect::<Vec<_>>()
             .join(" ")
             .to_ascii_lowercase();
-        if !norm_q.is_empty() {
-            executed_web_queries.insert(norm_q);
-        }
         on_event(AgentEvent::ToolStarted {
             id: tid,
             tool: "search_web".into(),
@@ -619,6 +622,9 @@ where
         )
         .await
         {
+            if !norm_q.is_empty() {
+                executed_web_queries.insert(norm_q);
+            }
             let cnt = r.sources.len();
             web_sources = r.sources;
             web_images = r.images;
@@ -647,7 +653,9 @@ where
         &web_sources,
         opts.extra_context.as_deref(),
     );
-    let include_turns = is_continuous && memory.active_sensitivity != Sensitivity::PrivateLocal;
+    let include_turns = is_continuous
+        && !memory.ever_touched_private
+        && memory.active_sensitivity != Sensitivity::PrivateLocal;
     let mut raw_msgs = build_react_seed_messages(None, &memory.turns, user_prompt, include_turns);
 
     let backend = ReactBackend::OpenAi {
@@ -807,6 +815,8 @@ where
                     web_sources: Vec::new(),
                 });
                 on_event(AgentEvent::Token(text.clone()));
+                memory.active_sensitivity = Sensitivity::PrivateLocal;
+                memory.ever_touched_private = true;
                 memory.record_turn(&opts.query, &text);
                 return Ok(AgentTurnOutcome {
                     answer: text,
@@ -837,7 +847,7 @@ where
         && !single_pinned_turn
         && should_plan_upfront(&effective_query, opts.force_plan, cfg.planner.mode);
 
-    let (mut docs, mut messages, artifacts, mut max_sens, ollama_health): (
+    let (mut docs, mut messages, mut artifacts, mut max_sens, ollama_health): (
         Vec<DocumentHit>,
         Vec<MessageHit>,
         Vec<ArtifactHit>,
@@ -850,7 +860,10 @@ where
         docs = Vec::new();
         messages = Vec::new();
         artifacts = Vec::new();
-        max_sens = if opts.local_only || prefers_local_only(&effective_query) {
+        max_sens = if opts.local_only
+            || prefers_local_only(&effective_query)
+            || mentions_personal_data(&effective_query)
+        {
             Sensitivity::PrivateLocal
         } else {
             memory.active_sensitivity
@@ -908,6 +921,9 @@ where
         &cfg.connectors.email.email_address,
     );
     memory.active_sensitivity = memory.active_sensitivity.max(max_sens);
+    if memory.active_sensitivity == Sensitivity::PrivateLocal {
+        memory.ever_touched_private = true;
+    }
     let mut local_sources = format_local_sources(&docs, &messages);
 
     // 4. Tier 0: Zero-LLM Instant Lookup.
@@ -961,7 +977,10 @@ where
     // 5. Privacy Route Classification.
     let allow_web = !opts.local_only;
     let has_tavily = ai_creds.tavily_api_key.is_some();
-    if prefers_local_only(&effective_query) && docs.is_empty() && messages.is_empty() {
+    if (prefers_local_only(&effective_query) || mentions_personal_data(&effective_query))
+        && docs.is_empty()
+        && messages.is_empty()
+    {
         max_sens = max_sens.max(Sensitivity::PrivateLocal);
     }
     let route = if opts.local_only {
@@ -974,14 +993,16 @@ where
         classify_privacy_route(&effective_query, max_sens, has_tavily, allow_web)
     };
 
-    let must_stay_local = (route == PrivacyRoute::LocalOllama
-        || max_sens == Sensitivity::PrivateLocal
-        || opts.local_only)
-        && !opts.allow_cloud_once;
+    let must_stay_local = opts.local_only
+        || ((route == PrivacyRoute::LocalOllama || max_sens == Sensitivity::PrivateLocal)
+            && !opts.allow_cloud_once);
 
     let cloud_key = ai_creds.api_key_for_provider(&cfg.ai.provider);
-    let use_local =
-        must_stay_local || opts.force_plan || cfg.ai.provider == "ollama" || cloud_key.is_none();
+    let use_local = must_stay_local
+        || opts.force_plan
+        || (run_dag_plan && mentions_personal_data(&effective_query))
+        || cfg.ai.provider == "ollama"
+        || cloud_key.is_none();
 
     if !run_dag_plan && !d1_hydrated {
         if let Some(d1) = docs.first_mut() {
@@ -1175,7 +1196,7 @@ where
             }),
         };
 
-        if let Some((plan, sanitized_prompt)) = plan_result {
+        if let Some((plan, sanitized_prompt)) = plan_result.filter(|(p, _)| !p.steps.is_empty()) {
             ran_dag_plan = true;
             let compile_ms = pt0.elapsed().as_millis() as u64;
             let short_src = plan
@@ -1243,22 +1264,51 @@ where
 
             dag_attempted_web = dag_out.attempted_web;
 
-            for m in dag_out.messages.into_iter().rev() {
-                messages.retain(|existing| {
-                    existing.id != m.id
-                        && (m.thread_id.is_empty() || existing.thread_id != m.thread_id)
-                });
-                messages.insert(0, m);
+            // Merge DAG results preferring hydrated threads/docs (Wave 2) over raw search snippets
+            // (Wave 1) while preserving priority order.
+            let mut merged_msgs: Vec<MessageHit> =
+                Vec::with_capacity(dag_out.messages.len() + messages.len());
+            for m in dag_out.messages.into_iter().chain(messages) {
+                if let Some(existing) = merged_msgs.iter_mut().find(|e| {
+                    e.id == m.id || (!m.thread_id.is_empty() && e.thread_id == m.thread_id)
+                }) {
+                    let incoming_hydrated = dag_out.hydrated_threads.contains(&m.thread_id)
+                        && (m.snippet.len() > existing.snippet.len() || m.score > existing.score);
+                    if incoming_hydrated {
+                        *existing = m;
+                    }
+                } else {
+                    merged_msgs.push(m);
+                }
             }
-            messages.truncate(8);
+            merged_msgs.truncate(8);
+            messages = merged_msgs;
 
-            for d in dag_out.docs.into_iter().rev() {
-                docs.retain(|existing| {
-                    !(existing.path == d.path && existing.start_line == d.start_line)
-                });
-                docs.insert(0, d);
+            let mut merged_docs: Vec<DocumentHit> =
+                Vec::with_capacity(dag_out.docs.len() + docs.len());
+            for d in dag_out.docs.into_iter().chain(docs) {
+                if let Some(existing) = merged_docs.iter_mut().find(|e| {
+                    e.path == d.path
+                        && (e.start_line == d.start_line || dag_out.hydrated_docs.contains(&d.path))
+                }) {
+                    let incoming_hydrated = dag_out.hydrated_docs.contains(&d.path)
+                        && (d.snippet.len() > existing.snippet.len() || d.score > existing.score);
+                    if incoming_hydrated {
+                        *existing = d;
+                    }
+                } else {
+                    merged_docs.push(d);
+                }
             }
-            docs.truncate(8);
+            merged_docs.truncate(8);
+            docs = merged_docs;
+
+            for d in &docs {
+                max_sens = max_sens.max(Sensitivity::from_str_loose(&d.sensitivity));
+            }
+            for m in &messages {
+                max_sens = max_sens.max(Sensitivity::from_str_loose(&m.sensitivity));
+            }
 
             for w in dag_out.web_sources {
                 if !web_sources.iter().any(|existing| existing.url == w.url) {
@@ -1319,6 +1369,8 @@ where
                     &cfg.connectors.email.email_address,
                 );
                 memory.active_sensitivity = Sensitivity::PrivateLocal;
+                memory.ever_touched_private = true;
+                max_sens = max_sens.max(Sensitivity::PrivateLocal);
                 local_sources = format_local_sources(&docs, &messages);
                 if plan.intent == PlanIntent::Lookup
                     && !opts.force_llm
@@ -1360,6 +1412,39 @@ where
             }
         } else {
             on_event(AgentEvent::PlanAbandoned);
+            if plan_upfront && docs.is_empty() && messages.is_empty() {
+                if let Ok((fb_docs, fb_msgs, fb_arts, fb_sens, _)) = execute_unified_local_recall(
+                    &opts.query,
+                    &effective_query,
+                    decision.pinned_thread_id.as_deref(),
+                    cfg,
+                    &mut next_tool_id,
+                    &mut on_event,
+                )
+                .await
+                {
+                    docs = fb_docs;
+                    messages = fb_msgs;
+                    artifacts = fb_arts;
+                    max_sens = max_sens.max(fb_sens);
+                    is_continuous =
+                        memory.is_context_continuous(was_coref_rewritten, &docs, &messages);
+                    if !is_continuous && (!docs.is_empty() || !messages.is_empty()) {
+                        memory.reset_focus_for_topic_shift();
+                    }
+                    memory.record_entities_with_self(
+                        &docs,
+                        &messages,
+                        None,
+                        &cfg.connectors.email.email_address,
+                    );
+                    memory.active_sensitivity = memory.active_sensitivity.max(max_sens);
+                    if memory.active_sensitivity == Sensitivity::PrivateLocal {
+                        memory.ever_touched_private = true;
+                    }
+                    local_sources = format_local_sources(&docs, &messages);
+                }
+            }
         }
     }
 
@@ -1385,6 +1470,11 @@ where
         } else {
             build_web_deidentify_clues(&docs, &messages)
         };
+        let has_private_context = max_sens == Sensitivity::PrivateLocal
+            || !messages.is_empty()
+            || docs
+                .iter()
+                .any(|d| Sensitivity::from_str_loose(&d.sensitivity) == Sensitivity::PrivateLocal);
         let public_q = match ipc_call_resilient(&DaemonRequest::DeidentifyForWeb {
             query: effective_query.clone(),
             snippets,
@@ -1392,60 +1482,64 @@ where
         .await
         {
             Ok(DaemonResponse::DeidentifiedQuery { public_query }) => public_query,
+            _ if has_private_context => String::new(),
             _ => redact_secrets(&effective_query),
         };
-        let tid = next_tool_id;
-        next_tool_id += 1;
-        let t0 = Instant::now();
-        on_event(AgentEvent::ToolStarted {
-            id: tid,
-            tool: "search_web".into(),
-            arg: truncate_chars(&public_q, 48),
-        });
-        match search_tavily(
-            ai_creds.tavily_api_key.as_deref().unwrap_or_default(),
-            &public_q,
-            cfg.ai.web_search_max_results,
-            wants_images,
-        )
-        .await
-        {
-            Ok(r) => {
-                let cnt = r.sources.len();
-                let img_cnt = r.images.len();
-                web_sources = r.sources;
-                web_images = r.images;
-                if needs_public_web_images && (!web_sources.is_empty() || !web_images.is_empty()) {
-                    docs.retain(|d| {
-                        d.source_type == "image"
-                            || crate::extract::is_image_file(std::path::Path::new(&d.path))
-                    });
-                    local_sources = format_local_sources(&docs, &messages);
-                    route_label = if local_sources.is_empty() {
-                        "web · tavily".into()
+        if !public_q.trim().is_empty() {
+            let tid = next_tool_id;
+            next_tool_id += 1;
+            let t0 = Instant::now();
+            on_event(AgentEvent::ToolStarted {
+                id: tid,
+                tool: "search_web".into(),
+                arg: truncate_chars(&public_q, 48),
+            });
+            match search_tavily(
+                ai_creds.tavily_api_key.as_deref().unwrap_or_default(),
+                &public_q,
+                cfg.ai.web_search_max_results,
+                wants_images,
+            )
+            .await
+            {
+                Ok(r) => {
+                    let cnt = r.sources.len();
+                    let img_cnt = r.images.len();
+                    web_sources = r.sources;
+                    web_images = r.images;
+                    if needs_public_web_images && (!web_sources.is_empty() || !web_images.is_empty())
+                    {
+                        docs.retain(|d| {
+                            d.source_type == "image"
+                                || crate::extract::is_image_file(std::path::Path::new(&d.path))
+                        });
+                        local_sources = format_local_sources(&docs, &messages);
+                        route_label = if local_sources.is_empty() {
+                            "web · tavily".into()
+                        } else {
+                            PrivacyRoute::HybridSplit.label().to_string()
+                        };
+                    }
+                    let summary = if img_cnt > 0 {
+                        format!("{cnt} web · {img_cnt} image(s)")
                     } else {
-                        PrivacyRoute::HybridSplit.label().to_string()
+                        format!("{cnt} web result(s)")
                     };
+                    on_event(AgentEvent::ToolFinished {
+                        id: tid,
+                        summary,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        ok: true,
+                    });
                 }
-                let summary = if img_cnt > 0 {
-                    format!("{cnt} web · {img_cnt} image(s)")
-                } else {
-                    format!("{cnt} web result(s)")
-                };
-                on_event(AgentEvent::ToolFinished {
-                    id: tid,
-                    summary,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ok: true,
-                });
-            }
-            Err(e) => {
-                on_event(AgentEvent::ToolFinished {
-                    id: tid,
-                    summary: format!("web error: {e}"),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ok: false,
-                });
+                Err(e) => {
+                    on_event(AgentEvent::ToolFinished {
+                        id: tid,
+                        summary: format!("web error: {e}"),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        ok: false,
+                    });
+                }
             }
         }
     }
@@ -1490,7 +1584,12 @@ where
             true,
         );
 
-        let verified_recipients = collect_verified_recipients(&effective_query, &messages);
+        let verified_recipients = collect_verified_recipients(
+            &effective_query,
+            &messages,
+            Some(&cfg.connectors.email.email_address),
+        );
+        let pre_react_memory = memory.clone();
         let mut exec_ctx = ToolExecCtx {
             cfg,
             creds: ai_creds,
@@ -1537,7 +1636,17 @@ where
             on_event(AgentEvent::DraftCreated(dr.clone()));
         }
 
-        is_continuous = memory.is_context_continuous(was_coref_rewritten, &docs, &messages);
+        is_continuous = pre_react_memory.is_context_continuous(was_coref_rewritten, &docs, &messages);
+        if docs
+            .iter()
+            .any(|d| Sensitivity::from_str_loose(&d.sensitivity) == Sensitivity::PrivateLocal)
+            || messages
+                .iter()
+                .any(|m| Sensitivity::from_str_loose(&m.sensitivity) == Sensitivity::PrivateLocal)
+        {
+            memory.active_sensitivity = Sensitivity::PrivateLocal;
+            memory.ever_touched_private = true;
+        }
 
         on_event(AgentEvent::RouteSelected {
             route_label: route_label.clone(),
@@ -1564,6 +1673,8 @@ where
                 &mut on_event,
             )
             .await?
+        } else if let Some(err) = react_out.last_error {
+            return Err(err);
         } else {
             let empty_msg = format!(
                 "No matching local documents, emails, or WhatsApp messages were found in your index for **\"{}\"**.",
@@ -1588,9 +1699,11 @@ where
     }
 
     // Standard grounded local synthesis (1 fast Ollama pass + schema-constrained drafts).
-    on_event(AgentEvent::PlanSynthesisUpdated {
-        status: PlanStepStatus::Running,
-    });
+    if ran_dag_plan {
+        on_event(AgentEvent::PlanSynthesisUpdated {
+            status: PlanStepStatus::Running,
+        });
+    }
     on_event(AgentEvent::RouteSelected {
         route_label: route_label.clone(),
         model_label: model_label.clone(),
@@ -1621,6 +1734,7 @@ where
         } = &reply_target
         {
             let tid = next_tool_id;
+            next_tool_id += 1;
             let dt0 = Instant::now();
             on_event(AgentEvent::ToolStarted {
                 id: tid,
@@ -1683,9 +1797,11 @@ where
                     });
                 }
 
-                on_event(AgentEvent::PlanSynthesisUpdated {
-                    status: PlanStepStatus::Completed,
-                });
+                if ran_dag_plan {
+                    on_event(AgentEvent::PlanSynthesisUpdated {
+                        status: PlanStepStatus::Completed,
+                    });
+                }
                 on_event(AgentEvent::Token(answer.clone()));
                 memory.record_turn(&opts.query, &answer);
                 return Ok(AgentTurnOutcome {
@@ -1801,9 +1917,11 @@ where
                     });
                 }
 
-                on_event(AgentEvent::PlanSynthesisUpdated {
-                    status: PlanStepStatus::Completed,
-                });
+                if ran_dag_plan {
+                    on_event(AgentEvent::PlanSynthesisUpdated {
+                        status: PlanStepStatus::Completed,
+                    });
+                }
                 on_event(AgentEvent::Token(answer.clone()));
                 memory.record_turn(&opts.query, &answer);
                 return Ok(AgentTurnOutcome {
@@ -1863,14 +1981,29 @@ where
         }
     }
     let chat_msgs = build_chat_messages(scoped_history, user_prompt);
-    let full = ollama
+    let full = match ollama
         .chat_stream(&cfg.ollama.chat_model, &chat_msgs, |tok| {
             on_event(AgentEvent::Token(tok.to_string()));
         })
-        .await?;
-    on_event(AgentEvent::PlanSynthesisUpdated {
-        status: PlanStepStatus::Completed,
-    });
+        .await
+    {
+        Ok(text) => {
+            if ran_dag_plan {
+                on_event(AgentEvent::PlanSynthesisUpdated {
+                    status: PlanStepStatus::Completed,
+                });
+            }
+            text
+        }
+        Err(e) => {
+            if ran_dag_plan {
+                on_event(AgentEvent::PlanSynthesisUpdated {
+                    status: PlanStepStatus::Failed,
+                });
+            }
+            return Err(e);
+        }
+    };
 
     if allow_draft
         && created_draft.is_none()
@@ -1880,9 +2013,16 @@ where
         )
     {
         if let Some(mut suggested) = extract_inline_draft(&full) {
-            let verified = collect_verified_recipients(&effective_query, &messages);
+            let verified = collect_verified_recipients(
+                &effective_query,
+                &messages,
+                Some(&cfg.connectors.email.email_address),
+            );
             suggested
                 .to
+                .retain(|a| verified.iter().any(|v| v.eq_ignore_ascii_case(a.trim())));
+            suggested
+                .cc
                 .retain(|a| verified.iter().any(|v| v.eq_ignore_ascii_case(a.trim())));
             if suggested.to.is_empty() {
                 if let ReplyTarget::EmailReply { ref to_addr, .. }
@@ -1903,7 +2043,7 @@ where
                         cc: suggested.cc,
                         subject: suggested.subject,
                         body: suggested.body,
-                        attachments: suggested.attachments,
+                        attachments: Vec::new(),
                         reply_to_message_id: reply_to,
                     })
                     .await
@@ -2376,5 +2516,44 @@ Enterprise business intelligence in regulated banks faces an economic impasse.";
                 .await;
         assert!(batch2.all_cached);
         assert!(batch2.observations[0].2.contains("turn cache"));
+    }
+
+    #[test]
+    fn compact_messages_protects_real_user_turn_across_steering_and_is_idempotent() {
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "SYS" }),
+            json!({ "role": "user", "content": "OLD_Q" }),
+            json!({ "role": "assistant", "content": "OLD_A" }),
+            json!({ "role": "user", "content": "CURRENT_USER_QUESTION" }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{"id": "t1"}] }),
+            json!({ "role": "tool", "content": "X".repeat(600) }),
+            json!({ "role": "assistant", "content": "", "tool_calls": [{"id": "t2"}] }),
+            json!({ "role": "tool", "content": "FRESH_OBS" }),
+            json!({ "role": "user", "content": "You already ran that tool. Synthesize now." }),
+        ];
+        let budget = ContextBudget {
+            max_total_chars: 420,
+            max_observation_chars: 180,
+        };
+        compact_messages_to_budget(&mut msgs, budget);
+        compact_messages_to_budget(&mut msgs, budget);
+
+        assert_eq!(msgs[0]["content"], "SYS");
+        assert!(
+            msgs.iter().any(|m| m["content"] == "CURRENT_USER_QUESTION"),
+            "current user turn must survive even when followed by a steering user message: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["content"] == "FRESH_OBS"),
+            "latest tool round must remain intact: {msgs:?}"
+        );
+        for m in &msgs {
+            if let Some(c) = m["content"].as_str() {
+                assert!(
+                    c.matches("[compacted earlier tool output]").count() <= 1,
+                    "compaction must be idempotent: {c}"
+                );
+            }
+        }
     }
 }

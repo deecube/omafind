@@ -102,6 +102,17 @@ fn extract_context_info(base: &wa::Message) -> Option<&wa::ContextInfo> {
         })
 }
 
+/// Validates a WhatsApp CDN `direct_path` to prevent SSRF / host-smuggling via
+/// `format!("https://{host}{direct_path}...")` (e.g. `.attacker.com/x` or `@attacker.com/x`).
+pub(crate) fn is_valid_wa_direct_path(dp: &str) -> bool {
+    dp.starts_with('/')
+        && !dp.starts_with("//")
+        && !dp.contains('\\')
+        && !dp.contains('@')
+        && !dp.split(['/', '?', '#']).any(|seg| seg == "..")
+        && !dp.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_media_ref(
     kind: WaMediaKind,
@@ -113,10 +124,12 @@ fn build_media_ref(
     mime_type: Option<&str>,
     file_name: Option<&str>,
 ) -> Option<WaMediaRef> {
-    let dp = direct_path.map(str::trim).filter(|s| !s.is_empty())?;
-    let mk = media_key.filter(|b| !b.is_empty())?;
-    let sha = file_sha256.filter(|b| !b.is_empty())?;
-    let enc_sha = file_enc_sha256.filter(|b| !b.is_empty())?;
+    let dp = direct_path
+        .map(str::trim)
+        .filter(|s| is_valid_wa_direct_path(s))?;
+    let mk = media_key.filter(|b| b.len() == 32)?;
+    let sha = file_sha256.filter(|b| b.len() == 32)?;
+    let enc_sha = file_enc_sha256.filter(|b| b.len() == 32)?;
     Some(WaMediaRef {
         kind,
         direct_path: dp.to_string(),
@@ -130,8 +143,9 @@ fn build_media_ref(
             .map(ToString::to_string),
         file_name: file_name
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+            .and_then(|s| std::path::Path::new(s).file_name().and_then(|n| n.to_str()))
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -279,8 +293,15 @@ pub(crate) fn extract_wa_content(msg: &wa::Message) -> (Option<String>, Vec<Stri
     let (base, _) = unwrap_wa_message_and_target_id(msg, "");
     let mut attachments = Vec::new();
     if let Some(doc) = base.document_message.as_option() {
-        if let Some(name) = doc.file_name.as_deref().filter(|s| !s.is_empty()) {
-            attachments.push(name.to_string());
+        if let Some(raw_name) = doc.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let base_name = std::path::Path::new(raw_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(raw_name);
+            let clean: String = base_name.chars().filter(|c| !c.is_control()).collect();
+            if !clean.is_empty() {
+                attachments.push(clean);
+            }
         }
     }
 
@@ -290,12 +311,7 @@ pub(crate) fn extract_wa_content(msg: &wa::Message) -> (Option<String>, Vec<Stri
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    if let Some(ext) = base.extended_text_message.as_option() {
-        if let Some(quoted) = ext
-            .context_info
-            .as_option()
-            .and_then(|c| c.quoted_message.as_option())
-        {
+    if let Some(quoted) = extract_context_info(base).and_then(|c| c.quoted_message.as_option()) {
             if let Some(q_text) = quoted
                 .text_content()
                 .or_else(|| quoted.get_caption())
@@ -308,7 +324,6 @@ pub(crate) fn extract_wa_content(msg: &wa::Message) -> (Option<String>, Vec<Stri
                     None => quote_line,
                 });
             }
-        }
     }
 
     if primary.is_none() {
@@ -535,10 +550,15 @@ pub(crate) fn build_wa_history_message_input(
     let msg_id = key.id.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
     let msg = web_msg.message.as_option()?;
 
+    let now_cap = omafind_core::util::unix_secs().saturating_add(86_400);
+    let normalize_ts = |raw: u64| -> i64 {
+        let secs = if raw > 10_000_000_000 { raw / 1000 } else { raw };
+        i64::try_from(secs).unwrap_or(now_cap).min(now_cap)
+    };
     let ts = web_msg
         .message_timestamp
-        .map(|u| u as i64)
-        .or_else(|| conv.last_msg_timestamp.map(|u| u as i64))
+        .map(normalize_ts)
+        .or_else(|| conv.last_msg_timestamp.map(normalize_ts))
         .unwrap_or(0);
     if cutoff_unix > 0 && ts > 0 && ts < cutoff_unix {
         return None;
@@ -612,4 +632,31 @@ pub(crate) fn build_wa_history_message_input(
             .archived
             .unwrap_or_else(|| names.is_archived(chat_jid)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_path_validator_blocks_ssrf_host_tricks() {
+        assert!(is_valid_wa_direct_path(
+            "/v/t62.7118-24/12345_n.enc?ccb=11-4&oh=01_AbCd&oe=66000000"
+        ));
+        for bad in [
+            "",
+            ".evil.com/x",
+            "@evil.com/x",
+            "//evil.com/x",
+            "/v/../etc/passwd",
+            "/v/a\\b",
+            "/v/a\r\nHost: evil.com",
+            "https://mmg.whatsapp.net/v/1",
+        ] {
+            assert!(
+                !is_valid_wa_direct_path(bad),
+                "must reject unsafe direct_path: {bad:?}"
+            );
+        }
+    }
 }

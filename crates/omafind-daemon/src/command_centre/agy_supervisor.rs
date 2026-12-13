@@ -19,7 +19,7 @@ use super::parser::{extract_agy_session_from_quoted_reply, AgySessionTarget};
 use super::{
     audit_cc, notify_desktop, send_cc_reply, send_cc_reply_with_id, update_audit_entry, AuditUpdate,
 };
-use crate::agy_planner::find_agy_binary;
+use crate::agy_planner::{find_agy_binary, scrub_sensitive_child_env};
 use crate::state::DaemonState;
 use omafind_connectors::whatsapp::SelfCommandEnvelope;
 use omafind_core::db::RemoteAgySessionRecord;
@@ -54,6 +54,7 @@ pub(super) struct ConfirmedAgyInput {
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub resume_id: Option<String>,
+    pub plan_only: bool,
     pub ephemeral: bool,
 }
 
@@ -734,6 +735,7 @@ pub(super) async fn handle_agy_request(
             cwd: effective_cwd_str,
             model,
             resume_id: resume_session.map(|s| s.conversation_id),
+            plan_only: false,
             ephemeral,
         },
     )
@@ -751,6 +753,7 @@ pub(super) async fn execute_confirmed_agy(
         cwd,
         model,
         resume_id,
+        plan_only,
         ephemeral,
     } = input;
     let resume_session = resume_id.and_then(|id| {
@@ -768,7 +771,7 @@ pub(super) async fn execute_confirmed_agy(
             prompt,
             cwd,
             model,
-            plan_only: false,
+            plan_only,
             ephemeral,
             resume_session,
         },
@@ -902,11 +905,11 @@ pub(super) async fn execute_agy_task(
     .current_dir(&canon_workdir)
     .env("NO_COLOR", "1")
     .env("TERM", "dumb")
-    .env_remove("OMAFIND_SQLCIPHER_KEY")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    scrub_sensitive_child_env(&mut cmd);
 
     #[cfg(unix)]
     {
@@ -1158,12 +1161,23 @@ pub(super) async fn execute_agy_task(
 
     done_flag.store(true, Ordering::Release);
     let exit_code = match stop_reason {
-        RunStop::Eof => child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1),
+        RunStop::Eof => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(Ok(status)) => status.code().unwrap_or(-1),
+            Ok(Err(_)) => -1,
+            Err(_) => {
+                terminate_process_group_gracefully(&mut child, child_pid).await;
+                -1
+            }
+        },
         RunStop::TimedOut | RunStop::Killed => -1,
     };
     state.command_centre.gate.finish_job(&job_id);
 
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let stderr_bytes = tokio::time::timeout(Duration::from_secs(5), stderr_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let badge_base = match (params.plan_only, known_conv_id.as_deref()) {

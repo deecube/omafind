@@ -45,12 +45,13 @@ pub struct DaemonState {
     pub(crate) embed_warming: Arc<AtomicBool>,
     query_embed_cache: Mutex<VecDeque<(String, Vec<f32>)>>,
     health_cache: Mutex<Option<(Instant, OllamaHealth)>>,
-    health_refresh_in_flight: AtomicBool,
+    health_refresh_in_flight: Arc<AtomicBool>,
     stats_cache: Mutex<Option<(u64, Instant, IndexStats)>>,
-    stats_refresh_in_flight: AtomicBool,
+    stats_refresh_in_flight: Arc<AtomicBool>,
     recent_threads_cache: Mutex<Option<Vec<String>>>,
+    recent_threads_gen: AtomicU64,
     ai_cred_flags_cache: Mutex<Option<(Instant, bool, bool)>>,
-    ai_cred_flags_refresh_in_flight: AtomicBool,
+    ai_cred_flags_refresh_in_flight: Arc<AtomicBool>,
     entity_index_cache: RwLock<(u64, Arc<EntityIndex>)>,
     entity_rebuild_lock: Mutex<()>,
     update_seq: AtomicU64,
@@ -111,12 +112,13 @@ impl DaemonState {
             embed_warming: Arc::new(AtomicBool::new(false)),
             query_embed_cache: Mutex::new(VecDeque::with_capacity(QUERY_EMBED_CACHE_CAP)),
             health_cache: Mutex::new(None),
-            health_refresh_in_flight: AtomicBool::new(false),
+            health_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             stats_cache: Mutex::new(None),
-            stats_refresh_in_flight: AtomicBool::new(false),
+            stats_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             recent_threads_cache: Mutex::new(None),
+            recent_threads_gen: AtomicU64::new(1),
             ai_cred_flags_cache: Mutex::new(None),
-            ai_cred_flags_refresh_in_flight: AtomicBool::new(false),
+            ai_cred_flags_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             entity_index_cache: RwLock::new((0, Arc::new(EntityIndex::default()))),
             entity_rebuild_lock: Mutex::new(()),
             update_seq: AtomicU64::new(1),
@@ -192,14 +194,11 @@ impl DaemonState {
         Some((health.clone(), at.elapsed() < OLLAMA_HEALTH_CACHE_TTL))
     }
 
-    pub(crate) fn try_begin_health_refresh(&self) -> bool {
+    pub(crate) fn try_begin_health_refresh(&self) -> Option<ArcBusyFlagGuard> {
         self.health_refresh_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    pub(crate) fn finish_health_refresh(&self) {
-        self.health_refresh_in_flight.store(false, Ordering::Release);
+            .ok()
+            .map(|_| ArcBusyFlagGuard(Arc::clone(&self.health_refresh_in_flight)))
     }
 
     pub(crate) fn store_health(&self, health: &OllamaHealth) {
@@ -216,17 +215,19 @@ impl DaemonState {
         Some((stats.clone(), fresh))
     }
 
-    pub(crate) fn store_stats(&self, stats: &IndexStats) {
-        let cur_seq = self.update_seq.load(Ordering::Acquire);
+    pub(crate) fn store_stats_at_seq(&self, seq_before: u64, stats: &IndexStats) {
         if let Ok(mut guard) = self.stats_cache.lock() {
-            *guard = Some((cur_seq, Instant::now(), stats.clone()));
+            if guard.as_ref().is_none_or(|(prev_seq, _, _)| seq_before >= *prev_seq) {
+                *guard = Some((seq_before, Instant::now(), stats.clone()));
+            }
         }
     }
 
     pub(crate) fn refresh_stats_blocking(&self) -> Result<IndexStats, String> {
+        let seq_before = self.update_seq.load(Ordering::Acquire);
         let db = self.db_reader.lock().map_err(|e| e.to_string())?;
         let stats = db.stats(Some(&self.db_file))?;
-        self.store_stats(&stats);
+        self.store_stats_at_seq(seq_before, &stats);
         Ok(stats)
     }
 
@@ -238,11 +239,16 @@ impl DaemonState {
         {
             return;
         }
+        let guard = ArcBusyFlagGuard(Arc::clone(&self.stats_refresh_in_flight));
         let st = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let _ = st.refresh_stats_blocking();
-            st.stats_refresh_in_flight.store(false, Ordering::Release);
         });
+    }
+
+    pub(crate) fn recent_threads_gen(&self) -> u64 {
+        self.recent_threads_gen.load(Ordering::Acquire)
     }
 
     pub(crate) fn cached_recent_threads(&self, limit: usize) -> Option<Vec<String>> {
@@ -254,13 +260,16 @@ impl DaemonState {
         Some(cached.iter().take(limit).cloned().collect())
     }
 
-    pub(crate) fn store_recent_threads(&self, threads: &[String]) {
+    pub(crate) fn store_recent_threads(&self, gen_before: u64, threads: &[String]) {
         if let Ok(mut guard) = self.recent_threads_cache.lock() {
-            *guard = Some(threads.iter().take(10).cloned().collect());
+            if self.recent_threads_gen.load(Ordering::Acquire) == gen_before {
+                *guard = Some(threads.iter().take(10).cloned().collect());
+            }
         }
     }
 
     pub(crate) fn invalidate_recent_threads(&self) {
+        self.recent_threads_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.recent_threads_cache.lock() {
             *guard = None;
         }
@@ -314,16 +323,16 @@ impl DaemonState {
         {
             return;
         }
+        let guard = ArcBusyFlagGuard(Arc::clone(&self.ai_cred_flags_refresh_in_flight));
         let st = Arc::clone(self);
         tokio::spawn(async move {
+            let _guard = guard;
             let creds = st.vault.load_ai_credentials().await;
             let has_cloud = creds
                 .api_key_for_provider(&st.config.ai.provider)
                 .is_some();
             let has_tavily = creds.tavily_api_key.is_some();
             st.store_ai_cred_flags(has_cloud, has_tavily);
-            st.ai_cred_flags_refresh_in_flight
-                .store(false, Ordering::Release);
         });
     }
 }
@@ -333,5 +342,13 @@ pub(crate) struct BusyFlagGuard<'a>(pub(crate) &'a AtomicBool);
 impl Drop for BusyFlagGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct ArcBusyFlagGuard(pub(crate) Arc<AtomicBool>);
+
+impl Drop for ArcBusyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }

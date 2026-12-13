@@ -12,6 +12,7 @@ fn decode_html_entity(entity: &str) -> String {
         "quot" => "\"".into(),
         "apos" | "#39" => "'".into(),
         "nbsp" => " ".into(),
+        "zwnj" | "zwj" | "shy" => String::new(),
         _ if entity.starts_with("#x") || entity.starts_with("#X") => {
             u32::from_str_radix(&entity[2..], 16)
                 .ok()
@@ -36,37 +37,28 @@ pub(crate) fn html_to_text(html: &str) -> String {
     let mut out_chars = 0usize;
     let mut chars = html.char_indices().peekable();
     let mut skip_tag_depth: Option<&'static str> = None;
+    let mut in_head = false;
 
     while let Some((idx, ch)) = chars.next() {
         if out_chars >= MAX_BODY_CHARS {
             break;
         }
         if ch == '<' {
-            // HTML comments `<!-- ... -->`
-            if html[idx..].starts_with("<!--") {
-                let after_open = idx + 4;
-                let skip_until = html[after_open..]
-                    .find("-->")
-                    .map(|rel| after_open + rel + 3)
-                    .unwrap_or(html.len());
-                while let Some(&(j, _)) = chars.peek() {
-                    if j >= skip_until {
-                        break;
-                    }
-                    chars.next();
-                }
-                continue;
-            }
-
-            // Inside `<script>` / `<style>` / `<head>`, scan directly for the matching closing tag
-            // so `<` operators inside JS (`if (a < b)`) never swallow `</script>`.
+            // Inside `<script>` / `<style>` / `<noscript>`, scan raw bytes directly for the
+            // matching closing tag (avoiding UTF-8 char-boundary panics and tag-prefix bypasses).
             if let Some(skip_name) = skip_tag_depth {
                 let rest = &html[idx..];
-                if rest.len() > 2 + skip_name.len()
-                    && rest.as_bytes()[1] == b'/'
-                    && rest[2..2 + skip_name.len()].eq_ignore_ascii_case(skip_name)
-                {
-                    let after_name = idx + 2 + skip_name.len();
+                let rb = rest.as_bytes();
+                let end_off = 2 + skip_name.len();
+                let is_closing_match = rb.get(1) == Some(&b'/')
+                    && rb
+                        .get(2..end_off)
+                        .is_some_and(|b| b.eq_ignore_ascii_case(skip_name.as_bytes()))
+                    && rb
+                        .get(end_off)
+                        .is_none_or(|b| matches!(*b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
+                if is_closing_match {
+                    let after_name = idx + end_off;
                     if let Some(gt_rel) = html[after_name..].find('>') {
                         let end_pos = after_name + gt_rel + 1;
                         while let Some(&(j, _)) = chars.peek() {
@@ -76,6 +68,22 @@ pub(crate) fn html_to_text(html: &str) -> String {
                             chars.next();
                         }
                         skip_tag_depth = None;
+                    }
+                    continue;
+                }
+                continue;
+            }
+
+            // HTML comments `<!-- ... -->` (only outside `<script>`/`<style>`).
+            if html[idx..].starts_with("<!--") {
+                let after_open = idx + 4;
+                if let Some(rel) = html[after_open..].find("-->") {
+                    let skip_until = after_open + rel + 3;
+                    while let Some(&(j, _)) = chars.peek() {
+                        if j >= skip_until {
+                            break;
+                        }
+                        chars.next();
                     }
                 }
                 continue;
@@ -112,18 +120,35 @@ pub(crate) fn html_to_text(html: &str) -> String {
                 .to_ascii_lowercase();
             let is_closing = tag_trimmed.starts_with('/');
 
-            if !is_closing
-                && matches!(tag_name.as_str(), "script" | "style" | "head" | "noscript")
-            {
+            if tag_name == "head" {
+                in_head = !is_closing && !tag_trimmed.ends_with('/');
+                continue;
+            }
+
+            if !is_closing && matches!(tag_name.as_str(), "script" | "style" | "noscript") {
                 if !tag_trimmed.ends_with('/') {
                     skip_tag_depth = Some(match tag_name.as_str() {
                         "script" => "script",
                         "style" => "style",
-                        "head" => "head",
                         _ => "noscript",
                     });
                 }
                 continue;
+            }
+
+            // Per HTML5, `<head>` implicitly closes when any non-metadata body element opens.
+            if in_head {
+                if !is_closing
+                    && !tag_name.is_empty()
+                    && !matches!(
+                        tag_name.as_str(),
+                        "title" | "base" | "link" | "meta" | "template" | "html" | "!doctype"
+                    )
+                {
+                    in_head = false;
+                } else {
+                    continue;
+                }
             }
 
             if matches!(
@@ -152,7 +177,7 @@ pub(crate) fn html_to_text(html: &str) -> String {
             continue;
         }
 
-        if skip_tag_depth.is_some() {
+        if skip_tag_depth.is_some() || in_head {
             continue;
         }
 
@@ -179,13 +204,18 @@ pub(crate) fn html_to_text(html: &str) -> String {
                     chars.next();
                 }
                 let decoded = decode_html_entity(&entity);
-                out_chars += decoded.chars().count();
-                out.push_str(&decoded);
+                for dc in decoded.chars() {
+                    if dc == '\0' || is_zero_width_filler(dc) {
+                        continue;
+                    }
+                    out.push(dc);
+                    out_chars += 1;
+                }
                 continue;
             }
         }
 
-        if is_zero_width_filler(ch) {
+        if ch == '\0' || is_zero_width_filler(ch) {
             continue;
         }
 
@@ -249,6 +279,14 @@ mod tests {
     fn handles_unclosed_tag_with_multibyte_utf8_at_eof() {
         let html = "<p>Hello</p><é";
         assert_eq!(html_to_text(html), "Hello");
+    }
+
+    #[test]
+    fn handles_utf8_close_tag_in_head_and_implicit_body() {
+        let html = "<html><head><title>Meta</title></aaaé><p>Implicit body text</p></html>";
+        let txt = html_to_text(html);
+        assert!(txt.contains("Implicit body text"), "got: {txt}");
+        assert!(!txt.contains("Meta"), "head title should be skipped: {txt}");
     }
 
     #[test]

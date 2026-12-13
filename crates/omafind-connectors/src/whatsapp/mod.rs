@@ -256,8 +256,20 @@ impl WaSender {
     /// Downloads and decrypts an encrypted WhatsApp media attachment using `whatsapp-rust`'s
     /// verified AES-CBC + HMAC-SHA256 media pipeline, bounded by `MAX_WA_MEDIA_DOWNLOAD_BYTES`.
     pub async fn download_media(&self, media: &WaMediaRef) -> Result<Vec<u8>, String> {
-        if media.direct_path.trim().is_empty() || media.media_key.is_empty() {
-            return Err("WhatsApp media descriptor is incomplete (missing direct path or media key).".into());
+        let dp = media.direct_path.trim();
+        if !dp.starts_with('/')
+            || dp.starts_with("//")
+            || dp.contains('\\')
+            || dp.contains('@')
+            || dp.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("Rejected malformed WhatsApp media direct_path.".into());
+        }
+        if media.media_key.len() != 32
+            || media.file_sha256.len() != 32
+            || media.file_enc_sha256.len() != 32
+        {
+            return Err("WhatsApp media descriptor has invalid cryptographic key/hash length.".into());
         }
         if media.file_length > MAX_WA_MEDIA_DOWNLOAD_BYTES {
             return Err(format!(

@@ -31,34 +31,40 @@ pub(crate) async fn connect_imap_session(
     if host.trim().is_empty() {
         return Err("IMAP host is not configured.".into());
     }
-    let addr = format!("{}:{port}", host.trim());
+    let host_trim = host.trim();
     let tcp = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        TcpStream::connect(&addr),
+        TcpStream::connect((host_trim, port)),
     )
     .await
-    .map_err(|_| format!("Timed out connecting to IMAP server {addr}"))?
-    .map_err(|e| format!("Failed connecting to IMAP server {addr}: {e}"))?;
+    .map_err(|_| format!("Timed out connecting to IMAP server {host_trim}:{port}"))?
+    .map_err(|e| format!("Failed connecting to IMAP server {host_trim}:{port}: {e}"))?;
 
-    let server_name = ServerName::try_from(host.trim().to_string())
+    let server_name = ServerName::try_from(host_trim.to_string())
         .map_err(|_| format!("Invalid IMAP hostname '{host}'"))?;
-    let tls = build_tls_connector()
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("IMAP TLS handshake failed: {e}"))?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        build_tls_connector().connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "IMAP TLS handshake timed out".to_string())?
+    .map_err(|e| format!("IMAP TLS handshake failed: {e}"))?;
 
     let mut client = async_imap::Client::new(tls);
-    let _greeting = client
-        .read_response()
+    let _greeting = tokio::time::timeout(std::time::Duration::from_secs(15), client.read_response())
         .await
+        .map_err(|_| "Timed out waiting for IMAP greeting".to_string())?
         .transpose()
         .map_err(|e| format!("Failed reading IMAP greeting: {e}"))?
         .ok_or_else(|| "IMAP server closed connection before greeting".to_string())?;
 
-    client
-        .login(username.trim(), password)
-        .await
-        .map_err(|(e, _)| format!("IMAP login failed: {e}"))
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.login(username.trim(), password),
+    )
+    .await
+    .map_err(|_| "IMAP login timed out".to_string())?
+    .map_err(|(e, _)| format!("IMAP login failed: {e}"))
 }
 
 pub async fn verify_imap_login(
@@ -73,19 +79,25 @@ pub async fn verify_imap_login(
     )
     .await?;
 
-    let folders_stream = session
-        .list(None, Some("*"))
-        .await
-        .map_err(|e| format!("IMAP LIST failed: {e}"))?;
-    let folders: Vec<_> = folders_stream
-        .try_collect()
-        .await
-        .map_err(|e| format!("IMAP LIST stream failed: {e}"))?;
+    let folders_stream = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.list(None, Some("*")),
+    )
+    .await
+    .map_err(|_| "IMAP LIST timed out".to_string())?
+    .map_err(|e| format!("IMAP LIST failed: {e}"))?;
+    let folders: Vec<_> = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        folders_stream.try_collect(),
+    )
+    .await
+    .map_err(|_| "IMAP LIST stream timed out".to_string())?
+    .map_err(|e| format!("IMAP LIST stream failed: {e}"))?;
     let names: Vec<String> = folders
         .into_iter()
         .map(|f| f.name().to_string())
         .take(12)
         .collect();
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
     Ok(names)
 }

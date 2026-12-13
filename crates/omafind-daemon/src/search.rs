@@ -1,6 +1,8 @@
 //! Query intent classification, unified hybrid recall, private distillation, and web de-identification.
 
-use crate::embedder::{embed_query_if_ready, embed_query_if_ready_with_timeout, ollama_health};
+use crate::embedder::{
+    embed_query_if_ready, embed_query_if_ready_with_timeout, ollama_health_fast,
+};
 use crate::state::DaemonState;
 use omafind_core::db::{
     extract_priority_terms, extract_search_terms, is_common_english_stopword, EntityKind,
@@ -247,7 +249,7 @@ pub async fn handle_unified_query(
     query: String,
     limit: usize,
 ) -> Result<UnifiedQueryPayload, String> {
-    let health = ollama_health(&state).await;
+    let health = ollama_health_fast(&state).await;
     let intent = parse_unified_query_intent(&query);
 
     // Pillar 1: Index-Grounded Entity Linking (<0.2ms when cached; rebuilt on `spawn_blocking` if stale).
@@ -787,31 +789,40 @@ fn build_public_web_query(
     }
 
     if out_terms.is_empty() {
-        redact_secrets(query)
+        // Fail closed: if every term was stripped as PII or stopwords, never fall back to the
+        // raw personal query (callers skip the external web search when empty).
+        String::new()
     } else {
         out_terms.join(" ")
     }
 }
 
 pub async fn handle_deidentify_for_web(
-    state: &DaemonState,
+    state: &Arc<DaemonState>,
     query: &str,
     snippets: &[String],
 ) -> Result<String, String> {
-    let primary_org_dom = snippets.iter().find_map(|clue| {
-        clue.strip_prefix("Sender domain:").and_then(|after| {
-            let dom = after
-                .split('|')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            (!dom.is_empty() && !GENERIC_MAIL_DOMAINS.contains(&dom.as_str())).then_some(dom)
-        })
-    });
-    let entity_index = state.entity_index();
-    let pii_tokens = entity_index.personal_pii_tokens(primary_org_dom.as_deref());
-    Ok(build_public_web_query(query, snippets, Some(&pii_tokens)))
+    let st = Arc::clone(state);
+    let query = query.to_string();
+    let snippets = snippets.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let primary_org_dom = snippets.iter().find_map(|clue| {
+            clue.strip_prefix("Sender domain:").and_then(|after| {
+                let dom = after
+                    .split('|')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                (!dom.is_empty() && !GENERIC_MAIL_DOMAINS.contains(&dom.as_str())).then_some(dom)
+            })
+        });
+        let entity_index = st.entity_index();
+        let pii_tokens = entity_index.personal_pii_tokens(primary_org_dom.as_deref());
+        build_public_web_query(&query, &snippets, Some(&pii_tokens))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -905,5 +916,16 @@ mod tests {
         assert!(web_q2.contains("Keytruda"));
         assert!(!web_q2.to_ascii_lowercase().contains("papv3"));
         assert!(!web_q2.to_ascii_lowercase().contains("infusion"));
+    }
+
+    #[test]
+    fn build_public_web_query_fails_closed_when_all_tokens_are_pii() {
+        let pii: std::collections::HashSet<String> =
+            ["alex", "rivera"].into_iter().map(String::from).collect();
+        let out = build_public_web_query("Alex Rivera", &[], Some(&pii));
+        assert!(
+            out.is_empty(),
+            "deidentified query must fail closed to empty string instead of leaking PII: {out:?}"
+        );
     }
 }

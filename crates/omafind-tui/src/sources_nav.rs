@@ -192,7 +192,7 @@ pub fn open(
     // Web pages always open in the browser; files open in their default app on `o`.
     // Threads have no external client, so `o` on mail/WhatsApp opens the in-app inspector.
     if src.kind == SourceKind::Web || (external && src.kind.is_file()) {
-        app.status_banner = Some(match open_external(&src.target) {
+        app.status_banner = Some(match open_external(&src.target, src.kind == SourceKind::Web) {
             Ok(()) if src.kind == SourceKind::Web => format!("Opened {} in browser", src.cite),
             Ok(()) => format!("Opened {} in default app", src.cite),
             Err(e) => format!("Open failed: {e}"),
@@ -224,7 +224,7 @@ pub fn open(
     app.nav_back = Some(UiMode::Chat);
     app.mode = UiMode::Search;
     app.cancel_search();
-    app.preview = PreviewContent::Empty;
+    app.set_preview(PreviewContent::Empty);
     app.preview_key = None;
     app.preview_scroll = 0;
     maybe_load_selected_preview(app, tx);
@@ -289,9 +289,20 @@ pub fn copy(app: &mut AppState, ti: usize, si: usize) {
     });
 }
 
-fn open_external(target: &str) -> Result<(), String> {
+fn open_external(target: &str, is_web: bool) -> Result<(), String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Invalid external target".into());
+    }
+    if is_web {
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            return Err("Blocked non-HTTP(S) web URL".into());
+        }
+    } else if trimmed.starts_with('-') || trimmed.contains("://") {
+        return Err("Blocked unsafe local target".into());
+    }
     let mut child = Command::new("xdg-open")
-        .arg(target)
+        .arg(trimmed)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

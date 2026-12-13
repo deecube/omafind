@@ -38,16 +38,33 @@ pub async fn send_draft_via_smtp(
         .parse()
         .map_err(|e| format!("Invalid sender address '{}': {e}", cfg.email_address))?;
 
+    let from_domain = from_mbox.email.domain().to_string();
+    let clean_subject: String = draft
+        .subject
+        .replace(['\r', '\n', '\0'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let explicit_msg_id = format!(
+        "<{}.{}@{}>",
+        omafind_core::util::generate_random_hex(12),
+        omafind_core::util::unix_secs(),
+        from_domain
+    );
+
     let mut builder = Message::builder()
-        .message_id(None)
+        .message_id(Some(explicit_msg_id))
         .from(from_mbox)
-        .subject(draft.subject.trim());
+        .subject(clean_subject);
 
     for rcpt in &draft.to {
-        let mbox: Mailbox = rcpt
-            .trim()
+        let trimmed = rcpt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mbox: Mailbox = trimmed
             .parse()
-            .map_err(|e| format!("Invalid recipient '{rcpt}': {e}"))?;
+            .map_err(|e| format!("Invalid recipient '{trimmed}': {e}"))?;
         builder = builder.to(mbox);
     }
     for cc_rcpt in &draft.cc {
@@ -72,12 +89,21 @@ pub async fn send_draft_via_smtp(
             .body(draft.body.clone())
             .map_err(|e| format!("Failed building MIME email: {e}"))?
     } else {
+        let max_total_bytes = max_attachment_mb.max(1).saturating_mul(1024 * 1024);
+        let mut total_att_bytes = 0u64;
         let mut multi = MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()));
         for path_str in &safe_attachments {
             let p = Path::new(path_str);
             let bytes = tokio::fs::read(p)
                 .await
                 .map_err(|e| format!("Failed reading attachment {}: {e}", p.display()))?;
+            total_att_bytes = total_att_bytes.saturating_add(bytes.len() as u64);
+            if total_att_bytes > max_total_bytes {
+                return Err(format!(
+                    "Total attachment size exceeds {} MB limit.",
+                    max_attachment_mb.max(1)
+                ));
+            }
             let filename = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -114,7 +140,12 @@ pub async fn send_draft_via_smtp(
         }
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(20), transport.send(message))
+    let send_timeout = if safe_attachments.is_empty() {
+        std::time::Duration::from_secs(25)
+    } else {
+        std::time::Duration::from_secs(90)
+    };
+    tokio::time::timeout(send_timeout, transport.send(message))
         .await
         .map_err(|_| "Timed out dispatching email via SMTP".to_string())?
         .map_err(|e| format!("SMTP dispatch failed: {e}"))?;
@@ -141,9 +172,13 @@ fn extract_rfc5322_message_id(raw: &str, account_name: &str) -> Option<String> {
         .trim_start_matches('<')
         .trim_end_matches('>')
         .trim();
-    if bare.is_empty()
-        || !bare.contains('@')
-        || bare.chars().any(|c| c.is_whitespace() || c == '<' || c == '>')
+    let (local, domain) = bare.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !bare
+            .bytes()
+            .all(|b| (33..=126).contains(&b) && b != b'<' && b != b'>')
     {
         return None;
     }

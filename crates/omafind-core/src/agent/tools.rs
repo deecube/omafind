@@ -297,7 +297,15 @@ impl<'a> ToolExecCtx<'a> {
         }
         for src in &outcome.local_sources {
             if !self.local_sources.iter().any(|e| e.same_item(src)) {
-                self.local_sources.push(src.clone());
+                let mut renumbered = src.clone();
+                if renumbered.kind.is_file() {
+                    let d_idx = self.local_sources.iter().filter(|s| s.kind.is_file()).count() + 1;
+                    renumbered.cite = format!("D{d_idx}");
+                } else {
+                    let m_idx = self.local_sources.iter().filter(|s| !s.kind.is_file()).count() + 1;
+                    renumbered.cite = format!("M{m_idx}");
+                }
+                self.local_sources.push(renumbered);
             }
         }
         for w in &outcome.web_sources {
@@ -355,7 +363,9 @@ where
     let mut observations: Vec<Option<(String, String, String)>> = vec![None; calls.len()];
     let mut cache_hits = 0usize;
     let mut batch_seen_keys: HashSet<String> = HashSet::new();
-    let mut pending_indices: Vec<(usize, usize, ToolCallSpec, String, Instant)> = Vec::new();
+    let mut batch_web_queries: HashSet<String> = HashSet::new();
+    let mut pending_indices: Vec<(usize, usize, ToolCallSpec, String, Option<String>, Instant)> =
+        Vec::new();
     let env = ctx.snapshot_env();
 
     for (idx, call) in calls.iter().enumerate() {
@@ -402,6 +412,7 @@ where
             }
         }
 
+        let mut web_key: Option<String> = None;
         if call.name == "search_web" {
             let q = call
                 .arguments
@@ -414,50 +425,79 @@ where
                 .collect::<Vec<_>>()
                 .join(" ")
                 .to_ascii_lowercase();
-            if !norm_q.is_empty() && !ctx.executed_web_queries.insert(norm_q) {
-                cache_hits += 1;
-                on_event(AgentEvent::ToolFinished {
-                    id: tid,
-                    summary: "cached".into(),
-                    elapsed_ms: 0,
-                    ok: true,
-                });
-                observations[idx] = Some((
-                    call.id.clone(),
-                    call.name.clone(),
-                    "This exact web query was already searched above; use existing [W1..] web sources."
-                        .into(),
-                ));
-                continue;
+            if !norm_q.is_empty() {
+                if ctx.executed_web_queries.contains(&norm_q) || !batch_web_queries.insert(norm_q.clone())
+                {
+                    cache_hits += 1;
+                    on_event(AgentEvent::ToolFinished {
+                        id: tid,
+                        summary: "cached".into(),
+                        elapsed_ms: 0,
+                        ok: true,
+                    });
+                    observations[idx] = Some((
+                        call.id.clone(),
+                        call.name.clone(),
+                        "This exact web query was already searched above; use existing [W1..] web sources."
+                            .into(),
+                    ));
+                    continue;
+                }
+                web_key = Some(norm_q);
             }
         }
 
-        pending_indices.push((idx, tid, call.clone(), ckey, started));
+        pending_indices.push((idx, tid, call.clone(), ckey, web_key, started));
     }
 
-    let mut join_set: JoinSet<(usize, usize, String, Instant, ToolCallOutcome)> = JoinSet::new();
-    for (idx, tid, call, ckey, started) in pending_indices {
+    let mut pending_meta: HashMap<usize, (usize, Instant)> = HashMap::new();
+    let mut join_set: JoinSet<(usize, usize, String, Option<String>, Instant, ToolCallOutcome)> =
+        JoinSet::new();
+    for (idx, tid, call, ckey, web_key, started) in pending_indices {
+        pending_meta.insert(idx, (tid, started));
         let env_c = env.clone();
         join_set.spawn(async move {
             let outcome = execute_single_tool_with_timeout(&call, &env_c).await;
-            (idx, tid, ckey, started, outcome)
+            (idx, tid, ckey, web_key, started, outcome)
         });
     }
 
+    // Collect concurrent results, then merge into `ctx` in deterministic input index order.
+    let mut completed: BTreeMap<usize, (usize, String, Option<String>, u64, ToolCallOutcome)> =
+        BTreeMap::new();
     while let Some(joined) = join_set.join_next().await {
-        let Ok((idx, tid, ckey, started, outcome)) = joined else {
+        let Ok((idx, tid, ckey, web_key, started, outcome)) = joined else {
             continue;
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        pending_meta.remove(&idx);
         on_event(AgentEvent::ToolFinished {
             id: tid,
             summary: outcome.ui_summary.clone(),
             elapsed_ms,
             ok: outcome.ok,
         });
+        completed.insert(idx, (tid, ckey, web_key, elapsed_ms, outcome));
+    }
+    // Emit failure notifications for any task that panicked/aborted so UI never stays Running.
+    for (_idx, (tid, started)) in pending_meta {
+        on_event(AgentEvent::ToolFinished {
+            id: tid,
+            summary: "tool task aborted".into(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            ok: false,
+        });
+    }
+
+    for (idx, (_tid, ckey, web_key, _elapsed, outcome)) in completed {
         ctx.merge_outcome(&outcome);
-        if !is_mutating_tool(&calls[idx].name) && outcome.ok {
-            ctx.dedup_cache.insert(ckey, outcome.clone());
+        if outcome.ok {
+            if let Some(wk) = web_key {
+                ctx.executed_web_queries.insert(wk);
+            }
+            if !is_mutating_tool(&calls[idx].name) {
+                ctx.dedup_cache.insert(ckey, outcome.clone());
+            }
         }
         observations[idx] = Some((
             calls[idx].id.clone(),
@@ -1182,13 +1222,14 @@ async fn exec_read_document_tool(
         start_line,
         max_chars: Some(2400),
         allow_private,
-        wrap_untrusted: true,
+        wrap_untrusted: false,
     })
     .await
     {
         Ok(DaemonResponse::DocumentContent(doc)) => {
             let normalized = normalize_doc_body_for_llm(&doc.source_type, &doc.content);
             let snippet = truncate_chars(&normalized, 1600);
+            let observation = wrap_untrusted("document", &doc.path, &snippet);
             let hit = DocumentHit {
                 path: doc.path.clone(),
                 title: std::path::Path::new(&doc.path)
@@ -1200,13 +1241,13 @@ async fn exec_read_document_tool(
                 sensitivity: doc.sensitivity,
                 start_line: doc.start_line,
                 end_line: doc.end_line,
-                snippet: snippet.clone(),
+                snippet,
                 score: 98.0,
             };
             let src = SourceRef::from_read_document(1, &doc.path, doc.start_line);
             let summary = format!("L{}-{}", doc.start_line, doc.end_line);
             ToolCallOutcome {
-                observation: snippet,
+                observation,
                 ui_summary: summary,
                 ok: true,
                 docs: vec![hit],

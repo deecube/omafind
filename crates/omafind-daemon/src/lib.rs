@@ -85,15 +85,21 @@ pub async fn run_daemon(
         .map_err(|e| format!("Failed binding {}: {e}", sock_file.display()))?;
     let _ = fs::set_permissions(&sock_file, fs::Permissions::from_mode(0o600));
 
+    // Reconcile any stale `running` remote `agy` sessions left behind by an unclean exit.
+    if let Ok(db) = state.db.lock() {
+        let _ = db.reconcile_stale_running_agy_sessions();
+    }
+
     // Pre-warm `IndexStats`, recent chat threads, and `OllamaHealth` caches immediately in
     // background so the very first client launch returns in <1ms without SQLCipher table scans.
     state.spawn_stats_refresh_if_needed();
     state.spawn_ai_cred_flags_refresh();
     let warm_threads_state = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
+        let gen_before = warm_threads_state.recent_threads_gen();
         if let Ok(db) = warm_threads_state.db_reader.lock() {
             if let Ok(rows) = db.list_chat_threads(10) {
-                warm_threads_state.store_recent_threads(&rows);
+                warm_threads_state.store_recent_threads(gen_before, &rows);
             }
             // Build the in-memory vector indexes and fault in hot pages so the first
             // interactive search after a restart doesn't pay the cold-cache cost.
@@ -203,14 +209,18 @@ pub async fn run_daemon(
                 }
             }
             _ = idle_reaper.tick() => {
-                state.agy_planner.reap_if_idle(state.config.planner.idle_ttl_secs).await;
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    st.agy_planner.reap_if_idle(st.config.planner.idle_ttl_secs).await;
+                });
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = sigterm.recv() => break,
         }
     }
 
-    state.agy_planner.shutdown().await;
+    state.command_centre.gate.kill_all_jobs();
+    let _ = tokio::time::timeout(Duration::from_secs(5), state.agy_planner.shutdown()).await;
     let _ = email_tx.send(());
     let _ = emb_tx.send(());
     let _ = wa_tx.send(());

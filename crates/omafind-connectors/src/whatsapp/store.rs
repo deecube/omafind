@@ -126,10 +126,11 @@ pub(crate) fn reset_wa_appstate_for_archive_sync(
         [],
     )
     .map_err(|e| e.to_string())?;
-    let _ = tx.execute(
+    tx.execute(
         "DELETE FROM app_state_mutation_macs WHERE name IN ('regular', 'regular_low', 'regular_high', 'critical_block', 'critical_unblock_low')",
         [],
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let _ = tx.execute("UPDATE device SET push_name = ''", []);
     tx.commit().map_err(|e| e.to_string())?;
     Ok(true)

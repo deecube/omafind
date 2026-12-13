@@ -71,16 +71,16 @@ fn extract_thread_id(
     if let Some(first_ref) = msg
         .references()
         .as_text_list()
-        .and_then(|l| l.first().cloned())
+        .and_then(|l| l.into_iter().find(|s| !s.trim().is_empty()))
     {
-        if !first_ref.trim().is_empty() {
-            return first_ref.trim().to_string();
-        }
+        return first_ref.trim().to_string();
     }
-    if let Some(in_reply) = msg.in_reply_to().as_text() {
-        if !in_reply.trim().is_empty() {
-            return in_reply.trim().to_string();
-        }
+    if let Some(in_reply) = msg
+        .in_reply_to()
+        .as_text_list()
+        .and_then(|l| l.into_iter().find(|s| !s.trim().is_empty()))
+    {
+        return in_reply.trim().to_string();
     }
     if let Some(msg_id) = msg.message_id() {
         let trimmed = msg_id.trim();
@@ -119,31 +119,60 @@ pub(crate) fn parse_raw_email(
     }
 
     let subject = parsed.subject().unwrap_or("(No Subject)").trim().to_string();
+    let now = unix_secs();
     let sent_at = parsed
         .date()
         .map(|d| d.to_timestamp())
-        .unwrap_or_else(unix_secs);
+        .filter(|&ts| ts > 0)
+        .map(|ts| ts.min(now.saturating_add(86_400)))
+        .unwrap_or(now);
     let thread_id = extract_thread_id(&parsed, &subject, folder, uid);
 
-    let body_text = if let Some(txt) = parsed
-        .body_text(0)
-        .map(|c| normalize_whitespace(c.as_ref()))
-        .filter(|s| !s.trim().is_empty())
-    {
-        txt
-    } else if let Some(html) = parsed.body_html(0) {
-        html_to_text(html.as_ref())
-    } else {
-        String::new()
+    let body_text = {
+        let mut plain_parts = Vec::new();
+        for i in 0..parsed.text_body_count() {
+            if let Some(part) = parsed.text_part(i) {
+                if let Some(txt) = part.text_contents() {
+                    let norm = normalize_whitespace(txt);
+                    if !norm.is_empty() {
+                        plain_parts.push(norm);
+                    }
+                }
+            }
+        }
+        if !plain_parts.is_empty() {
+            plain_parts.join("\n\n")
+        } else {
+            let mut html_parts = Vec::new();
+            for i in 0..parsed.html_body_count() {
+                if let Some(html) = parsed.body_html(i) {
+                    let norm = html_to_text(html.as_ref());
+                    if !norm.is_empty() {
+                        html_parts.push(norm);
+                    }
+                }
+            }
+            html_parts.join("\n\n")
+        }
     };
 
     let attachments: Vec<String> = parsed
         .attachments()
-        .filter_map(|att| att.attachment_name().map(str::to_string))
+        .filter_map(|att| {
+            let raw_name = att.attachment_name()?.trim();
+            let base = std::path::Path::new(raw_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(raw_name);
+            let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+            (!clean.is_empty()).then_some(clean)
+        })
         .collect();
 
     let canonical_id = parsed
         .message_id()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
         .map(|id| format!("email:{account_name}:{id}"))
         .unwrap_or_else(|| format!("email:{account_name}:{folder}:{uid}"));
 

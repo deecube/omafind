@@ -237,11 +237,13 @@ impl AgyPlannerWorker {
         }
     }
 
-    /// Reaps any idle warm `agy` worker that has exceeded `idle_ttl_secs`.
+    /// Reaps any idle warm `agy` worker that has exceeded `idle_ttl_secs` without stalling on busy slots.
     pub async fn reap_if_idle(&self, idle_ttl_secs: u64) {
         let ttl = Duration::from_secs(idle_ttl_secs.max(60));
         for slot in [&self.fast_session, &self.deep_session, &self.fallback_session] {
-            let mut guard = slot.lock().await;
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
             let expired = guard
                 .as_ref()
                 .is_some_and(|s| s.last_used.elapsed() >= ttl);
@@ -312,24 +314,44 @@ impl AgyPlannerWorker {
                         }),
                     ));
                 }
-                Err(_) => {
+                Err(PlanTurnError::Provider(_)) => {
                     self.clear_override(primary);
+                }
+                Err(non_provider) => {
+                    return Err(non_provider.message().to_string());
                 }
             }
         }
 
         // Skip a primary that recently reported quota exhaustion (no wasted round-trip).
         if has_fallback && self.is_in_cooldown(primary) {
+            if self.is_in_cooldown(fallback) {
+                return Err(format!(
+                    "both primary {primary} and fallback {fallback} are in quota cooldown"
+                ));
+            }
             let info = PlannerFallback {
                 from_model: primary.to_string(),
                 kind: "cooldown",
                 detail: format!("{primary} in quota cooldown"),
             };
-            return self
+            return match self
                 .run_on_slot(&self.fallback_session, &agy_bin, fallback, cfg, blind_prompt)
                 .await
-                .map(|resp| (resp, fallback.to_string(), Some(info)))
-                .map_err(|e| format!("fallback {fallback} failed: {}", e.message()));
+            {
+                Ok(resp) => Ok((resp, fallback.to_string(), Some(info))),
+                Err(e) => {
+                    if let PlanTurnError::Provider(ref msg) = e {
+                        if is_quota_error(&msg.replace(fallback, "")) {
+                            self.mark_exhausted(
+                                fallback,
+                                Duration::from_secs(cfg.quota_cooldown_secs.max(60)),
+                            );
+                        }
+                    }
+                    Err(format!("fallback {fallback} failed: {}", e.message()))
+                }
+            };
         }
 
         let primary_err = match self
@@ -355,7 +377,7 @@ impl AgyPlannerWorker {
         }
 
         let mut last_err = msg.clone();
-        if fallback_is_possible {
+        if fallback_is_possible && !self.is_in_cooldown(fallback) {
             let detail: String = msg.chars().take(160).collect();
             let info = PlannerFallback {
                 from_model: primary.to_string(),
@@ -371,8 +393,17 @@ impl AgyPlannerWorker {
                 .await
             {
                 Ok(resp) => return Ok((resp, fallback.to_string(), Some(info))),
-                Err(fb_err) => {
-                    last_err = fb_err.message().to_string();
+                Err(PlanTurnError::Provider(fb_msg)) => {
+                    if is_quota_error(&fb_msg.replace(fallback, "")) {
+                        self.mark_exhausted(
+                            fallback,
+                            Duration::from_secs(cfg.quota_cooldown_secs.max(60)),
+                        );
+                    }
+                    last_err = fb_msg;
+                }
+                Err(non_provider) => {
+                    return Err(non_provider.message().to_string());
                 }
             }
         }
@@ -559,32 +590,53 @@ fn pick_compatible_model(
     candidates.first().map(|m| (*m).clone())
 }
 
+/// Removes omafind and AI/cloud secret environment variables before spawning child processes.
+pub(crate) fn scrub_sensitive_child_env(cmd: &mut Command) {
+    for var in [
+        "OMAFIND_SQLCIPHER_KEY",
+        "GROQ_API_KEY",
+        "OPENAI_API_KEY",
+        "TAVILY_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
 fn spawn_warm_session(agy_bin: &PathBuf, model: &str) -> Result<WarmAgySession, String> {
     let sandbox_dir = runtime_dir().join("planner_sandbox");
     ensure_secure_dir(&sandbox_dir)
         .map_err(|e| format!("Failed preparing planner sandbox dir: {e}"))?;
 
-    let mut child = Command::new(agy_bin)
-        .args([
-            "--model",
-            model,
-            "--mode",
-            "plan",
-            "--disable-slash-commands",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--print",
-            "",
-        ])
-        .current_dir(&sandbox_dir)
-        .env("NO_COLOR", "1")
-        .env_remove("OMAFIND_SQLCIPHER_KEY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
+    let mut cmd = Command::new(agy_bin);
+    cmd.args([
+        "--model",
+        model,
+        "--mode",
+        "plan",
+        "--sandbox",
+        "--disable-slash-commands",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--print",
+        "",
+    ])
+    .current_dir(&sandbox_dir)
+    .env("NO_COLOR", "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    scrub_sensitive_child_env(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed spawning agy planner ({}): {e}", agy_bin.display()))?;
 
@@ -605,6 +657,39 @@ fn spawn_warm_session(agy_bin: &PathBuf, model: &str) -> Result<WarmAgySession, 
         turns: 0,
         last_used: Instant::now(),
     })
+}
+
+fn detect_planner_tool_violation(ev: &Value) -> Option<String> {
+    let event_name = ev
+        .get("event")
+        .and_then(Value::as_str)
+        .or_else(|| ev.get("type").and_then(Value::as_str))
+        .unwrap_or("");
+    if event_name == "tool_call"
+        || event_name == "tool_use"
+        || event_name.to_ascii_lowercase().contains("tool")
+    {
+        return Some("Aborted blind planner turn: unexpected tool call event".into());
+    }
+    if event_name == "step_update" {
+        let su = ev
+            .get("step_update")
+            .or_else(|| ev.get("step"))
+            .unwrap_or(ev);
+        let step_type = su
+            .get("step_type")
+            .or_else(|| su.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let has_tool_payload = su.get("tool_name").is_some() || su.get("tool_info").is_some();
+        let st_upper = step_type.to_ascii_uppercase();
+        if has_tool_payload || (st_upper.contains("TOOL") && !st_upper.contains("PLANNER")) {
+            return Some(format!(
+                "Aborted blind planner turn: unexpected tool step ({step_type})"
+            ));
+        }
+    }
+    None
 }
 
 async fn run_single_stream_turn(
@@ -652,22 +737,8 @@ async fn run_single_stream_turn(
             .unwrap_or("");
 
         // Safety tripwire: blind planner must NEVER execute tools during planning.
-        if event_name == "tool_call" || event_name == "tool_use" {
-            return Err(SafetyAbort(
-                "Aborted blind planner turn: unexpected tool call event".into(),
-            ));
-        }
-        if event_name == "step_update" {
-            let step_type = ev
-                .pointer("/step/type")
-                .or_else(|| ev.pointer("/step_update/type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if step_type.contains("TOOL") && !step_type.contains("PLANNER") {
-                return Err(SafetyAbort(format!(
-                    "Aborted blind planner turn: unexpected tool step ({step_type})"
-                )));
-            }
+        if let Some(reason) = detect_planner_tool_violation(&ev) {
+            return Err(SafetyAbort(reason));
         }
 
         if event_name == "error" {
@@ -928,5 +999,34 @@ Available models:
         );
         assert!(!model_in_available_list("claude-opus-5-5-low", &models));
         assert!(model_in_available_list("Gemini 4 Hydrogen (Low)", &models));
+    }
+
+    #[test]
+    fn safety_tripwire_catches_lowercase_tool_steps_and_allows_planner_steps() {
+        assert!(detect_planner_tool_violation(&json!({
+            "event": "step_update",
+            "step_update": { "step_type": "tool", "tool_name": "run_command" }
+        }))
+        .is_some());
+        assert!(detect_planner_tool_violation(&json!({
+            "event": "step_update",
+            "step": { "type": "tool_execution" }
+        }))
+        .is_some());
+        assert!(detect_planner_tool_violation(&json!({
+            "event": "tool_call",
+            "name": "read_file"
+        }))
+        .is_some());
+        assert!(detect_planner_tool_violation(&json!({
+            "event": "step_update",
+            "step_update": { "step_type": "planner_thought" }
+        }))
+        .is_none());
+        assert!(detect_planner_tool_violation(&json!({
+            "event": "result",
+            "result": { "status": "SUCCESS", "response": "{}" }
+        }))
+        .is_none());
     }
 }

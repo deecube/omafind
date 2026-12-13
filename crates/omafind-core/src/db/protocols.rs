@@ -2,13 +2,18 @@
 
 use super::IndexDb;
 use crate::protocols::ProtocolRunRecord;
+use crate::redact::redact_secrets;
 use crate::util::unix_secs;
 use rusqlite::{params, OptionalExtension};
 
 impl IndexDb {
     pub fn upsert_protocol_run(&self, rec: &ProtocolRunRecord) -> Result<(), String> {
+        let redacted_trace: Vec<String> = rec.trace_steps.iter().map(|s| redact_secrets(s)).collect();
         let trace_json =
-            serde_json::to_string(&rec.trace_steps).unwrap_or_else(|_| "[]".to_string());
+            serde_json::to_string(&redacted_trace).unwrap_or_else(|_| "[]".to_string());
+        let trigger_clean = redact_secrets(&rec.trigger_text);
+        let outputs_clean = redact_secrets(&rec.step_outputs_json);
+        let summary_clean = redact_secrets(&rec.summary);
         self.conn
             .execute(
                 "INSERT INTO protocol_runs (
@@ -30,16 +35,16 @@ impl IndexDb {
                 params![
                     rec.run_id,
                     rec.protocol_name,
-                    rec.trigger_text,
+                    trigger_clean,
                     rec.status,
                     rec.current_step_idx as i64,
-                    rec.step_outputs_json,
+                    outputs_clean,
                     trace_json,
                     rec.draft_id,
                     rec.challenge_code,
                     rec.wa_chat_jid,
                     rec.wa_review_msg_id,
-                    rec.summary,
+                    summary_clean,
                     rec.created_at,
                     rec.updated_at,
                 ],

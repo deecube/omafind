@@ -1,6 +1,6 @@
 //! Cached Ollama health checks and adaptive background dense-vector embedding worker.
 
-use crate::state::{BusyFlagGuard, DaemonState};
+use crate::state::{ArcBusyFlagGuard, BusyFlagGuard, DaemonState};
 use omafind_core::db::IndexDb;
 use omafind_core::ollama::OllamaHealth;
 use omafind_core::vector::encode_f32_blob;
@@ -33,20 +33,22 @@ pub(crate) async fn ollama_health(state: &DaemonState) -> OllamaHealth {
 /// background refresh when stale) so UI launches never stall on an Ollama HTTP roundtrip.
 pub(crate) async fn ollama_health_fast(state: &Arc<DaemonState>) -> OllamaHealth {
     if let Some((cached, fresh)) = state.cached_health_stale_ok() {
-        if !fresh && state.try_begin_health_refresh() {
-            let st = Arc::clone(state);
-            tokio::spawn(async move {
-                let h = st
-                    .ollama
-                    .health_check(
-                        st.config.ollama.enabled,
-                        &st.config.ollama.chat_model,
-                        &st.config.ollama.embed_model,
-                    )
-                    .await;
-                st.store_health(&h);
-                st.finish_health_refresh();
-            });
+        if !fresh {
+            if let Some(guard) = state.try_begin_health_refresh() {
+                let st = Arc::clone(state);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let h = st
+                        .ollama
+                        .health_check(
+                            st.config.ollama.enabled,
+                            &st.config.ollama.chat_model,
+                            &st.config.ollama.embed_model,
+                        )
+                        .await;
+                    st.store_health(&h);
+                });
+            }
         }
         return cached;
     }
@@ -73,12 +75,12 @@ pub(crate) fn spawn_embed_warmup(state: &DaemonState) {
     if state.embed_warming.swap(true, Ordering::AcqRel) {
         return;
     }
+    let guard = ArcBusyFlagGuard(Arc::clone(&state.embed_warming));
     let ollama = state.ollama.clone();
     let model = state.config.ollama.embed_model.clone();
-    let flag = Arc::clone(&state.embed_warming);
     tokio::spawn(async move {
+        let _guard = guard;
         ollama.warm_embed_model(&model).await;
-        flag.store(false, Ordering::Release);
     });
 }
 
@@ -88,7 +90,8 @@ pub(crate) async fn embed_query_if_ready_with_timeout(
     health: &OllamaHealth,
     max_wait: Duration,
 ) -> Option<Vec<f32>> {
-    let key = normalize_embed_cache_key(query);
+    let capped_query: String = query.chars().take(512).collect();
+    let key = normalize_embed_cache_key(&capped_query);
     if key.is_empty() || !health.reachable || !health.has_embed_model {
         return None;
     }
@@ -100,7 +103,9 @@ pub(crate) async fn embed_query_if_ready_with_timeout(
     }
     match tokio::time::timeout(
         max_wait,
-        state.ollama.embed(&state.config.ollama.embed_model, query),
+        state
+            .ollama
+            .embed(&state.config.ollama.embed_model, &capped_query),
     )
     .await
     {
@@ -163,13 +168,16 @@ where
         .map(|((id, _), vec)| (id, encode_f32_blob(&vec)))
         .collect();
     let writer_arc = Arc::clone(&state.db);
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(mut db) = writer_arc.lock() {
-            let _ = save_fn(&mut db, &items);
-        }
+    let saved = tokio::task::spawn_blocking(move || {
+        writer_arc
+            .lock()
+            .ok()
+            .and_then(|mut db| save_fn(&mut db, &items).ok())
+            .unwrap_or(0)
     })
-    .await;
-    true
+    .await
+    .unwrap_or(0);
+    saved > 0
 }
 
 async fn run_background_embeddings(state: &DaemonState) -> bool {
@@ -231,7 +239,10 @@ pub(crate) fn spawn_background_embedder(
             _ = &mut shutdown_rx => return,
         }
         loop {
-            let had_backlog = run_background_embeddings(&state).await;
+            let had_backlog = tokio::select! {
+                res = run_background_embeddings(&state) => res,
+                _ = &mut shutdown_rx => return,
+            };
             let next_secs = if had_backlog { 45 } else { 120 };
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(next_secs)) => {}

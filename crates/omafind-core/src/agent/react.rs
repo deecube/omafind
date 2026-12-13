@@ -66,6 +66,8 @@ pub(crate) struct ReactOutcome {
     pub used_tools: bool,
     /// When true, provider rejected tool schema on round 0; caller should fall back cleanly to raw stream.
     pub schema_rejected: bool,
+    /// Last backend error encountered during the loop (if any).
+    pub last_error: Option<String>,
 }
 
 /// Runs a unified bounded ReAct loop across OpenAI-compatible or local Ollama backends:
@@ -89,7 +91,7 @@ where
     let mut final_answer: Option<String> = None;
     let mut used_tools = false;
     let mut schema_rejected = false;
-    let mut repeated_rounds = 0usize;
+    let mut last_error: Option<String> = None;
 
     for round in 0..config.max_rounds {
         compact_messages_to_budget(messages, config.budget);
@@ -152,17 +154,12 @@ where
                 }
 
                 if batch.all_cached {
-                    repeated_rounds += 1;
-                    if repeated_rounds >= 1 {
-                        // Force clean synthesis on next pass without further redundant calls.
-                        messages.push(json!({
-                            "role": "user",
-                            "content": "All evidence needed is already above. Write your final grounded response concisely now without issuing more tool calls."
-                        }));
-                        break;
-                    }
-                } else {
-                    repeated_rounds = 0;
+                    // Force clean synthesis on next pass without further redundant calls.
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "All evidence needed is already above. Write your final grounded response concisely now without issuing more tool calls."
+                    }));
+                    break;
                 }
             }
             Ok(ToolChatStep::FinalAnswer(ans)) => {
@@ -171,10 +168,18 @@ where
                 }
                 break;
             }
-            Err(_) => {
-                if round == 0 && !used_tools {
+            Err(err) => {
+                let err_l = err.to_ascii_lowercase();
+                if round == 0
+                    && !used_tools
+                    && (err_l.contains("400")
+                        || err_l.contains("tool")
+                        || err_l.contains("function")
+                        || err_l.contains("schema"))
+                {
                     schema_rejected = true;
                 }
+                last_error = Some(err);
                 break;
             }
         }
@@ -184,6 +189,7 @@ where
         final_answer,
         used_tools,
         schema_rejected,
+        last_error,
     })
 }
 

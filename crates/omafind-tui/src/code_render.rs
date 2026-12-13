@@ -277,7 +277,8 @@ fn highlight_shell_line(
         i += 1;
     }
     if i > 0 {
-        out.push((line[..chars[i].0].to_string(), Style::default().fg(t.fg)));
+        let ws_end = slice_end(&chars, i, line.len());
+        out.push((line[..ws_end].to_string(), Style::default().fg(t.fg)));
     }
 
     // Optional interactive prompt prefix (`$ `)
@@ -868,5 +869,13 @@ mod tests {
         let header_text: String = out[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(header_text.contains("sh"));
         assert_eq!(out[0].width(), 72);
+    }
+
+    #[test]
+    fn whitespace_only_shell_line_does_not_panic() {
+        let t = ThemePalette::default();
+        let toks = highlight_shell_line("   \t  ", &t, false);
+        let joined: String = toks.into_iter().map(|(s, _)| s).collect();
+        assert_eq!(joined, "   \t  ");
     }
 }

@@ -192,8 +192,7 @@ where
         const SPINNER_FRAME_MS: u64 = 55;
         let is_streaming = app.is_ai_streaming();
         let has_unrevealed = app
-            .turns
-            .last()
+            .active_streaming_turn()
             .is_some_and(state::ChatTurn::has_unrevealed_text);
 
         if !initial_paint_pending && is_streaming {
@@ -202,8 +201,7 @@ where
                 && since_reveal >= Duration::from_millis(STREAM_FRAME_MS)
             {
                 let advanced = app
-                    .turns
-                    .last_mut()
+                    .active_streaming_turn_mut()
                     .is_some_and(|t| t.advance_reveal(since_reveal.as_millis() as u64));
                 last_reveal_at = Instant::now();
                 token_redraw_pending = false;
@@ -211,11 +209,10 @@ where
                     needs_redraw = true;
                 }
                 if app
-                    .turns
-                    .last()
+                    .active_streaming_turn()
                     .is_some_and(|t| t.streaming && t.generation_finished && !t.has_unrevealed_text())
                 {
-                    if let Some(turn) = app.turns.last_mut() {
+                    if let Some(turn) = app.active_streaming_turn_mut() {
                         turn.streaming = false;
                         turn.invalidate_cache();
                     }
@@ -226,11 +223,10 @@ where
                 }
             } else if !has_unrevealed {
                 if app
-                    .turns
-                    .last()
+                    .active_streaming_turn()
                     .is_some_and(|t| t.streaming && t.generation_finished)
                 {
-                    if let Some(turn) = app.turns.last_mut() {
+                    if let Some(turn) = app.active_streaming_turn_mut() {
                         turn.streaming = false;
                         turn.invalidate_cache();
                     }
@@ -510,7 +506,9 @@ fn apply_worker_event(
                     }
                 }
             }
-            app.insert_preview_cache(key.clone(), content.clone());
+            if !matches!(content, state::PreviewContent::Error(_)) {
+                app.insert_preview_cache(key.clone(), content.clone());
+            }
             if app.preview_key.as_deref() == Some(key.as_str()) {
                 app.set_preview(content);
             }
@@ -791,7 +789,6 @@ fn apply_worker_event(
         } => {
             if gen == app.ai_gen {
                 app.memory = memory;
-                let mut save_now = false;
                 if let Some(turn) = find_turn_mut(app, gen) {
                     turn.generation_finished = true;
                     turn.elapsed_ms = Some(elapsed_ms);
@@ -810,13 +807,11 @@ fn apply_worker_event(
                         turn.streaming = false;
                         turn.revealed_bytes = turn.answer.len();
                         turn.invalidate_cache();
-                        save_now = true;
                     }
                 }
-                if save_now {
-                    if let Some(snapshot) = app.build_persisted_chat_thread() {
-                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
-                    }
+                // Persist immediately once generation completes so exiting mid-reveal never loses the turn.
+                if let Some(snapshot) = app.build_persisted_chat_thread() {
+                    app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
                 }
             }
         }
@@ -921,7 +916,7 @@ fn apply_worker_event(
                     &app.preview,
                     state::PreviewContent::Draft(e) if e.draft.draft_id == draft_id
                 ) {
-                    app.preview = state::PreviewContent::Empty;
+                    app.set_preview(state::PreviewContent::Empty);
                     app.preview_key = None;
                 }
             }

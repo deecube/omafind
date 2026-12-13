@@ -16,12 +16,16 @@ pub struct ConversationMemory {
     pub active_docs: Vec<String>,
     pub last_draft_id: Option<String>,
     pub turns: Vec<(String, String)>,
-    #[serde(default = "default_public_sensitivity")]
+    #[serde(default = "default_private_sensitivity")]
     pub active_sensitivity: Sensitivity,
+    /// Latched `true` once any turn in `turns` touched `PrivateLocal` context so prior private
+    /// Q&A can never leak to a cloud LLM after a topic shift resets `active_sensitivity`.
+    #[serde(default)]
+    pub ever_touched_private: bool,
 }
 
-fn default_public_sensitivity() -> Sensitivity {
-    Sensitivity::Public
+fn default_private_sensitivity() -> Sensitivity {
+    Sensitivity::PrivateLocal
 }
 
 /// Typed multi-turn coreference & entity-pinning outcome produced by `ConversationMemory`.
@@ -42,6 +46,7 @@ impl ConversationMemory {
         self.last_draft_id = None;
         self.turns.clear();
         self.active_sensitivity = Sensitivity::Public;
+        self.ever_touched_private = false;
     }
 
     /// Expands follow-up pronouns / demonstratives against active working memory so

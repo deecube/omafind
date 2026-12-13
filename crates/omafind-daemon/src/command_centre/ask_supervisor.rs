@@ -508,6 +508,7 @@ pub(super) async fn handle_ask(
                     format!("send {} draft to {}", draft.connector, draft.to.join(", ")),
                     PendingAction::SendDraft {
                         draft_id: draft.draft_id.clone(),
+                        content_digest: crate::approvals::draft_content_digest(&draft),
                     },
                 );
                 draft_code = Some(code.clone());

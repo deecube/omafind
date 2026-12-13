@@ -531,12 +531,8 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     focused_src,
                     &mut turn_src_rows,
                 );
-                for slot in turn_slots {
-                    let mut abs = slot;
-                    abs.rel_line_idx += turn_start_line;
-                    abs_image_slots.push(abs);
-                }
                 // Streaming turns append directly into `lines` (indices already absolute).
+                abs_image_slots.extend(turn_slots);
                 for (rel, si) in turn_src_rows {
                     abs_source_rows.push((rel, idx, si));
                 }
@@ -1637,7 +1633,7 @@ fn append_turn_lines(
         } else {
             0
         };
-        let tail_reserve = lookahead_tail + usize::from(turn.streaming && !turn.is_system_note);
+        let tail_reserve = lookahead_tail;
         render_markdown_lines_with_mode(out, vis_answer, t, width, turn.streaming, tail_reserve);
         if turn.streaming && !turn.is_system_note && out.len() > start_len {
             if let Some(last_line) = out[start_len..].iter_mut().rfind(|l| l.width() > 0) {
@@ -3191,35 +3187,35 @@ fn clean_urls_in_line(line: &str) -> String {
 
 /// Clean word-wrapper preserving readability for compact user query pills.
 fn wrap_words(text: &str, max_width: usize) -> Vec<String> {
-    let w = max_width.max(8);
+    let w = max_width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut cur_len = 0usize;
 
     for word in text.split_whitespace() {
         let wl = word.chars().count();
-        if cur_len == 0 {
-            if wl <= w {
-                current.push_str(word);
-                cur_len = wl;
-            } else {
-                for ch in word.chars() {
-                    if cur_len >= w {
-                        lines.push(std::mem::take(&mut current));
-                        cur_len = 0;
-                    }
-                    current.push(ch);
-                    cur_len += 1;
-                }
-            }
-        } else if cur_len + 1 + wl <= w {
+        if cur_len > 0 && cur_len + 1 + wl <= w {
             current.push(' ');
             current.push_str(word);
             cur_len += 1 + wl;
-        } else {
+            continue;
+        }
+        if cur_len > 0 {
             lines.push(std::mem::take(&mut current));
+            cur_len = 0;
+        }
+        if wl <= w {
             current.push_str(word);
             cur_len = wl;
+        } else {
+            for ch in word.chars() {
+                if cur_len >= w {
+                    lines.push(std::mem::take(&mut current));
+                    cur_len = 0;
+                }
+                current.push(ch);
+                cur_len += 1;
+            }
         }
     }
     if !current.is_empty() || lines.is_empty() {
@@ -6969,9 +6965,12 @@ fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str
             e.draft.draft_id.hash(&mut h);
             e.draft.created_at.hash(&mut h);
             e.draft.status.hash(&mut h);
-            e.draft.to.len().hash(&mut h);
-            e.draft.attachments.len().hash(&mut h);
-            e.draft.body.len().hash(&mut h);
+            e.draft.to.hash(&mut h);
+            e.draft.cc.hash(&mut h);
+            e.draft.subject.hash(&mut h);
+            e.draft.attachments.hash(&mut h);
+            e.draft.body.hash(&mut h);
+            e.challenge.hash(&mut h);
         }
         PreviewContent::Artifact(a) => {
             6u8.hash(&mut h);
@@ -8952,5 +8951,16 @@ dest = "~/Documents/KIRAN/"
             "partial word `da` for `datasets.` must wrap cleanly onto line 2 instead of line 1:\n{w_dump}"
         );
         assert!(w_dump.contains("   da▍"), "expected wrapped `da▍` cleanly aligned on line 2:\n{w_dump}");
+    }
+
+    #[test]
+    fn wrap_words_splits_overlong_words_and_narrow_widths() {
+        let wrapped = wrap_words("hi supercalifragilistic", 6);
+        assert!(
+            wrapped.iter().all(|l| l.chars().count() <= 6),
+            "every wrapped row must respect max width 6: {wrapped:?}"
+        );
+        assert_eq!(wrapped.first().map(String::as_str), Some("hi"));
+        assert_eq!(wrap_words("abcdef", 3), vec!["abc", "def"]);
     }
 }

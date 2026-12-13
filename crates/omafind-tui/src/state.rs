@@ -450,7 +450,7 @@ impl ChatTurn {
     /// Returns the currently visible slice of `answer` cleanly on a UTF-8 char boundary,
     /// hiding any incomplete trailing `<omafind_draft` tag while streaming.
     pub fn visible_answer(&self) -> &str {
-        if !self.streaming || self.revealed_bytes >= self.answer.len() {
+        if !self.streaming {
             return &self.answer;
         }
         let mut end = self.revealed_bytes.min(self.answer.len());
@@ -996,7 +996,15 @@ impl AppState {
     }
 
     pub fn is_ai_streaming(&self) -> bool {
-        self.turns.last().is_some_and(|t| t.streaming)
+        self.turns.iter().any(|t| t.streaming)
+    }
+
+    pub fn active_streaming_turn(&self) -> Option<&ChatTurn> {
+        self.turns.iter().rev().find(|t| t.streaming)
+    }
+
+    pub fn active_streaming_turn_mut(&mut self) -> Option<&mut ChatTurn> {
+        self.turns.iter_mut().rev().find(|t| t.streaming)
     }
 
     /// True while typing a non-slash query in Chat mode — shows a quiet 1-line Live Recall Peek
@@ -1073,7 +1081,7 @@ impl AppState {
             .iter()
             .filter(|t| {
                 !t.is_system_note
-                    && !t.streaming
+                    && (!t.streaming || t.generation_finished)
                     && t.error.is_none()
                     && !t.answer.trim().is_empty()
             })
@@ -2403,5 +2411,24 @@ mod tests {
         assert_eq!(hist_lbl, "saved chat");
         assert!(hist_txt.contains("Q: hello"));
         assert!(hist_txt.contains("world"));
+    }
+
+    #[test]
+    fn visible_answer_hides_inline_draft_while_streaming_and_active_turn_survives_system_notes() {
+        let mut st = AppState::new(TuiLaunchOptions::default());
+        let mut turn = ChatTurn::pending(1, "draft reply".into());
+        turn.answer = "Prepared reply.\n<omafind_draft>{\"to\":[\"a@b.com\"]}</omafind_draft>".into();
+        turn.revealed_bytes = turn.answer.len();
+        assert_eq!(turn.visible_answer(), "Prepared reply.\n");
+
+        st.turns.push(turn);
+        st.turns.push(ChatTurn::system_note("Notice", "Background update"));
+        assert!(st.is_ai_streaming());
+        assert_eq!(st.active_streaming_turn().map(|t| t.gen), Some(1));
+
+        // Once generation finishes (even if smooth reveal hasn't finished), persistence includes the turn.
+        st.active_streaming_turn_mut().unwrap().generation_finished = true;
+        let persisted = st.build_persisted_chat_thread().expect("persisted thread");
+        assert_eq!(persisted.turns.len(), 1);
     }
 }

@@ -15,8 +15,10 @@ use super::save_executor::{execute_save_media, handle_save_media_request};
 use super::{
     audit_cc, notify_desktop, record_audit_start, send_cc_reply, update_audit_entry, AuditUpdate,
 };
-use crate::agy_planner::find_agy_binary;
-use crate::approvals::resolve_draft;
+use crate::agy_planner::{find_agy_binary, scrub_sensitive_child_env};
+use crate::approvals::{
+    draft_content_digest, lookup_pending_approval_challenge, resolve_draft,
+};
 use crate::full_scan;
 use crate::ipc::sync_email_now;
 use crate::state::DaemonState;
@@ -150,11 +152,11 @@ async fn run_supervised_process(
 ) -> Result<ProcessOutcome, String> {
     cmd.env("NO_COLOR", "1")
         .env("TERM", "dumb")
-        .env_remove("OMAFIND_SQLCIPHER_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_sensitive_child_env(&mut cmd);
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -223,8 +225,16 @@ async fn run_supervised_process(
         status_res = child.wait() => {
             done_flag.store(true, Ordering::Release);
             let code = status_res.ok().and_then(|s| s.code()).unwrap_or(-1);
-            let out_bytes = out_task.await.unwrap_or_default();
-            let err_bytes = err_task.await.unwrap_or_default();
+            let out_bytes = tokio::time::timeout(Duration::from_secs(5), out_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_secs(5), err_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             ProcessOutcome::Finished {
                 exit_code: code,
                 output: combine_streams(&out_bytes, &err_bytes),
@@ -234,8 +244,16 @@ async fn run_supervised_process(
         _ = tokio::time::sleep(Duration::from_secs(bounded_timeout)) => {
             done_flag.store(true, Ordering::Release);
             terminate_process_group_gracefully(&mut child, child_pid).await;
-            let out_bytes = out_task.await.unwrap_or_default();
-            let err_bytes = err_task.await.unwrap_or_default();
+            let out_bytes = tokio::time::timeout(Duration::from_secs(5), out_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_secs(5), err_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             ProcessOutcome::TimedOut {
                 partial_output: combine_streams(&out_bytes, &err_bytes),
                 timeout_secs: bounded_timeout,
@@ -244,8 +262,16 @@ async fn run_supervised_process(
         _ = cancel_rx.changed() => {
             done_flag.store(true, Ordering::Release);
             terminate_process_group_gracefully(&mut child, child_pid).await;
-            let out_bytes = out_task.await.unwrap_or_default();
-            let err_bytes = err_task.await.unwrap_or_default();
+            let out_bytes = tokio::time::timeout(Duration::from_secs(5), out_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let err_bytes = tokio::time::timeout(Duration::from_secs(5), err_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             ProcessOutcome::Killed {
                 partial_output: combine_streams(&out_bytes, &err_bytes),
             }
@@ -642,7 +668,7 @@ pub(super) async fn dispatch_command(
                         .map(|c| (c.audit_id.clone(), c.code.clone()))
                         .collect();
                     for ch in cancelled {
-                        if let PendingAction::SendDraft { draft_id } = ch.action {
+                        if let PendingAction::SendDraft { draft_id, .. } = ch.action {
                             if resolve_draft(&state, &draft_id, false, None).await.is_ok() {
                                 discarded_drafts += 1;
                                 if let Ok(db) = state.db.lock() {
@@ -961,10 +987,11 @@ async fn handle_list_drafts(state: &DaemonState, env: &SelfCommandEnvelope, star
     let ttl = state.config.remote.confirm_ttl_secs;
     let mut lines = vec![format!("Pending drafts ({}):", active.len())];
     for d in active.iter().take(8) {
+        let digest = draft_content_digest(d);
         let code = state
             .command_centre
             .gate
-            .find_draft_challenge(&d.draft_id, now)
+            .find_draft_challenge(&d.draft_id, &digest, now)
             .unwrap_or_else(|| {
                 state.command_centre.gate.issue_challenge(
                     &env.message_id,
@@ -973,6 +1000,7 @@ async fn handle_list_drafts(state: &DaemonState, env: &SelfCommandEnvelope, star
                     format!("send {} draft to {}", d.connector, d.to.join(", ")),
                     PendingAction::SendDraft {
                         draft_id: d.draft_id.clone(),
+                        content_digest: digest,
                     },
                 )
             });
@@ -1379,9 +1407,38 @@ async fn execute_confirmed_challenge(
     );
 
     match challenge.action {
-        PendingAction::SendDraft { draft_id } => {
+        PendingAction::SendDraft {
+            draft_id,
+            content_digest,
+        } => {
             let t0 = Instant::now();
-            match resolve_draft(state, &draft_id, true, None).await {
+            // Verify draft content has not changed since the `/ok` challenge was issued.
+            let current_digest = state
+                .db_reader
+                .lock()
+                .ok()
+                .and_then(|db| db.get_draft(&draft_id).ok().flatten())
+                .map(|d| draft_content_digest(&d));
+            if current_digest.as_deref() != Some(content_digest.as_str()) {
+                let err = format!(
+                    "Draft `{draft_id}` was modified or removed after the `/ok` code was issued. Run `/drafts` to inspect and mint a fresh code."
+                );
+                let sent = send_cc_reply(state, jid, "draft changed", &err).await;
+                update_audit_entry(
+                    state,
+                    &audit_id,
+                    AuditUpdate {
+                        status: "failed",
+                        trace_note: Some("Draft content digest mismatch"),
+                        response_text: Some(&sent),
+                        elapsed_ms: Some(t0.elapsed().as_millis() as u64),
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
+            let approval_challenge = lookup_pending_approval_challenge(state, &draft_id);
+            match resolve_draft(state, &draft_id, true, approval_challenge).await {
                 Ok(out) => {
                     if let Ok(db) = state.db.lock() {
                         let _ = db.update_protocol_run_outcome_by_draft(
@@ -1463,6 +1520,7 @@ async fn execute_confirmed_challenge(
             cwd,
             model,
             resume_id,
+            plan_only,
             ephemeral,
         } => {
             execute_confirmed_agy(
@@ -1474,6 +1532,7 @@ async fn execute_confirmed_challenge(
                     cwd,
                     model,
                     resume_id,
+                    plan_only,
                     ephemeral,
                 },
             )

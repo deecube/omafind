@@ -623,11 +623,18 @@ pub fn parse_and_validate_execution_plan(
     // Cap steps & normalize IDs / labels.
     plan.steps.truncate(5);
     let mut seen_ids = HashSet::new();
-    for (idx, step) in plan.steps.iter_mut().enumerate() {
+    let mut next_auto = 1usize;
+    for step in &mut plan.steps {
         step.id = step.id.trim().to_string();
         if step.id.is_empty() || !seen_ids.insert(step.id.clone()) {
-            step.id = format!("s{}", idx + 1);
-            seen_ids.insert(step.id.clone());
+            loop {
+                let cand = format!("s{next_auto}");
+                next_auto += 1;
+                if seen_ids.insert(cand.clone()) {
+                    step.id = cand;
+                    break;
+                }
+            }
         }
         if step.label.trim().is_empty() {
             step.label = step.tool.as_str().replace('_', " ");
@@ -981,8 +988,15 @@ fn mask_quoted_payloads(input: &str, state: &mut MaskState) -> String {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '"' || (ch == '\'' && (i == 0 || chars[i - 1].is_whitespace())) {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ch) {
+        let close_quote = match ch {
+            '"' => Some('"'),
+            '\u{201C}' => Some('\u{201D}'),
+            '\'' if i == 0 || chars[i - 1].is_whitespace() => Some('\''),
+            '\u{2018}' if i == 0 || chars[i - 1].is_whitespace() => Some('\u{2019}'),
+            _ => None,
+        };
+        if let Some(closing) = close_quote {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == closing) {
                 let end = i + 1 + rel_end;
                 let inner: String = chars[i + 1..end].iter().collect();
                 let trimmed = inner.trim();
@@ -1088,7 +1102,53 @@ fn mask_paths(input: &str, state: &mut MaskState) -> String {
     out
 }
 
+fn is_phone_part(tok: &str) -> bool {
+    let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '?' | '!' | '.'));
+    !cleaned.is_empty()
+        && cleaned.chars().any(|c| c.is_ascii_digit())
+        && cleaned
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | '.'))
+}
+
+fn mask_spaced_phones(input: &str, state: &mut MaskState) -> String {
+    let words: Vec<&str> = input.split_whitespace().collect();
+    if words.len() < 2 {
+        return input.to_string();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        if !words[i].starts_with('[') && is_phone_part(words[i]) {
+            let mut j = i;
+            let mut total_digits = 0usize;
+            while j < words.len() && (j - i) < 4 && !words[j].starts_with('[') && is_phone_part(words[j]) {
+                let c = words[j].trim_matches(|ch: char| matches!(ch, ',' | ';' | '?' | '!' | '.'));
+                total_digits += c.chars().filter(|ch| ch.is_ascii_digit()).count();
+                let has_trailing_stop = words[j].ends_with([',', ';', '?', '!']);
+                j += 1;
+                if has_trailing_stop {
+                    break;
+                }
+            }
+            if (j - i) >= 2 && total_digits >= 10 {
+                let raw_span = words[i..j].join(" ");
+                let cleaned = raw_span.trim_end_matches([',', ';', '?', '!', '.']);
+                let trail = &raw_span[cleaned.len()..];
+                out.push(format!("{}{trail}", state.alloc("PHONE", cleaned)));
+                i = j;
+                continue;
+            }
+        }
+        out.push(words[i].to_string());
+        i += 1;
+    }
+    out.join(" ")
+}
+
 fn mask_numbers_and_phones(input: &str, state: &mut MaskState) -> String {
+    let spaced = mask_spaced_phones(input, state);
+    let input = spaced.as_str();
     let mut out = String::with_capacity(input.len());
     let mut tok = String::new();
     let flush = |tok: &mut String, out: &mut String, state: &mut MaskState| {
@@ -1145,6 +1205,38 @@ fn mask_numbers_and_phones(input: &str, state: &mut MaskState) -> String {
     out
 }
 
+fn find_placeholder_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let mut j = i + 1;
+            let mut saw_underscore = false;
+            let mut saw_digit = false;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_uppercase()
+                    || bytes[j].is_ascii_digit()
+                    || bytes[j] == b'_')
+            {
+                if bytes[j] == b'_' {
+                    saw_underscore = true;
+                } else if bytes[j].is_ascii_digit() {
+                    saw_digit = true;
+                }
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b']' && saw_underscore && saw_digit && j > i + 3 {
+                spans.push((i, j + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
 fn replace_case_insensitive_word_span<F>(text: &str, needle: &str, mut replacement: F) -> String
 where
     F: FnMut() -> String,
@@ -1159,21 +1251,16 @@ where
     if text_lower.len() != text.len() {
         return text.to_string();
     }
+    let placeholder_spans = find_placeholder_spans(text);
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
-    let mut in_bracket = false;
     while pos < text.len() {
         if let Some(rel) = text_lower[pos..].find(&needle_lower) {
             let start = pos + rel;
             let end = start + needle_lower.len();
-            // Track whether `start` sits inside an existing `[PLACEHOLDER_N]`.
-            for b in text[pos..start].bytes() {
-                if b == b'[' {
-                    in_bracket = true;
-                } else if b == b']' {
-                    in_bracket = false;
-                }
-            }
+            let inside_placeholder = placeholder_spans
+                .iter()
+                .any(|&(s, e)| start >= s && start < e);
             let left_ok = start == 0
                 || !text[..start]
                     .chars()
@@ -1184,7 +1271,7 @@ where
                     .chars()
                     .next()
                     .is_some_and(|c| c.is_alphanumeric() || c == '_');
-            if !in_bracket && left_ok && right_ok {
+            if !inside_placeholder && left_ok && right_ok {
                 out.push_str(&text[pos..start]);
                 out.push_str(&replacement());
                 pos = end;
@@ -1212,13 +1299,20 @@ fn mask_known_pii_words(input: &str, pii_tokens: &HashSet<String>, state: &mut M
             tok.clear();
             return;
         }
-        let cleaned = tok.trim_matches(|c: char| !c.is_alphanumeric());
-        let lw = cleaned.to_ascii_lowercase();
+        let cleaned = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '\u{2019}');
+        let base = cleaned
+            .strip_suffix("'s")
+            .or_else(|| cleaned.strip_suffix("'S"))
+            .or_else(|| cleaned.strip_suffix("\u{2019}s"))
+            .or_else(|| cleaned.strip_suffix("\u{2019}S"))
+            .unwrap_or(cleaned)
+            .trim_matches(|c: char| !c.is_alphanumeric());
+        let lw = base.to_ascii_lowercase();
         if lw.len() >= 3 && pii_tokens.contains(&lw) {
-            let lead = &tok[..tok.find(cleaned).unwrap_or(0)];
-            let trail = &tok[lead.len() + cleaned.len()..];
+            let lead = &tok[..tok.find(base).unwrap_or(0)];
+            let trail = &tok[lead.len() + base.len()..];
             out.push_str(lead);
-            out.push_str(&state.alloc("PERSON", cleaned));
+            out.push_str(&state.alloc("PERSON", base));
             out.push_str(trail);
         } else {
             out.push_str(tok);
@@ -1285,10 +1379,13 @@ fn mask_unindexed_contact_phrases(input: &str, state: &mut MaskState) -> String 
         // 1-2 words form an unmasked proper noun / unknown contact name (skipping optional `"the"`).
         if CONTACT_LEAD_PREPOSITIONS.contains(&lower.as_str()) && i + 1 < words.len() {
             let mut j = i + 1;
-            if words[j].eq_ignore_ascii_case("the") && j + 1 < words.len() {
-                out_words.push(words[j].to_string());
+            let skipped_the = if words[j].eq_ignore_ascii_case("the") && j + 1 < words.len() {
+                let w_the = words[j];
                 j += 1;
-            }
+                Some(w_the)
+            } else {
+                None
+            };
             let mut span_parts: Vec<&str> = Vec::new();
             let mut trailing_punct = "";
             while j < words.len() && span_parts.len() < 2 {
@@ -1320,6 +1417,9 @@ fn mask_unindexed_contact_phrases(input: &str, state: &mut MaskState) -> String 
                 }
             }
             if !span_parts.is_empty() {
+                if let Some(w_the) = skipped_the {
+                    out_words.push(w_the.to_string());
+                }
                 let phrase = span_parts.join(" ");
                 let tag = state.alloc("ENTITY", &phrase);
                 out_words.push(format!("{tag}{trailing_punct}"));
@@ -1561,5 +1661,25 @@ mod tests {
         assert_eq!(plan.steps[1].args["thread_id"], "$s1.top_thread_id");
         assert_eq!(plan.synthesis_blueprint[0], "Summarize email.");
         assert_eq!(plan.synthesis_blueprint[1], "Verify online.");
+    }
+
+    #[test]
+    fn pseudonymizer_handles_unclosed_bracket_spaced_phone_possessive_and_double_the() {
+        let idx = sample_entity_index();
+        let query = "Check [draft note about Alex's message in the Tea Group and call +91 98765 43210 or alice@corp.com";
+        let pseudo = pseudonymize_for_cloud_planner(query, &idx, &[], &[]);
+        let out = &pseudo.sanitized_query;
+        for leaked in ["Alex", "Tea Group", "98765", "43210", "alice@corp.com"] {
+            assert!(
+                !out.to_ascii_lowercase().contains(&leaked.to_ascii_lowercase()),
+                "Leaked `{leaked}` in sanitized query: {out}"
+            );
+        }
+        assert!(
+            !out.to_ascii_lowercase().contains("the the"),
+            "Must not duplicate article 'the': {out}"
+        );
+        assert!(out.contains("[PHONE_1]"), "Expected spaced phone mask: {out}");
+        assert!(out.contains("[EMAIL_1]"), "Expected email mask after unclosed '[': {out}");
     }
 }

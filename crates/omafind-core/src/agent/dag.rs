@@ -91,7 +91,11 @@ fn resolve_dag_string(
         }
     }
 
-    if changed_missing || out.contains(".top_thread_id") || out.contains(".top_path") {
+    if changed_missing
+        || out.contains(".top_thread_id")
+        || out.contains(".top_path")
+        || out.contains(".deidentified_query")
+    {
         return None;
     }
     Some(out)
@@ -406,6 +410,9 @@ async fn run_single_dag_step(
             } else {
                 resolved_q.clone()
             };
+            // Fail-closed PII guard: if this web query depends on private local clues or refs,
+            // NEVER fall back to sending raw text to Tavily when de-identification fails.
+            let has_private_context = uses_local_ref || !all_clues.is_empty();
             let public_q = match ipc_call_resilient(&DaemonRequest::DeidentifyForWeb {
                 query: deid_input,
                 snippets: all_clues.clone(),
@@ -416,6 +423,9 @@ async fn run_single_dag_step(
                     if !public_query.trim().is_empty() =>
                 {
                     public_query
+                }
+                _ if has_private_context => {
+                    return empty_out("de-identification blocked", false);
                 }
                 _ => redact_secrets(&resolved_q),
             };
@@ -598,16 +608,53 @@ where
             let fb_path = fallback_path.clone();
             let clues_snap = running_clues.clone();
 
-            join_set.spawn(run_single_dag_step(
-                step, orig_q, own_email, tavily_key, web_max, allow_web, wants_images, rec_snap,
-                fb_tid, fb_path, clues_snap,
-            ));
+            let step_id_timeout = step.id.clone();
+            let step_timeout = if step.tool == PlanTool::SearchWeb {
+                std::time::Duration::from_secs(25)
+            } else {
+                std::time::Duration::from_secs(18)
+            };
+            join_set.spawn(async move {
+                let t0 = Instant::now();
+                match tokio::time::timeout(
+                    step_timeout,
+                    run_single_dag_step(
+                        step,
+                        orig_q,
+                        own_email,
+                        tavily_key,
+                        web_max,
+                        allow_web,
+                        wants_images,
+                        rec_snap,
+                        fb_tid,
+                        fb_path,
+                        clues_snap,
+                    ),
+                )
+                .await
+                {
+                    Ok(out) => out,
+                    Err(_) => DagStepOutcome {
+                        step_id: step_id_timeout,
+                        summary: "timed out".into(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        ok: false,
+                        ..Default::default()
+                    },
+                }
+            });
         }
 
+        let mut wave_results: Vec<DagStepOutcome> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
-            let Ok(res) = joined else {
-                continue;
-            };
+            if let Ok(res) = joined {
+                wave_results.push(res);
+            }
+        }
+        // Sort deterministically by step_id so wave merges are reproducible across runs.
+        wave_results.sort_by(|a, b| a.step_id.cmp(&b.step_id));
+        for res in wave_results {
             let is_skipped = res.summary.contains("skipped")
                 || res.summary.starts_with("no thread")
                 || res.summary.starts_with("no file");
@@ -651,6 +698,16 @@ where
                 output.hydrated_docs.push(hd);
             }
         }
+    }
+
+    // Mark any leftover steps whose upstream panicked/failed cleanly as Skipped.
+    for leftover in pending {
+        on_event(AgentEvent::PlanStepUpdated {
+            step_id: leftover.id,
+            status: PlanStepStatus::Skipped,
+            summary: Some("upstream step failed".into()),
+            elapsed_ms: Some(0),
+        });
     }
 
     output

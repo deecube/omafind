@@ -77,13 +77,13 @@ async fn fetch_uid_batch(
     let mut parsed_batch = Vec::with_capacity(fetches.len());
     for fetch in fetches {
         let uid = fetch.uid.unwrap_or(0);
-        if uid > max_uid {
-            max_uid = uid;
-        }
-        if uid > 0 && uid < min_uid {
-            min_uid = uid;
-        }
         if let Some(raw) = fetch.body() {
+            if uid > max_uid {
+                max_uid = uid;
+            }
+            if uid > 0 && uid < min_uid {
+                min_uid = uid;
+            }
             if let Some(msg) = parse_raw_email(&cfg.account_name, folder, uid, raw, cfg) {
                 parsed_batch.push(msg);
             }
@@ -98,13 +98,22 @@ pub(crate) async fn sync_email_session(
     db: &Mutex<IndexDb>,
 ) -> Result<EmailSyncSummary, String> {
     let start = Instant::now();
-    let server_folders: Vec<String> = match session.list(None, Some("*")).await {
-        Ok(stream) => stream
-            .try_collect::<Vec<_>>()
-            .await
-            .map(|v| v.into_iter().map(|f| f.name().to_string()).collect())
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let server_folders: Vec<String> = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.list(None, Some("*")),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            stream.try_collect::<Vec<_>>(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|v| v.into_iter().map(|f| f.name().to_string()).collect())
+        .unwrap_or_default(),
+        _ => Vec::new(),
     };
     let target_folders =
         build_archive_folder_candidates(&cfg.sync_folders, &server_folders, cfg.sync_archived);
@@ -126,8 +135,8 @@ pub(crate) async fn sync_email_session(
         let folder_key = format!("imap:{}:{folder}", cfg.account_name);
         let min_kv_key = format!("imap_min_uid:{}:{folder}:{uid_validity}", cfg.account_name);
         let backfill_done_key = format!(
-            "imap_backfill_done:{}:{folder}:{uid_validity}",
-            cfg.account_name
+            "imap_backfill_done:{}:{folder}:{uid_validity}:d{}",
+            cfg.account_name, cfg.sync_days
         );
 
         let (prev_cursor, existing_min_uid, backfill_done) = {
@@ -172,6 +181,7 @@ pub(crate) async fn sync_email_session(
         uids.sort_unstable();
 
         let mut lowest_fetched = existing_min_uid.unwrap_or(u32::MAX);
+        let is_same_uid_validity = matches!(prev_cursor, Some((prev_val, _)) if prev_val == uid_validity);
         if let Some((prev_val, last_uid)) = prev_cursor {
             if prev_val == uid_validity {
                 uids.retain(|&u| u > last_uid);
@@ -180,6 +190,9 @@ pub(crate) async fn sync_email_session(
                 }
             } else {
                 lowest_fetched = u32::MAX;
+                if uids.len() > INITIAL_UID_CAP {
+                    uids = uids[uids.len() - INITIAL_UID_CAP..].to_vec();
+                }
             }
         } else if uids.len() > INITIAL_UID_CAP {
             uids = uids[uids.len() - INITIAL_UID_CAP..].to_vec();
@@ -211,10 +224,13 @@ pub(crate) async fn sync_email_session(
 
         // 2. Backfill older historical UIDs < lowest_fetched in bounded passes
         if !backfill_done && lowest_fetched > 1 && lowest_fetched < u32::MAX {
-            let older_set = session
-                .uid_search(&search_expr)
-                .await
-                .map_err(|e| format!("IMAP backfill search failed on {folder}: {e}"))?;
+            let older_set = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                session.uid_search(&search_expr),
+            )
+            .await
+            .map_err(|_| format!("IMAP backfill search timed out on {folder}"))?
+            .map_err(|e| format!("IMAP backfill search failed on {folder}: {e}"))?;
             let mut older: Vec<u32> = older_set
                 .into_iter()
                 .filter(|&u| u > 0 && u < lowest_fetched)
@@ -242,7 +258,7 @@ pub(crate) async fn sync_email_session(
                 }
             }
         } else if !backfill_done
-            && (lowest_fetched <= 1 || (prev_cursor.is_none() && uids.len() < INITIAL_UID_CAP))
+            && (lowest_fetched <= 1 || (!is_same_uid_validity && uids.len() < INITIAL_UID_CAP))
         {
             let db_guard = db.lock().map_err(|e| e.to_string())?;
             let _ = db_guard.set_kv(&backfill_done_key, "1");
@@ -272,6 +288,6 @@ pub async fn sync_email_account(
     )
     .await?;
     let summary = sync_email_session(&mut session, cfg, db).await;
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
     summary
 }

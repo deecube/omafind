@@ -522,17 +522,28 @@ fn handle_draft_shortcut(
 }
 
 fn finalize_cancelled_streaming_turn(app: &mut AppState) {
-    if let Some(last) = app.turns.last_mut() {
-        if last.streaming {
-            last.streaming = false;
-            last.invalidate_cache();
-            if !last.answer.trim().is_empty() {
-                let clean = omafind_core::ai::strip_inline_draft(&last.answer);
-                app.memory.record_turn(&last.query, &clean);
-            } else if last.error.is_none() {
-                last.error = Some("Cancelled.".into());
+    let record_mem = if let Some(turn) = app.active_streaming_turn_mut() {
+        turn.streaming = false;
+        turn.revealed_bytes = turn.answer.len();
+        turn.invalidate_cache();
+        if !turn.generation_finished {
+            if !turn.answer.trim().is_empty() {
+                let clean = omafind_core::ai::strip_inline_draft(&turn.answer);
+                Some((turn.query.clone(), clean))
+            } else {
+                if turn.error.is_none() {
+                    turn.error = Some("Cancelled.".into());
+                }
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some((q, clean)) = record_mem {
+        app.memory.record_turn(&q, &clean);
     }
     app.cancel_ai();
 }
@@ -572,7 +583,7 @@ fn handle_chat_key(
             }
             if !app.query.is_empty() {
                 app.clear_query();
-                app.preview = PreviewContent::Empty;
+                app.set_preview(PreviewContent::Empty);
                 app.preview_key = None;
                 schedule_search(app);
                 return AppAction::None;
@@ -1215,8 +1226,8 @@ fn handle_contacts_key(
                     _ => ScopeTab::All,
                 };
                 let query = AppState::contact_lookup_token(&c);
-                app.select_first_hit_on_results = true;
                 open_search_scope(app, scope, query, tx);
+                app.select_first_hit_on_results = true;
             }
             AppAction::None
         }
@@ -1319,6 +1330,8 @@ fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let was_history = app.mode == UiMode::History;
     app.cancel_audit_watch();
     app.cancel_contacts_recent();
+    app.search_dirty_at = None;
+    app.cancel_search();
     app.sources_view = false;
     app.select_first_hit_on_results = false;
     app.confirm_send_draft_id = None;
@@ -1339,6 +1352,9 @@ fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
         maybe_load_selected_contact_messages(app, tx);
     } else if target == UiMode::Protocols {
         spawn_load_protocols_view(tx.clone());
+    } else if target == UiMode::Audit {
+        app.audit_watch_task = Some(spawn_audit_watcher(tx.clone()));
+        spawn_load_remote_audit(tx.clone());
     }
 }
 
@@ -1382,7 +1398,7 @@ fn reset_to_landing(
     app.chat_origin = None;
     app.nav_back = None;
     app.history_from_landing = false;
-    app.preview = PreviewContent::Empty;
+    app.set_preview(PreviewContent::Empty);
     app.preview_key = None;
     app.preview_scroll = 0;
     app.chat_scroll = 0;

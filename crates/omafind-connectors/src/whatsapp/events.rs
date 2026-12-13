@@ -268,7 +268,7 @@ fn handle_contact_update(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let candidates = if let Ok(mut cache) = ctx.names.write() {
+    let (candidates, is_self) = if let Ok(mut cache) = ctx.names.write() {
         if let Some(pn) = cu.action.pn_jid.as_deref() {
             cache.record_alias(&cu_jid, pn);
         }
@@ -283,15 +283,17 @@ fn handle_contact_update(
             cache.record_chat(&cu_jid, name);
             cache.record_push_name(&cu_jid, name);
         }
-        cache.all_full_jids(&cu_jid)
+        (cache.all_full_jids(&cu_jid), cache.is_self_chat(&cu_jid))
     } else {
-        vec![cu_jid]
+        (vec![cu_jid], false)
     };
 
-    if let Some(name) = best {
-        if let Ok(db) = ctx.db.lock() {
-            for cand in candidates {
-                let _ = db.update_connector_thread_label("whatsapp", &format!("wa:{cand}"), name);
+    if !is_self {
+        if let Some(name) = best {
+            if let Ok(db) = ctx.db.lock() {
+                for cand in candidates {
+                    let _ = db.update_connector_thread_label("whatsapp", &format!("wa:{cand}"), name);
+                }
             }
         }
     }

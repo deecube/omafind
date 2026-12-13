@@ -189,19 +189,37 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
         let sender_on_conn = wa_sender.clone();
         let sender_on_ev = wa_sender.clone();
 
+        let session_closed = Arc::new(AtomicBool::new(false));
+        let session_closed_conn = Arc::clone(&session_closed);
+        let session_closed_ev = Arc::clone(&session_closed);
+        let connected_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        let connected_at_ev = Arc::clone(&connected_at);
+
+        let http_client = whatsapp_rust::http::UreqHttpClient::new()
+            .with_max_body_bytes(super::MAX_WA_MEDIA_DOWNLOAD_BYTES + 65_536);
+
         let bot_res = Bot::builder()
             .with_backend(store)
+            .with_http_client(http_client)
+            .with_event_delivery(whatsapp_rust::bot::EventDelivery::Ordered { capacity: 256 })
             .with_device_props(full_history_device_props())
             .on_connected(move |client| {
                 let ctx_b = Arc::clone(&ctx_backfill);
                 let started = Arc::clone(&backfill_started_c);
                 let sender_c = sender_on_conn.clone();
                 let task_slot = Arc::clone(&backfill_task_on_conn);
+                let closed = Arc::clone(&session_closed_conn);
                 async move {
+                    if closed.load(Ordering::SeqCst) {
+                        return;
+                    }
                     sender_c.set_client(Some(Arc::clone(&client))).await;
                     if !started.swap(true, Ordering::SeqCst) {
-                        let jh = tokio::spawn(run_wa_metadata_and_history_backfill(client, ctx_b));
                         if let Ok(mut guard) = task_slot.lock() {
+                            if closed.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let jh = tokio::spawn(run_wa_metadata_and_history_backfill(client, ctx_b));
                             if let Some(prev) = guard.replace(jh) {
                                 prev.abort();
                             }
@@ -213,6 +231,8 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 let ctx_inner = Arc::clone(&ctx_c);
                 let lo_inner = Arc::clone(&logged_out_c);
                 let sender_ev = sender_on_ev.clone();
+                let closed = Arc::clone(&session_closed_ev);
+                let conn_at = Arc::clone(&connected_at_ev);
                 async move {
                     if matches!(
                         &*event,
@@ -223,7 +243,11 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                     } else if matches!(
                         &*event,
                         whatsapp_rust::types::events::Event::Connected(_)
-                    ) {
+                    ) && !closed.load(Ordering::SeqCst)
+                    {
+                        if let Ok(mut g) = conn_at.lock() {
+                            g.get_or_insert_with(std::time::Instant::now);
+                        }
                         sender_ev.set_client(Some(Arc::clone(&client))).await;
                     }
                     handle_wa_event(event, client, &ctx_inner, Some(lo_inner.as_ref())).await;
@@ -233,10 +257,7 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
             .await;
 
         let bot = match bot_res {
-            Ok(b) => {
-                backoff_secs = 5;
-                b
-            }
+            Ok(b) => b,
             Err(err) => {
                 eprintln!(
                     "[omafind-d] failed building WhatsApp listener ({err}); retrying in {backoff_secs}s..."
@@ -252,6 +273,7 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
 
         let mut handle = bot.spawn();
         let abort_backfill = || {
+            session_closed.store(true, Ordering::SeqCst);
             if let Ok(mut guard) = backfill_task.lock() {
                 if let Some(jh) = guard.take() {
                     jh.abort();
@@ -260,10 +282,18 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
         };
         tokio::select! {
             _ = &mut handle => {
-                wa_sender.set_client(None).await;
                 abort_backfill();
+                wa_sender.set_client(None).await;
                 if logged_out.load(Ordering::SeqCst) {
                     return;
+                }
+                if connected_at
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(30))
+                {
+                    backoff_secs = 5;
                 }
                 eprintln!("[omafind-d] WhatsApp listener disconnected; reconnecting in {backoff_secs}s...");
                 tokio::select! {

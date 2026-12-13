@@ -59,8 +59,14 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
                     | ".ruff_cache"
                     | "1password"
                     | "bitwarden"
-                    | "omafind"
             ) {
+                return true;
+            }
+            if lower == "omafind"
+                && prev_comp.as_deref().is_some_and(|p| {
+                    matches!(p, ".config" | "share" | "state" | ".cache" | "run")
+                })
+            {
                 return true;
             }
             if lower == ".env"
@@ -238,6 +244,9 @@ mod tests {
         assert!(is_hard_excluded_path(Path::new("/home/user/.cargo/credentials.toml")));
         assert!(is_hard_excluded_path(Path::new("/home/user/.config/gh/hosts.yml")));
         assert!(is_hard_excluded_path(Path::new("/home/user/.config/omafind/config.toml")));
+        assert!(is_hard_excluded_path(Path::new("/home/user/.local/share/omafind/index.db")));
+        assert!(!is_hard_excluded_path(Path::new("/home/user/Downloads/omafind/report.pdf")));
+        assert!(!is_hard_excluded_path(Path::new("/home/user/Work/omafind/README.md")));
         assert!(!is_hard_excluded_path(Path::new(
             "/home/user/Documents/notes.md"
         )));

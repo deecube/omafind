@@ -224,7 +224,10 @@ impl PersistedChatThread {
             .strip_prefix("wa-")
             .or_else(|| self.id.strip_prefix("chat-"))
             .unwrap_or(&self.id);
-        &stripped[..stripped.len().min(8)]
+        match stripped.char_indices().nth(8) {
+            Some((idx, _)) => &stripped[..idx],
+            None => stripped,
+        }
     }
 
     pub fn populate_search_blob(&mut self) {

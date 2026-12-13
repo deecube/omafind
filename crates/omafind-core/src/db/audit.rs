@@ -306,6 +306,20 @@ impl IndexDb {
         Ok(())
     }
 
+    /// Transitions any leftover `status = 'running'` rows (from an unclean daemon exit) to
+    /// `'interrupted'` so they can be resumed or cleaned on restart.
+    pub fn reconcile_stale_running_agy_sessions(&self) -> Result<usize, String> {
+        let now = unix_secs();
+        self.conn
+            .execute(
+                "UPDATE remote_agy_sessions
+                 SET status = 'interrupted', updated_at = ?1
+                 WHERE status = 'running'",
+                params![now],
+            )
+            .map_err(|e| e.to_string())
+    }
+
     pub fn list_remote_agy_sessions(
         &self,
         limit: usize,

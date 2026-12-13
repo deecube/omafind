@@ -25,6 +25,32 @@ pub struct SpeechActObligation {
     pub label: &'static str,
 }
 
+/// Exact segment-based Sent-folder matcher so folders like `"Presentations"` or `"Consent"`
+/// are never misclassified as Sent mail.
+pub(crate) fn is_sent_folder(folder: &str) -> bool {
+    let lower = folder.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.split(['/', '.']).any(|seg| {
+        matches!(
+            seg.trim(),
+            "sent" | "sent items" | "sent mail" | "sent messages" | "outbox"
+        )
+    })
+}
+
+/// Exact segment-based Draft-folder matcher.
+pub(crate) fn is_draft_folder(folder: &str) -> bool {
+    let lower = folder.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower
+        .split(['/', '.'])
+        .any(|seg| matches!(seg.trim(), "draft" | "drafts"))
+}
+
 /// Multi-variate Hawkes self-exciting temporal intensity for asynchronous (Email) vs synchronous
 /// (WhatsApp) conversation streams:
 ///   `lambda(t) = sum_i alpha * exp(-beta * (now - t_i))`
@@ -40,9 +66,18 @@ pub fn hawkes_thread_intensity(now: i64, event_timestamps: &[i64], channel: Atte
     };
     let beta = std::f64::consts::LN_2 / half_life_secs;
     let mut sum = 0.0_f64;
-    for &ts in event_timestamps.iter().take(12) {
-        let dt = (now - ts).max(0) as f64;
-        sum += alpha * (-beta * dt).exp();
+    if event_timestamps.len() <= 12 {
+        for &ts in event_timestamps {
+            let dt = (now - ts).max(0) as f64;
+            sum += alpha * (-beta * dt).exp();
+        }
+    } else {
+        let mut sorted = event_timestamps.to_vec();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        for &ts in sorted.iter().take(12) {
+            let dt = (now - ts).max(0) as f64;
+            sum += alpha * (-beta * dt).exp();
+        }
     }
     sum.min(4.5)
 }
@@ -82,9 +117,10 @@ pub fn classify_speech_act_obligation(
         };
     }
 
-    // Ignore `?query=param` inside URLs when checking whether the message actually asks a question.
-    let has_q = body_trimmed
+    // Ignore `?query=param` inside URLs when checking whether subject or body asks a question.
+    let has_q = subject
         .split_whitespace()
+        .chain(body_trimmed.split_whitespace())
         .filter(|tok| {
             let t = tok.to_ascii_lowercase();
             !t.starts_with("http://") && !t.starts_with("https://")
@@ -390,8 +426,7 @@ pub(crate) fn load_cross_channel_contact_map(
 pub(crate) fn infer_wa_archive_as_signal(conn: &Connection) -> bool {
     let Ok(mut stmt) = conn.prepare(
         "SELECT MAX(archived) AS is_arch,
-                SUM(CASE WHEN LOWER(TRIM(sender)) IN ('me', 'you') THEN 1 ELSE 0 END) AS me_cnt,
-                COUNT(*) AS total_cnt
+                SUM(CASE WHEN LOWER(TRIM(sender)) IN ('me', 'you') THEN 1 ELSE 0 END) AS me_cnt
          FROM messages
          WHERE connector = 'whatsapp'
            AND LOWER(TRIM(chat_or_folder)) != 'me (self)'
@@ -404,17 +439,12 @@ pub(crate) fn infer_wa_archive_as_signal(conn: &Connection) -> bool {
     let mut unarch_threads = 0usize;
     let mut unarch_bilateral = 0usize;
     if let Ok(rows) = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, i64>(0)? != 0,
-            r.get::<_, i64>(1)? > 0,
-            r.get::<_, i64>(2)?,
-        ))
+        Ok((r.get::<_, i64>(0)? != 0, r.get::<_, i64>(1)? > 0))
     }) {
-        for r in rows.flatten() {
-            let (is_arch, has_me, total) = r;
+        for (is_arch, has_me) in rows.flatten() {
             if is_arch {
                 arch_threads += 1;
-                if has_me || total >= 3 {
+                if has_me {
                     arch_bilateral += 1;
                 }
             } else {
@@ -498,10 +528,7 @@ pub(crate) fn collect_whatsapp_attention_candidates(
     let mut by_thread: HashMap<String, WaThreadAgg> = HashMap::new();
     for r in rows {
         let (tid, chat_label, sender, sent_at, body, archived) = r.map_err(|e| e.to_string())?;
-        if chat_label.eq_ignore_ascii_case("Me (Self)")
-            || body.contains("◆ omafind")
-            || (body.trim_start().starts_with('/') && !body.trim_start().starts_with("//"))
-        {
+        if chat_label.eq_ignore_ascii_case("Me (Self)") || body.contains("◆ omafind") {
             continue;
         }
         let is_me = sender.trim().eq_ignore_ascii_case("me")
@@ -728,7 +755,6 @@ pub(crate) fn collect_whatsapp_highlights(
             || sender.trim().eq_ignore_ascii_case("me")
             || sender.trim().eq_ignore_ascii_case("you")
             || body.contains("◆ omafind")
-            || (body.trim_start().starts_with('/') && !body.trim_start().starts_with("//"))
             || body_l.contains("welcome to ")
             || body_l.contains("reply stop")
             || body_l.contains("opt out")
@@ -802,7 +828,7 @@ pub(crate) fn collect_whatsapp_highlights(
     Ok(mmr_select_diverse(cands, limit, 0.72))
 }
 
-const REPLY_CLOCK_SKEW_SECS: i64 = 120;
+const REPLY_CLOCK_SKEW_SECS: i64 = 45;
 
 fn normalize_thread_key(raw: &str) -> String {
     raw.trim()
@@ -817,7 +843,7 @@ fn extract_email_msg_id(id: &str) -> Option<String> {
     let rest = id.strip_prefix("email:")?;
     let (_, raw_msg_id) = rest.split_once(':')?;
     let norm = normalize_thread_key(raw_msg_id);
-    if norm.is_empty() || norm.starts_with("imap:") {
+    if norm.is_empty() || norm.starts_with("imap:") || !norm.contains('@') {
         None
     } else {
         Some(norm)
@@ -862,6 +888,7 @@ impl UserReplyIndex {
         thread_id: &str,
         subject: &str,
         recip_addrs: &[String],
+        had_only_self_recips: bool,
         sent_at: i64,
     ) {
         let tid_k = normalize_thread_key(thread_id);
@@ -875,7 +902,9 @@ impl UserReplyIndex {
             return;
         }
         if recip_addrs.is_empty() {
-            if norm_subj.len() >= 8 {
+            // Only fall back to bare-subject matching when recipients were genuinely absent,
+            // never when the user merely sent a self-note to their own address.
+            if !had_only_self_recips && norm_subj.len() >= 8 {
                 Self::bump(&mut self.latest_by_bare_subj, norm_subj, sent_at);
             }
             return;
@@ -911,11 +940,15 @@ impl UserReplyIndex {
     ) {
         if let Some(rid) = reply_to_message_id.map(str::trim).filter(|s| !s.is_empty()) {
             self.sent_draft_reply_ids.insert(rid.to_ascii_lowercase());
+            let norm_rid = normalize_thread_key(rid);
+            if !norm_rid.is_empty() {
+                self.sent_draft_reply_ids.insert(norm_rid.clone());
+            }
             if let Some(raw_id) = extract_email_msg_id(rid) {
                 self.sent_draft_reply_ids.insert(raw_id.clone());
                 Self::bump(&mut self.latest_by_thread, raw_id, sent_at);
             } else {
-                Self::bump(&mut self.latest_by_thread, normalize_thread_key(rid), sent_at);
+                Self::bump(&mut self.latest_by_thread, norm_rid, sent_at);
             }
         }
         let norm_subj = super::mail_triage::normalize_email_subject_core(subject);
@@ -1079,30 +1112,44 @@ impl IndexDb {
                 if sent_at >= cutoff {
                     thread_timestamps.entry(tid.clone()).or_default().push(sent_at);
                 }
-                let folder_l = folder.to_ascii_lowercase();
                 let s_id = parse_identity(&sender);
-                let is_user_msg = folder_l.contains("sent")
-                    || (!user_email_l.is_empty() && s_id.email_addr == user_email_l);
+                let is_user_msg = is_sent_folder(&folder)
+                    || (!user_email_l.is_empty()
+                        && s_id.email_addr == user_email_l
+                        && !is_draft_folder(&folder));
                 if is_user_msg {
                     let mut parsed_recips = Vec::new();
+                    let mut saw_any_recip = false;
                     if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
                         for rec in recips {
                             let rid = parse_identity(&rec);
-                            if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
-                                let dom = super::mail_triage::email_domain_of(&rid.email_addr).to_string();
-                                parsed_recips.push(rid.email_addr.clone());
-                                replied_addrs.insert(rid.email_addr.clone());
-                                *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
-                                if !dom.is_empty()
-                                    && !super::mail_triage::is_shared_webmail_domain(&dom)
-                                {
-                                    replied_domains.insert(dom);
+                            if !rid.email_addr.is_empty() {
+                                saw_any_recip = true;
+                                if rid.email_addr != user_email_l {
+                                    let dom = super::mail_triage::email_domain_of(&rid.email_addr)
+                                        .to_string();
+                                    parsed_recips.push(rid.email_addr.clone());
+                                    replied_addrs.insert(rid.email_addr.clone());
+                                    *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
+                                    if !dom.is_empty()
+                                        && !super::mail_triage::is_shared_webmail_domain(&dom)
+                                    {
+                                        replied_domains.insert(dom);
+                                    }
                                 }
                             }
                         }
                     }
-                    reply_index.record_sent_email(&id, &tid, &subject, &parsed_recips, sent_at);
-                } else if !s_id.email_addr.is_empty() {
+                    let had_only_self = saw_any_recip && parsed_recips.is_empty();
+                    reply_index.record_sent_email(
+                        &id,
+                        &tid,
+                        &subject,
+                        &parsed_recips,
+                        had_only_self,
+                        sent_at,
+                    );
+                } else if !is_draft_folder(&folder) && !s_id.email_addr.is_empty() {
                     let dom = super::mail_triage::email_domain_of(&s_id.email_addr).to_string();
                     *inbound_addr_counts.entry(s_id.email_addr).or_insert(0) += 1;
                     if !dom.is_empty() && !super::mail_triage::is_shared_webmail_domain(&dom) {
@@ -1113,7 +1160,7 @@ impl IndexDb {
         }
 
         if let Ok(mut dstmt) = self.conn.prepare(
-            "SELECT to_json, subject, status, reply_to_message_id, created_at
+            "SELECT to_json, cc_json, subject, status, reply_to_message_id, created_at
              FROM drafts WHERE connector = 'email'",
         ) {
             if let Ok(drows) = dstmt.query_map([], |r| {
@@ -1121,37 +1168,40 @@ impl IndexDb {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
                 ))
             }) {
-                for (raw_to, subject, status, reply_to_id, created_at) in drows.flatten() {
+                for (raw_to, raw_cc, subject, status, reply_to_id, created_at) in drows.flatten() {
+                    if !status.eq_ignore_ascii_case("sent") {
+                        continue;
+                    }
                     let mut draft_recips = Vec::new();
-                    if let Ok(tos) = serde_json::from_str::<Vec<String>>(&raw_to) {
-                        for to in tos {
-                            let rid = parse_identity(&to);
-                            if !rid.email_addr.is_empty() {
-                                let dom = super::mail_triage::email_domain_of(&rid.email_addr).to_string();
-                                draft_recips.push(rid.email_addr.clone());
-                                replied_addrs.insert(rid.email_addr.clone());
-                                *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
-                                if !dom.is_empty()
-                                    && !super::mail_triage::is_shared_webmail_domain(&dom)
-                                {
-                                    replied_domains.insert(dom);
-                                }
+                    let to_list = serde_json::from_str::<Vec<String>>(&raw_to).unwrap_or_default();
+                    let cc_list = serde_json::from_str::<Vec<String>>(&raw_cc).unwrap_or_default();
+                    for addr_raw in to_list.into_iter().chain(cc_list) {
+                        let rid = parse_identity(&addr_raw);
+                        if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
+                            let dom =
+                                super::mail_triage::email_domain_of(&rid.email_addr).to_string();
+                            draft_recips.push(rid.email_addr.clone());
+                            replied_addrs.insert(rid.email_addr.clone());
+                            *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
+                            if !dom.is_empty()
+                                && !super::mail_triage::is_shared_webmail_domain(&dom)
+                            {
+                                replied_domains.insert(dom);
                             }
                         }
                     }
-                    if status.eq_ignore_ascii_case("sent") {
-                        let ts = if created_at > 0 { created_at } else { now };
-                        reply_index.record_sent_draft(
-                            reply_to_id.as_deref(),
-                            &subject,
-                            &draft_recips,
-                            ts,
-                        );
-                    }
+                    let ts = if created_at > 0 { created_at } else { now };
+                    reply_index.record_sent_draft(
+                        reply_to_id.as_deref(),
+                        &subject,
+                        &draft_recips,
+                        ts,
+                    );
                 }
             }
         }
@@ -1160,14 +1210,17 @@ impl IndexDb {
         let cross_contacts =
             load_cross_channel_contact_map(&self.conn, &replied_addrs, &affinities);
 
-        // 2. Gather Email attention candidates, strictly excluding any thread/email the user has
-        //    already replied to across Sent folders, split Message-ID threads, or sent drafts.
+        // 2. Gather Email attention candidates, filtering to personal/unclassified mail in SQL
+        //    so promo/automated blasts cannot starve real personal emails out of the LIMIT window,
+        //    and excluding any thread/email the user has already replied to.
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT id, thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category
                  FROM messages
-                 WHERE connector = 'email' AND sent_at >= ?1
+                 WHERE connector = 'email'
+                   AND sent_at >= ?1
+                   AND (mail_category = 'personal' OR mail_category = '')
                  ORDER BY sent_at DESC, rowid DESC
                  LIMIT 1500",
             )
@@ -1193,42 +1246,17 @@ impl IndexDb {
         for row in rows {
             let (msg_id, thread_id, folder, sender, subject, sent_at, body, cat) =
                 row.map_err(|e| e.to_string())?;
-            if !seen_threads.insert(thread_id.clone()) {
-                continue;
-            }
             if cat != "personal" && !cat.is_empty() {
                 continue;
             }
-            let folder_l = folder.to_ascii_lowercase();
-            if folder_l.contains("sent") || folder_l.contains("draft") {
+            if is_sent_folder(&folder) || is_draft_folder(&folder) {
                 continue;
             }
             let sender_id = parse_identity(&sender);
             if !user_email_l.is_empty() && sender_id.email_addr == user_email_l {
                 continue;
             }
-            if is_automated_email_address(&sender_id.email_addr) {
-                continue;
-            }
-
             let dom = super::mail_triage::email_domain_of(&sender_id.email_addr);
-            let norm_subj = super::mail_triage::normalize_email_subject_core(&subject);
-            if !norm_subj.is_empty()
-                && !sender_id.email_addr.is_empty()
-                && !seen_sender_subjects.insert((sender_id.email_addr.clone(), norm_subj.clone()))
-            {
-                continue;
-            }
-            if reply_index.has_user_replied(
-                &msg_id,
-                &thread_id,
-                &sender_id.email_addr,
-                dom,
-                &norm_subj,
-                sent_at,
-            ) {
-                continue;
-            }
             let (addr_aff, addr_forced) = affinities
                 .get(&format!("addr:{}", sender_id.email_addr))
                 .cloned()
@@ -1246,6 +1274,31 @@ impl IndexDb {
             } else {
                 dom_forced.as_str()
             };
+            let explicit_vip = addr_aff >= 3.0 || effective_forced == "personal";
+            if !explicit_vip && is_automated_email_address(&sender_id.email_addr) {
+                continue;
+            }
+            if !seen_threads.insert(thread_id.clone()) {
+                continue;
+            }
+
+            let norm_subj = super::mail_triage::normalize_email_subject_core(&subject);
+            if !norm_subj.is_empty()
+                && !sender_id.email_addr.is_empty()
+                && !seen_sender_subjects.insert((sender_id.email_addr.clone(), norm_subj.clone()))
+            {
+                continue;
+            }
+            if reply_index.has_user_replied(
+                &msg_id,
+                &thread_id,
+                &sender_id.email_addr,
+                dom,
+                &norm_subj,
+                sent_at,
+            ) {
+                continue;
+            }
             if matches!(
                 effective_forced,
                 "promo" | "automated" | "newsletter" | "receipt"
@@ -1959,5 +2012,53 @@ mod tests {
                 "{label}: reopened thread with newer inbound follow-up must surface: {list:?}"
             );
         }
+    }
+
+    #[test]
+    fn sent_folder_avoids_false_substrings_and_vip_overrides_role_address_skip() {
+        assert!(!is_sent_folder("Presentations"));
+        assert!(!is_sent_folder("Essentials/Tax"));
+        assert!(is_sent_folder("Sent"));
+        assert!(is_sent_folder("Sent Messages"));
+        assert!(is_sent_folder("[Gmail]/Sent Mail"));
+        assert!(is_sent_folder("INBOX.Sent"));
+
+        use crate::db::MessageInput;
+        use crate::policy::Sensitivity;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = IndexDb::open_with_key(&dir.path().join("vip.db"), None).expect("db");
+        let now = unix_secs();
+        db.upsert_messages_batch(&[MessageInput {
+            id: "vip_role_1".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t-vip-role".into(),
+            sender: "Billing Team <billing@hospital.example>".into(),
+            recipients: vec!["me@acme.org".into()],
+            subject: "Patient copay clearance needed".into(),
+            sent_at: now - 1800,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Please reply with your updated approval code.".into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .expect("upsert");
+
+        // Mark the role sender explicitly as VIP personal -> must surface in awaiting reply!
+        db.record_mail_feedback(
+            "billing@hospital.example",
+            true,
+            10.0,
+            Some("personal"),
+            "tui_vip",
+        )
+        .expect("vip");
+        let waiting = db
+            .mail_awaiting_reply("me@acme.org", 14, 10)
+            .expect("awaiting");
+        assert!(
+            waiting.iter().any(|w| w.thread_id == "t-vip-role"),
+            "VIP-overridden role address must not be skipped as automated: {waiting:?}"
+        );
     }
 }

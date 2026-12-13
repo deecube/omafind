@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Unambiguous 32-character uppercase alphabet (omits `0/O/1/I` for frictionless mobile typing).
 const CHALLENGE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_PENDING_CHALLENGES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
@@ -23,6 +24,7 @@ pub enum PendingAction {
         cwd: Option<String>,
         model: Option<String>,
         resume_id: Option<String>,
+        plan_only: bool,
         ephemeral: bool,
     },
     RunAction {
@@ -31,6 +33,7 @@ pub enum PendingAction {
     },
     SendDraft {
         draft_id: String,
+        content_digest: String,
     },
     SaveMedia {
         media: WaMediaRef,
@@ -58,6 +61,7 @@ pub struct PendingChallenge {
     pub origin_msg_id: String,
     pub created_at: i64,
     pub expires_at: i64,
+    pub expires_instant: Instant,
     pub summary: String,
     pub action: PendingAction,
 }
@@ -99,18 +103,33 @@ impl CommandGate {
         summary: String,
         action: PendingAction,
     ) -> String {
-        let ttl = ttl_secs.clamp(30, 3600) as i64;
+        let ttl_u64 = ttl_secs.clamp(30, 3600);
+        let ttl = ttl_u64 as i64;
+        let now_inst = Instant::now();
         let mut guard = self
             .challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, ch| ch.expires_at >= now_unix);
+        guard.retain(|_, ch| ch.expires_at >= now_unix && now_inst <= ch.expires_instant);
 
         // If a challenge already exists for the exact same draft_id, replace its old entry cleanly.
-        if let PendingAction::SendDraft { ref draft_id } = action {
-            guard.retain(
-                |_, ch| !matches!(&ch.action, PendingAction::SendDraft { draft_id: d } if d == draft_id),
-            );
+        if let PendingAction::SendDraft { ref draft_id, .. } = action {
+            guard.retain(|_, ch| {
+                !matches!(&ch.action, PendingAction::SendDraft { draft_id: d, .. } if d == draft_id)
+            });
+        }
+
+        // Bound map size by evicting oldest challenge if full.
+        while guard.len() >= MAX_PENDING_CHALLENGES {
+            if let Some(oldest_code) = guard
+                .iter()
+                .min_by_key(|(_, ch)| (ch.created_at, ch.expires_instant))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_code);
+            } else {
+                break;
+            }
         }
 
         let code = loop {
@@ -127,6 +146,7 @@ impl CommandGate {
                 origin_msg_id: origin_msg_id.to_string(),
                 created_at: now_unix,
                 expires_at: now_unix + ttl,
+                expires_instant: now_inst + Duration::from_secs(ttl_u64),
                 summary,
                 action,
             },
@@ -145,18 +165,22 @@ impl CommandGate {
         if code.is_empty() {
             return Err("Missing confirmation code. Reply `/ok <CODE>` (or swipe-reply `/ok` on the challenge message).".into());
         }
+        if confirm_msg_id.trim().is_empty() {
+            return Err("Confirmation message ID is required.".into());
+        }
+        let now_inst = Instant::now();
         let mut guard = self
             .challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, ch| ch.expires_at >= now_unix);
+        guard.retain(|_, ch| ch.expires_at >= now_unix && now_inst <= ch.expires_instant);
 
         let Some(entry) = guard.get(&code) else {
             return Err(format!(
                 "Invalid or expired confirmation code `{code}`."
             ));
         };
-        if !confirm_msg_id.is_empty() && entry.origin_msg_id == confirm_msg_id {
+        if entry.origin_msg_id == confirm_msg_id {
             return Err("Confirmation must arrive in a separate follow-up message.".into());
         }
         Ok(guard.remove(&code).expect("verified key present"))
@@ -168,11 +192,12 @@ impl CommandGate {
         target: Option<&str>,
         now_unix: i64,
     ) -> Result<Vec<PendingChallenge>, String> {
+        let now_inst = Instant::now();
         let mut guard = self
             .challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, ch| ch.expires_at >= now_unix);
+        guard.retain(|_, ch| ch.expires_at >= now_unix && now_inst <= ch.expires_instant);
 
         match target.map(|s| s.trim().to_ascii_uppercase()) {
             Some(ref t) if t == "ALL" => {
@@ -201,26 +226,57 @@ impl CommandGate {
     }
 
     pub fn list_pending(&self, now_unix: i64) -> Vec<PendingChallenge> {
+        let now_inst = Instant::now();
         let mut guard = self
             .challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, ch| ch.expires_at >= now_unix);
+        guard.retain(|_, ch| ch.expires_at >= now_unix && now_inst <= ch.expires_instant);
         let mut list: Vec<PendingChallenge> = guard.values().cloned().collect();
         list.sort_by_key(|c| c.created_at);
         list
     }
 
-    pub fn find_draft_challenge(&self, draft_id: &str, now_unix: i64) -> Option<String> {
+    pub fn find_draft_challenge(
+        &self,
+        draft_id: &str,
+        expected_digest: &str,
+        now_unix: i64,
+    ) -> Option<String> {
+        let now_inst = Instant::now();
         let guard = self
             .challenges
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.values().find_map(|ch| {
             (ch.expires_at >= now_unix
-                && matches!(&ch.action, PendingAction::SendDraft { draft_id: d } if d == draft_id))
+                && now_inst <= ch.expires_instant
+                && matches!(
+                    &ch.action,
+                    PendingAction::SendDraft {
+                        draft_id: d,
+                        content_digest,
+                    } if d == draft_id && content_digest == expected_digest
+                ))
             .then(|| ch.code.clone())
         })
+    }
+
+    pub fn invalidate_draft_challenge(&self, draft_id: &str) {
+        let mut guard = self
+            .challenges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, ch| {
+            !matches!(&ch.action, PendingAction::SendDraft { draft_id: d, .. } if d == draft_id)
+        });
+    }
+
+    pub fn kill_all_jobs(&self) {
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        for (_, job) in guard.drain() {
+            let _ = job.cancel_tx.send(true);
+        }
     }
 
     /// Registers a cancellable background job (`/agy`, `/sh`, `/run`) and returns `(job_id, cancel_rx)`.
@@ -360,5 +416,31 @@ mod tests {
         assert!(killed.is_some());
         assert!(*rx.borrow());
         assert!(gate.list_jobs().is_empty());
+    }
+
+    #[test]
+    fn gate_rejects_empty_confirm_id_and_invalidates_draft_challenge_on_edit() {
+        let gate = CommandGate::new();
+        let code = gate.issue_challenge(
+            "MSG_ORIG",
+            2000,
+            300,
+            "/draft send d-1".into(),
+            PendingAction::SendDraft {
+                draft_id: "d-1".into(),
+                content_digest: "digest-v1".into(),
+            },
+        );
+        // Empty confirm message ID must be rejected without consuming the challenge.
+        assert!(gate.consume_challenge(&code, "   ", 2010).is_err());
+        assert_eq!(
+            gate.find_draft_challenge("d-1", "digest-v1", 2010).as_deref(),
+            Some(code.as_str())
+        );
+        // Mismatched content digest does not match the pending challenge.
+        assert!(gate.find_draft_challenge("d-1", "digest-v2", 2010).is_none());
+        // Editing the draft invalidates its pending /ok challenge completely.
+        gate.invalidate_draft_challenge("d-1");
+        assert!(gate.consume_challenge(&code, "MSG_CONFIRM", 2015).is_err());
     }
 }

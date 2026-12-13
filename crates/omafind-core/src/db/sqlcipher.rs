@@ -83,8 +83,24 @@ pub fn migrate_sqlite_to_sqlcipher_if_plaintext(path: &Path, key_hex: &str) -> R
         return Ok(false);
     }
     let key_pragma = sqlcipher_key_pragma(key_hex)?;
+    struct TempCleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
     let tmp_path = path.with_extension(format!("enc.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
+    let mut tmp_guard = TempCleanup {
+        path: &tmp_path,
+        armed: true,
+    };
     if let Some(parent) = tmp_path.parent() {
         crate::paths::ensure_secure_dir(parent)
             .map_err(|e| format!("Failed preparing encrypted DB dir: {e}"))?;
@@ -124,6 +140,7 @@ pub fn migrate_sqlite_to_sqlcipher_if_plaintext(path: &Path, key_hex: &str) -> R
     }
     std::fs::rename(&tmp_path, path)
         .map_err(|e| format!("Failed replacing plaintext DB with encrypted DB: {e}"))?;
+    tmp_guard.armed = false;
     let _ = ensure_secure_file(path);
     Ok(true)
 }

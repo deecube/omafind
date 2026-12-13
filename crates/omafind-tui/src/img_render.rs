@@ -133,26 +133,20 @@ pub fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
     Ok(loaded)
 }
 
-/// Downloads and decodes an HTTPS web image (e.g. from Tavily) with strict timeout & byte cap.
+/// Downloads and decodes an HTTPS web image (e.g. from Tavily) with strict SSRF protection, timeout & byte cap.
 pub async fn load_remote_image(url: &str) -> Result<LoadedImage, String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://") {
-        return Err("Only HTTPS remote image URLs are supported.".into());
+    if !crate::link_preview::is_safe_public_https_url(trimmed) {
+        return Err("Only public HTTPS remote image URLs are supported.".into());
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("omafind/0.6 (Linux desktop assistant; +https://omarchy.org)")
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-    let mut resp = client
-        .get(trimmed)
-        .header(
-            reqwest::header::ACCEPT,
-            "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
-        )
-        .send()
-        .await
-        .map_err(|e| format!("Image fetch failed: {e}"))?;
+    let (mut resp, final_url) = crate::link_preview::fetch_public_https_checked(
+        trimmed,
+        "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8",
+        "omafind/0.6 (Linux desktop assistant; +https://omarchy.org)",
+        Duration::from_secs(6),
+    )
+    .await
+    .map_err(|e| format!("Image fetch failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Image HTTP status {}", resp.status()));
     }
@@ -183,7 +177,7 @@ pub async fn load_remote_image(url: &str) -> Result<LoadedImage, String> {
         buf.extend_from_slice(&chunk);
     }
     let size_bytes = buf.len() as u64;
-    let url_owned = trimmed.to_string();
+    let url_owned = final_url;
     tokio::task::spawn_blocking(move || {
         let decoded =
             image::load_from_memory(&buf).map_err(|e| format!("Remote image decode failed: {e}"))?;

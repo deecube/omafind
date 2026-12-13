@@ -437,13 +437,23 @@ impl IndexDb {
             .iter()
             .map(|m| (m.id.clone(), m.clone()))
             .collect();
-        let mut vec_scored: Vec<(String, f32)> = Vec::new();
+        let fts_thread_to_id: HashMap<String, String> = fts_hits
+            .iter()
+            .map(|m| (m.thread_id.clone(), m.id.clone()))
+            .collect();
+        // Deduplicate vector candidates by `thread_id` (preserving the highest similarity per
+        // thread) so a single active chat thread cannot flood top-K hybrid results.
+        let mut best_by_thread: HashMap<String, (String, f32)> = HashMap::new();
+        let connector_filter = filter
+            .connector
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != "all");
 
         let has_sender = filter.sender.is_some_and(|s| !s.trim().is_empty());
         if has_sender {
             // Fuzzy `LIKE` sender matching stays in SQL.
             let mut vec_sql = String::from(
-                "SELECT m.id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
+                "SELECT m.id, m.thread_id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
             );
             let mut bind: Vec<Value> = Vec::new();
             append_msg_filters(&mut vec_sql, &mut bind, filter, true);
@@ -451,42 +461,62 @@ impl IndexDb {
             let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params_from_iter(bind), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                    ))
                 })
                 .map_err(|e| e.to_string())?;
             for row_res in rows {
-                let (id, blob) = row_res.map_err(|e| e.to_string())?;
+                let (id, tid, blob) = row_res.map_err(|e| e.to_string())?;
                 let sim = crate::vector::cosine_similarity_le_blob(q_vec, &blob);
-                if passes_vector_gate(sim, by_id.contains_key(&id)) {
-                    vec_scored.push((id, sim));
+                let in_fts = by_id.contains_key(&id) || fts_thread_to_id.contains_key(&tid);
+                if passes_vector_gate(sim, in_fts) {
+                    let target_id = fts_thread_to_id.get(&tid).cloned().unwrap_or(id);
+                    match best_by_thread.get(&tid) {
+                        Some(&(_, prev)) if prev >= sim => {}
+                        _ => {
+                            best_by_thread.insert(tid, (target_id, sim));
+                        }
+                    }
                 }
             }
         } else {
-            let connector = filter
-                .connector
-                .map(str::trim)
-                .filter(|c| !c.is_empty() && *c != "all");
             let index = self.vec_cache.msgs(&self.conn)?;
             index.scan(
                 q_vec,
                 |m| {
                     (filter.allow_private || !m.private)
                         && filter.archived.is_none_or(|a| m.archived == a)
-                        && connector.is_none_or(|c| m.connector == c)
+                        && connector_filter.is_none_or(|c| m.connector == c)
                         && filter.since_ts.is_none_or(|ts| m.sent_at >= ts)
                 },
                 |m, sim| {
-                    if passes_vector_gate(sim, by_id.contains_key(&m.id)) {
-                        vec_scored.push((m.id.clone(), sim));
+                    let in_fts =
+                        by_id.contains_key(&m.id) || fts_thread_to_id.contains_key(&m.thread_id);
+                    if passes_vector_gate(sim, in_fts) {
+                        let target_id = fts_thread_to_id
+                            .get(&m.thread_id)
+                            .cloned()
+                            .unwrap_or_else(|| m.id.clone());
+                        match best_by_thread.get(&m.thread_id) {
+                            Some(&(_, prev)) if prev >= sim => {}
+                            _ => {
+                                best_by_thread.insert(m.thread_id.clone(), (target_id, sim));
+                            }
+                        }
                     }
                 },
             );
         }
 
-        vec_scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        vec_scored.truncate(clamped_limit * 2);
+        let mut vec_candidates: Vec<(String, f32)> = best_by_thread.into_values().collect();
+        vec_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        vec_candidates.truncate(clamped_limit * 2);
 
-        if !vec_scored.is_empty() {
+        let mut vec_scored: Vec<(String, f32)> = Vec::with_capacity(vec_candidates.len());
+        if !vec_candidates.is_empty() {
             let mut hyd = self
                 .conn
                 .prepare(
@@ -495,12 +525,13 @@ impl IndexDb {
                      FROM messages WHERE id = ?1",
                 )
                 .map_err(|e| e.to_string())?;
-            for (id, sim) in &vec_scored {
-                if by_id.contains_key(id) {
+            for (id, sim) in vec_candidates {
+                if by_id.contains_key(&id) {
+                    vec_scored.push((id, sim));
                     continue;
                 }
                 if let Some(hit) = hyd
-                    .query_row(params![id], |row| {
+                    .query_row(params![&id], |row| {
                         let body: String = row.get(8)?;
                         let att_raw: String = row.get(9)?;
                         let attachments: Vec<String> =
@@ -516,20 +547,23 @@ impl IndexDb {
                             sensitivity: row.get(7)?,
                             snippet: center_snippet(&redact_secrets(&body), &terms, 600),
                             attachments,
-                            score: *sim as f64,
+                            score: sim as f64,
                             archived: row.get::<_, i64>(10)? != 0,
                             mail_category: row.get(11)?,
                         })
                     })
                     .optional()
                     .map_err(|e| e.to_string())?
-                    // Re-check filters on live row data: cached vector metadata may lag.
+                    // Re-check all live filters on hydrated row: cached vector metadata may lag.
                     .filter(|h| {
                         (filter.allow_private || h.sensitivity != "private_local")
                             && filter.archived.is_none_or(|a| h.archived == a)
+                            && connector_filter.is_none_or(|c| h.connector == c)
+                            && filter.since_ts.is_none_or(|ts| h.sent_at >= ts)
                     })
                 {
-                    by_id.insert(id.clone(), hit);
+                    vec_scored.push((id.clone(), sim));
+                    by_id.insert(id, hit);
                 }
             }
         }
@@ -1128,7 +1162,9 @@ impl IndexDb {
             by_thread
                 .entry(hit.thread_id.clone())
                 .and_modify(|existing| {
-                    if hit.sent_at > existing.sent_at && hit.score >= existing.score * 0.85 {
+                    if hit.score > existing.score
+                        || (hit.sent_at > existing.sent_at && hit.score >= existing.score * 0.85)
+                    {
                         *existing = hit.clone();
                     }
                 })

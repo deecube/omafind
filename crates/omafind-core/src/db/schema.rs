@@ -271,43 +271,6 @@ fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, S
 }
 
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
-    // Migrate legacy unfiltered UPDATE triggers to column-scoped triggers so embedding/archive
-    // writes never delete & re-tokenize FTS5 rows unnecessarily.
-    let needs_trigger_upgrade: bool = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'trigger' AND name IN ('messages_au', 'artifacts_au', 'documents_au')
-               AND sql NOT LIKE '%AFTER UPDATE OF%'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|c| c > 0)
-        .unwrap_or(false);
-    if needs_trigger_upgrade {
-        conn.execute_batch(
-            "DROP TRIGGER IF EXISTS documents_au;
-             CREATE TRIGGER documents_au AFTER UPDATE OF title, path ON documents BEGIN
-                 INSERT INTO documents_fts(documents_fts, rowid, title, path) VALUES('delete', old.id, old.title, old.path);
-                 INSERT INTO documents_fts(rowid, title, path) VALUES (new.id, new.title, new.path);
-             END;
-             DROP TRIGGER IF EXISTS messages_au;
-             CREATE TRIGGER messages_au AFTER UPDATE OF subject, sender, chat_or_folder, body_text ON messages BEGIN
-                 INSERT INTO messages_fts(messages_fts, rowid, subject, sender, chat_or_folder, body_text)
-                 VALUES ('delete', old.rowid, old.subject, old.sender, old.chat_or_folder, old.body_text);
-                 INSERT INTO messages_fts(rowid, subject, sender, chat_or_folder, body_text)
-                 VALUES (new.rowid, new.subject, new.sender, new.chat_or_folder, new.body_text);
-             END;
-             DROP TRIGGER IF EXISTS artifacts_au;
-             CREATE TRIGGER artifacts_au AFTER UPDATE OF title, body_text ON artifacts BEGIN
-                 INSERT INTO artifacts_fts(artifacts_fts, rowid, title, body_text)
-                 VALUES ('delete', old.rowid, old.title, old.body_text);
-                 INSERT INTO artifacts_fts(rowid, title, body_text)
-                 VALUES (new.rowid, new.title, new.body_text);
-             END;",
-        )
-        .map_err(|e| format!("Failed upgrading FTS5 update triggers: {e}"))?;
-    }
-
     conn.execute_batch(BASE_SCHEMA)
         .map_err(|e| format!("Failed initializing schema: {e}"))?;
 

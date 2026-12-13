@@ -89,11 +89,11 @@ impl CommandCentre {
 
         let now = unix_secs();
         let max_age = state.config.remote.max_command_age_secs.clamp(15, 3600) as i64;
-        // Reject stale replayed commands and commands predating daemon startup (with 15s clock-skew grace).
-        if env.sent_at > 0
-            && (env.sent_at < now - max_age
-                || env.sent_at > now + 60
-                || env.sent_at < state.command_centre.started_at_unix - 15)
+        // Reject missing/zero timestamps, stale replayed commands, and commands predating daemon startup.
+        if env.sent_at <= 0
+            || env.sent_at < now - max_age
+            || env.sent_at > now + 60
+            || env.sent_at < state.command_centre.started_at_unix - 15
         {
             eprintln!(
                 "[omafind-d] Ignored stale WhatsApp self-command (id={}, age={}s).",
@@ -167,19 +167,20 @@ impl CommandCentre {
         }
 
         let kv_key = format!("remote_cmd:{}", env.message_id);
-        let already_persisted = state
+        let persisted_ok = state
             .db
             .lock()
             .ok()
-            .map(|db| {
-                let exists = db.get_kv(&kv_key).ok().flatten().is_some();
-                if !exists {
-                    let _ = db.set_kv(&kv_key, &now.to_string());
+            .and_then(|db| {
+                let exists = db.get_kv(&kv_key).ok()?.is_some();
+                if exists {
+                    return Some(false);
                 }
-                exists
-            })
-            .unwrap_or(false);
-        if already_persisted {
+                db.set_kv(&kv_key, &now.to_string()).ok()?;
+                Some(true)
+            });
+        // Fail closed on DB lock/write errors so mutating commands cannot double-execute.
+        if persisted_ok != Some(true) {
             return;
         }
 
@@ -292,7 +293,7 @@ pub(super) fn notify_desktop(state: &DaemonState, urgency: &str, title: &str, bo
     }
     let clean_body = redact_secrets(body);
     let _ = StdCommand::new("notify-send")
-        .args(["-a", "omafind", "-u", urgency, title, &clean_body])
+        .args(["-a", "omafind", "-u", urgency, "--", title, &clean_body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

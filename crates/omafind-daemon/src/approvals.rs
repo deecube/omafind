@@ -3,7 +3,7 @@
 use crate::state::{DaemonState, PendingApprovalState};
 use omafind_connectors::email::smtp::send_draft_via_smtp;
 use omafind_core::audit::append_audit;
-use omafind_core::db::MessageInput;
+use omafind_core::db::{DraftRecord, MessageInput};
 use omafind_core::ipc::{PendingApprovalEntry, SendOutcomePayload};
 use omafind_core::util::{generate_random_hex, sha256_hex, unix_secs};
 use std::process::{Command, Stdio};
@@ -59,11 +59,40 @@ fn spawn_desktop_prompt(
         )
     };
     let _ = Command::new("notify-send")
-        .args(["-a", "omafind", title, &summary])
+        .args(["-a", "omafind", "--", title, &summary])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Computes a deterministic SHA-256 digest of a draft's sendable content (`connector`, `to`,
+/// `cc`, `subject`, `body`, `attachments`, `reply_to_message_id`) so remote `/ok` confirmations
+/// cannot dispatch a draft that was modified after the challenge was minted.
+pub(crate) fn draft_content_digest(draft: &DraftRecord) -> String {
+    let payload = serde_json::json!({
+        "connector": draft.connector,
+        "to": draft.to,
+        "cc": draft.cc,
+        "subject": draft.subject,
+        "body": draft.body,
+        "attachments": draft.attachments,
+        "reply_to_message_id": draft.reply_to_message_id,
+    });
+    sha256_hex(&payload.to_string())
+}
+
+/// Returns the active desktop approval challenge token for `draft_id`, if any, so an
+/// authenticated WhatsApp `/ok` confirmation can resolve an `awaiting_ui` draft cleanly.
+pub(crate) fn lookup_pending_approval_challenge(
+    state: &DaemonState,
+    draft_id: &str,
+) -> Option<String> {
+    state
+        .pending_approvals
+        .lock()
+        .ok()
+        .and_then(|map| map.get(draft_id).map(|e| e.challenge.clone()))
 }
 
 fn notify_approval_waiter(state: &DaemonState, draft_id: &str, outcome: &SendOutcomePayload) {

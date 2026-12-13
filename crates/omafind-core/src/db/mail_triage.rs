@@ -1,8 +1,9 @@
 //! Deterministic zero-LLM email hygiene classifier, sender rollup, receipt finder,
 //! awaiting-reply detector, and safe local promo/spam pruning.
 
+use super::attention::{is_draft_folder, is_sent_folder};
 use super::contacts::{is_automated_email_address, parse_identity};
-use super::query::trim_snippet;
+use super::query::{escape_like, trim_snippet};
 use super::{IndexDb, MessageHit};
 use crate::redact::redact_secrets;
 use crate::util::{format_unix_local, unix_secs};
@@ -199,7 +200,7 @@ pub fn classify_email_message(
         || addr.contains("@offers.")
         || addr.contains("@deals.")
         || addr.contains("@mailer.")
-        || addr.contains(".agoda-emails.com");
+        || domain_matches(addr, "agoda-emails.com");
     let promo_sender = promo_domain
         || sender_l.contains("offers@")
         || sender_l.contains("promo@")
@@ -276,10 +277,10 @@ pub fn classify_email_message(
         || sender_l.contains("weekly")
         || sender_l.contains("digest")
         || sender_l.contains("bulletin")
-        || addr.ends_with("substack.com")
-        || addr.ends_with("medium.com")
-        || addr.ends_with("beehiiv.com")
-        || addr.ends_with("github.com")
+        || domain_matches(addr, "substack.com")
+        || domain_matches(addr, "medium.com")
+        || domain_matches(addr, "beehiiv.com")
+        || domain_matches(addr, "github.com")
         || sender_l.contains("linkedin");
 
     if is_newsletter_sender
@@ -576,6 +577,13 @@ fn fmt_ymd(ts: i64) -> String {
     full.split_whitespace().next().unwrap_or(&full).to_string()
 }
 
+fn has_like_wildcards_or_ctrl(s: &str) -> bool {
+    // Allow `_` (valid in RFC 5322 email local-parts like `john_doe@corp.com`) because all SQL
+    // `LIKE` queries escape `_`, `%`, and `\` via `escape_sql_like` + `ESCAPE '\'`.
+    s.chars()
+        .any(|c| matches!(c, '%' | '\\') || c.is_control())
+}
+
 pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
     let t = target.trim();
     if t.is_empty() {
@@ -584,11 +592,20 @@ pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
     let tl = t.to_ascii_lowercase();
     if let Some(addr) = tl.strip_prefix("addr:") {
         let addr = addr.trim();
-        return (!addr.is_empty()).then(|| (format!("addr:{addr}"), false));
+        return (!addr.is_empty()
+            && addr.contains('@')
+            && !addr.contains(char::is_whitespace)
+            && !has_like_wildcards_or_ctrl(addr))
+        .then(|| (format!("addr:{addr}"), false));
     }
     if let Some(dom) = tl.strip_prefix("domain:") {
         let dom = dom.trim().trim_start_matches('@');
-        return (!dom.is_empty() && dom.contains('.')).then(|| (format!("domain:{dom}"), true));
+        return (!dom.is_empty()
+            && dom.contains('.')
+            && !dom.contains('@')
+            && !dom.contains(char::is_whitespace)
+            && !has_like_wildcards_or_ctrl(dom))
+        .then(|| (format!("domain:{dom}"), true));
     }
     if let Some(tok) = tl.strip_prefix("topic:") {
         let clean: String = tok
@@ -603,14 +620,22 @@ pub fn normalize_affinity_key(target: &str) -> Option<(String, bool)> {
         while let Some(rest) = clean.strip_prefix("wa:") {
             clean = rest.trim();
         }
-        return (!clean.is_empty()).then(|| (format!("wa:{clean}"), false));
+        return (!clean.is_empty() && !has_like_wildcards_or_ctrl(clean))
+            .then(|| (format!("wa:{clean}"), false));
     }
     let id = parse_identity(t);
-    if !id.email_addr.is_empty() && id.email_addr.contains('@') {
+    if !id.email_addr.is_empty()
+        && id.email_addr.contains('@')
+        && !has_like_wildcards_or_ctrl(&id.email_addr)
+    {
         return Some((format!("addr:{}", id.email_addr), false));
     }
     let dom = tl.trim_start_matches('@');
-    if dom.contains('.') && !dom.contains(char::is_whitespace) && !dom.contains('@') {
+    if dom.contains('.')
+        && !dom.contains(char::is_whitespace)
+        && !dom.contains('@')
+        && !has_like_wildcards_or_ctrl(dom)
+    {
         return Some((format!("domain:{dom}"), true));
     }
     None
@@ -701,6 +726,14 @@ pub fn normalize_email_subject_core(subject: &str) -> String {
 
 pub(crate) fn email_domain_of(addr: &str) -> &str {
     addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("")
+}
+
+pub(crate) fn domain_matches(addr: &str, root: &str) -> bool {
+    let dom = email_domain_of(addr);
+    dom == root
+        || (dom.len() > root.len()
+            && dom.ends_with(root)
+            && dom.as_bytes()[dom.len() - root.len() - 1] == b'.')
 }
 
 pub(crate) fn is_shared_webmail_domain(dom: &str) -> bool {
@@ -929,7 +962,7 @@ impl IndexDb {
                     ))
                 }) {
                     for (folder, sender, recips_json) in grows.flatten() {
-                        if folder.to_ascii_lowercase().contains("sent") {
+                        if is_sent_folder(&folder) {
                             if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
                                 for rec in recips {
                                     let rid = parse_identity(&rec);
@@ -983,6 +1016,9 @@ impl IndexDb {
                 let mut upd = tx
                     .prepare("UPDATE messages SET mail_category = ?1 WHERE id = ?2")
                     .map_err(|e| e.to_string())?;
+                let mut upd_clear_emb = tx
+                    .prepare("UPDATE messages SET mail_category = ?1, embedding = NULL WHERE id = ?2")
+                    .map_err(|e| e.to_string())?;
                 for (id, sender, subj, body, att, folder, old_cat) in items {
                     let mut new_cat = classify_email_with_learned_overrides(
                         &affinities,
@@ -994,12 +1030,18 @@ impl IndexDb {
                     );
                     if force_all && new_cat == MailCategory::Personal {
                         let sid = parse_identity(&sender);
+                        let dom = email_domain_of(&sid.email_addr);
                         let subj_l = subj.trim().to_ascii_lowercase();
-                        let has_explicit_override = affinities
+                        let has_addr_override = affinities
                             .get(&format!("addr:{}", sid.email_addr))
                             .is_some_and(|(s, f)| !f.is_empty() || *s >= 1.5);
-                        if !has_explicit_override
-                            && !folder.to_ascii_lowercase().contains("sent")
+                        let has_dom_override = !dom.is_empty()
+                            && affinities
+                                .get(&format!("domain:{dom}"))
+                                .is_some_and(|(s, f)| !f.is_empty() || *s >= 1.5);
+                        if !has_addr_override
+                            && !has_dom_override
+                            && !is_sent_folder(&folder)
                             && !subj_l.starts_with("re:")
                             && !subj_l.starts_with("re :")
                             && !outbound_addrs.contains(&sid.email_addr)
@@ -1009,8 +1051,14 @@ impl IndexDb {
                         }
                     }
                     if new_cat.as_str() != old_cat {
-                        upd.execute(params![new_cat.as_str(), &id])
-                            .map_err(|e| e.to_string())?;
+                        if matches!(new_cat, MailCategory::Promo | MailCategory::Automated) {
+                            upd_clear_emb
+                                .execute(params![new_cat.as_str(), &id])
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            upd.execute(params![new_cat.as_str(), &id])
+                                .map_err(|e| e.to_string())?;
+                        }
                     }
                 }
             }
@@ -1258,24 +1306,46 @@ impl IndexDb {
             }
         }
 
-        // Apply explicit forced category immediately across existing emails from this target.
+        // Apply explicit forced category immediately across existing emails from this target
+        // with escaped LIKE wildcards and exact address/domain boundary matching.
         if !clean_forced.is_empty() {
+            let clear_emb = matches!(clean_forced.as_str(), "promo" | "automated");
+            let set_clause = if clear_emb {
+                "mail_category = ?1, embedding = NULL"
+            } else {
+                "mail_category = ?1"
+            };
             if is_domain {
                 if let Some(dom) = target_key.strip_prefix("domain:") {
-                    let pat = format!("%@{dom}%");
-                    let _ = self.conn.execute(
-                        "UPDATE messages SET mail_category = ?1
-                         WHERE connector = 'email' AND LOWER(sender) LIKE ?2",
-                        params![&clean_forced, &pat],
+                    let esc = escape_like(dom);
+                    let pat_end = format!("%@{esc}");
+                    let pat_angle = format!("%@{esc}>%");
+                    let pat_space = format!("%@{esc} %");
+                    let sql = format!(
+                        "UPDATE messages SET {set_clause}
+                         WHERE connector = 'email'
+                           AND (LOWER(sender) LIKE ?2 ESCAPE '\\'
+                                OR LOWER(sender) LIKE ?3 ESCAPE '\\'
+                                OR LOWER(sender) LIKE ?4 ESCAPE '\\')"
                     );
+                    let _ = self
+                        .conn
+                        .execute(&sql, params![&clean_forced, &pat_end, &pat_angle, &pat_space]);
                 }
             } else if let Some(addr) = target_key.strip_prefix("addr:") {
-                let pat = format!("%{addr}%");
-                let _ = self.conn.execute(
-                    "UPDATE messages SET mail_category = ?1
-                     WHERE connector = 'email' AND LOWER(sender) LIKE ?2",
-                    params![&clean_forced, &pat],
+                let esc = escape_like(addr);
+                let pat_angle = format!("%<{esc}>%");
+                let pat_space = format!("% {esc}");
+                let sql = format!(
+                    "UPDATE messages SET {set_clause}
+                     WHERE connector = 'email'
+                       AND (LOWER(TRIM(sender)) = ?2
+                            OR LOWER(sender) LIKE ?3 ESCAPE '\\'
+                            OR LOWER(sender) LIKE ?4 ESCAPE '\\')"
                 );
+                let _ = self
+                    .conn
+                    .execute(&sql, params![&clean_forced, addr, &pat_angle, &pat_space]);
             }
         }
 
@@ -1379,10 +1449,17 @@ impl IndexDb {
         // 1. Correspondents you've already emailed in Sent folders.
         let mut sent_counts: HashMap<String, usize> = HashMap::new();
         if let Ok(mut stmt) = self.conn.prepare(
-            "SELECT recipients_json FROM messages WHERE connector = 'email' AND LOWER(chat_or_folder) LIKE '%sent%'",
+            "SELECT chat_or_folder, recipients_json FROM messages
+             WHERE connector = 'email'
+               AND (LOWER(chat_or_folder) LIKE '%sent%' OR LOWER(chat_or_folder) LIKE '%outbox%')",
         ) {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for raw in rows.flatten() {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (folder, raw) in rows.flatten() {
+                    if !is_sent_folder(&folder) {
+                        continue;
+                    }
                     if let Ok(recips) = serde_json::from_str::<Vec<String>>(&raw) {
                         for rec in recips {
                             let id = parse_identity(&rec);
@@ -1452,8 +1529,8 @@ impl IndexDb {
         };
         let mut bind: Vec<Value> = Vec::new();
         if let Some(sf) = sender_filter.map(str::trim).filter(|s| !s.is_empty()) {
-            where_sql.push_str(" AND LOWER(sender) LIKE ?");
-            bind.push(Value::Text(format!("%{}%", sf.to_ascii_lowercase())));
+            where_sql.push_str(" AND LOWER(sender) LIKE ? ESCAPE '\\'");
+            bind.push(Value::Text(format!("%{}%", escape_like(&sf.to_ascii_lowercase()))));
         }
         if let Some(days) = older_than_days {
             let cutoff = unix_secs().saturating_sub((days as i64) * 86_400);
@@ -1637,12 +1714,11 @@ impl IndexDb {
         let recent_personal: Vec<MessageHit> = personal_all
             .into_iter()
             .filter(|m| {
-                let fl = m.chat_or_folder.to_ascii_lowercase();
                 let sl = m.sender.to_ascii_lowercase();
                 m.sent_at >= cutoff
                     && !await_threads.contains(&m.thread_id)
-                    && !fl.contains("sent")
-                    && !fl.contains("draft")
+                    && !is_sent_folder(&m.chat_or_folder)
+                    && !is_draft_folder(&m.chat_or_folder)
                     && (user_email_l.is_empty() || !sl.contains(&user_email_l))
             })
             .take(cap)
@@ -2096,5 +2172,61 @@ mod tests {
             .find(|w| w.thread_id == "t-doc-new")
             .expect("topic match");
         assert!(doc_item.signal_reason.contains("topic interest"));
+    }
+
+    #[test]
+    fn feedback_escapes_like_wildcards_and_domain_matches_exact_boundaries() {
+        assert!(domain_matches("ops@github.com", "github.com"));
+        assert!(domain_matches("ops@sub.github.com", "github.com"));
+        assert!(!domain_matches("ops@evilgithub.com", "github.com"));
+        assert!(normalize_affinity_key("%@example.com").is_none());
+        assert!(normalize_affinity_key("domain:foo%bar.com").is_none());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = IndexDb::open_with_key(&dir.path().join("like.db"), None).expect("db");
+        let now = unix_secs();
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "u1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-u1".into(),
+                sender: "User One <user_1@corp.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Hello 1".into(),
+                sent_at: now - 100,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Ping".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "u2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-u2".into(),
+                sender: "User X <userx1@corp.example>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Hello X".into(),
+                sent_at: now - 90,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Ping".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .expect("upsert");
+
+        // Underscore in `user_1@corp.example` must be escaped so `userx1@corp.example` is NOT mutated.
+        db.record_mail_feedback("user_1@corp.example", false, 8.0, Some("promo"), "mute")
+            .expect("mute user_1");
+        let promos = db
+            .search_emails_by_category("", Some("promo"), true, 10)
+            .expect("promos");
+        assert!(promos.iter().any(|m| m.thread_id == "t-u1"));
+        assert!(
+            !promos.iter().any(|m| m.thread_id == "t-u2"),
+            "LIKE wildcard '_' must not match unrelated sender userx1@corp.example"
+        );
     }
 }

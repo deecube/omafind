@@ -14,6 +14,8 @@ use super::save_executor::{deduplicate_path, resolve_save_target};
 use super::{
     audit_cc, notify_desktop, send_cc_reply, send_cc_reply_with_id, update_audit_entry, AuditUpdate,
 };
+use crate::approvals::draft_content_digest;
+use crate::ipc::validate_whatsapp_jids;
 use crate::state::DaemonState;
 use omafind_connectors::whatsapp::{
     SelfCommandEnvelope, WaMediaRef, WaTrayMediaItem, WA_MEDIA_TRAY_KV_KEY,
@@ -22,6 +24,7 @@ use omafind_core::ai::extract_email_address;
 use omafind_core::db::{DraftInput, DraftRecord, MessageFilter, DRAFT_TTL_SECS};
 use omafind_core::ollama::OllamaClient;
 use omafind_core::paths::home_dir;
+use omafind_core::policy::validate_attachment_paths;
 use omafind_core::protocols::{
     find_protocol, load_all_protocols, render_template, resolve_string_list, ProtocolOp,
     ProtocolRunRecord, ProtocolSpec, ProtocolStep,
@@ -80,14 +83,6 @@ fn load_wa_tray(state: &DaemonState) -> Vec<WaTrayMediaItem> {
         .unwrap_or_default()
 }
 
-fn save_wa_tray(state: &DaemonState, items: &[WaTrayMediaItem]) {
-    if let Ok(raw) = serde_json::to_string(items) {
-        if let Ok(db) = state.db.lock() {
-            let _ = db.set_kv(WA_MEDIA_TRAY_KV_KEY, &raw);
-        }
-    }
-}
-
 /// Resolves the batch of encrypted WhatsApp media items belonging to this protocol run:
 /// 1. Direct attachment on the trigger message (plus any other unconsumed tray items in window).
 /// 2. If swipe-replied onto a specific media bubble, targets ONLY that single quoted attachment.
@@ -135,16 +130,25 @@ fn mark_tray_items_consumed(state: &DaemonState, msg_ids: &[String]) {
     if msg_ids.is_empty() {
         return;
     }
-    let mut tray = load_wa_tray(state);
-    let mut changed = false;
-    for item in &mut tray {
-        if msg_ids.iter().any(|id| id == &item.msg_id) && !item.consumed {
-            item.consumed = true;
-            changed = true;
+    if let Ok(db) = state.db.lock() {
+        let mut tray: Vec<WaTrayMediaItem> = db
+            .get_kv(WA_MEDIA_TRAY_KV_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for item in &mut tray {
+            if msg_ids.iter().any(|id| id == &item.msg_id) && !item.consumed {
+                item.consumed = true;
+                changed = true;
+            }
         }
-    }
-    if changed {
-        save_wa_tray(state, &tray);
+        if changed {
+            if let Ok(raw) = serde_json::to_string(&tray) {
+                let _ = db.set_kv(WA_MEDIA_TRAY_KV_KEY, &raw);
+            }
+        }
     }
 }
 
@@ -157,15 +161,32 @@ pub(super) async fn handle_tray_command(
 ) {
     let jid = &env.self_chat_jid;
     let body = if clear {
-        let mut tray = load_wa_tray(state);
-        let mut cleared = 0usize;
-        for it in &mut tray {
-            if !it.consumed {
-                it.consumed = true;
-                cleared += 1;
-            }
-        }
-        save_wa_tray(state, &tray);
+        let cleared = state
+            .db
+            .lock()
+            .ok()
+            .map(|db| {
+                let mut tray: Vec<WaTrayMediaItem> = db
+                    .get_kv(WA_MEDIA_TRAY_KV_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let mut n = 0usize;
+                for it in &mut tray {
+                    if !it.consumed {
+                        it.consumed = true;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    if let Ok(raw) = serde_json::to_string(&tray) {
+                        let _ = db.set_kv(WA_MEDIA_TRAY_KV_KEY, &raw);
+                    }
+                }
+                n
+            })
+            .unwrap_or(0);
         format!("Cleared {cleared} pending attachment(s) from the WhatsApp drop tray.")
     } else {
         let cutoff = unix_secs().saturating_sub(15 * 60);
@@ -950,13 +971,31 @@ fn execute_single_step<'a>(
                     ));
                 }
 
+                let (clean_to, clean_cc, safe_atts) = if connector == "whatsapp" {
+                    let clean_jids = validate_whatsapp_jids(&to)?;
+                    if cc.iter().any(|c| !c.trim().is_empty()) {
+                        return Err("WhatsApp drafts do not support CC recipients.".into());
+                    }
+                    if !attachments.is_empty() {
+                        return Err("WhatsApp drafts do not support file attachments.".into());
+                    }
+                    (clean_jids, Vec::new(), Vec::new())
+                } else {
+                    let safe = validate_attachment_paths(
+                        &state.policy,
+                        &attachments,
+                        state.config.indexer.max_file_size_mb,
+                    )?;
+                    (to.clone(), cc, safe)
+                };
+
                 let input = DraftInput {
                     connector: connector.into(),
-                    to: to.clone(),
-                    cc,
+                    to: clean_to.clone(),
+                    cc: clean_cc,
                     subject: subject.clone(),
                     body,
-                    attachments: attachments.clone(),
+                    attachments: safe_atts.clone(),
                     reply_to_message_id: None,
                 };
                 let st = Arc::clone(state);
@@ -973,8 +1012,8 @@ fn execute_single_step<'a>(
                 let trace = format!(
                     "created `{}` to {} ({} attachment(s))",
                     draft.draft_id,
-                    to.join(", "),
-                    attachments.len()
+                    clean_to.join(", "),
+                    safe_atts.len()
                 );
                 Ok((
                     json!({
@@ -1031,6 +1070,7 @@ fn execute_single_step<'a>(
                     summary.clone(),
                     PendingAction::SendDraft {
                         draft_id: draft.draft_id.clone(),
+                        content_digest: draft_content_digest(&draft),
                     },
                 );
 
@@ -1142,6 +1182,12 @@ fn execute_single_step<'a>(
                 }
             }
             ProtocolOp::Agy => {
+                if !state.config.remote.enable_agy {
+                    return Err(
+                        "Protocol `agy` step blocked because `[remote] enable_agy = false` in config.toml."
+                            .into(),
+                    );
+                }
                 let prompt = step
                     .instruction
                     .as_deref()
@@ -1180,6 +1226,7 @@ fn execute_single_step<'a>(
                         cwd: cwd.clone(),
                         model: None,
                         resume_id: None,
+                        plan_only: step.plan_only,
                         ephemeral: false,
                     },
                 );
@@ -1530,6 +1577,7 @@ pub(super) async fn handle_protocol_draft_revision(
         ),
         PendingAction::SendDraft {
             draft_id: updated_draft.draft_id.clone(),
+            content_digest: draft_content_digest(&updated_draft),
         },
     );
 

@@ -110,14 +110,21 @@ pub fn extract_selected_text(
     let mut lines: Vec<String> = Vec::new();
 
     for row in sr..=er {
-        let row_start = if row == sr { sc } else { min_x };
-        let row_end = if row == er { ec } else { max_x };
+        let row_start = usize::from(if row == sr { sc } else { min_x });
+        let row_end = usize::from(if row == er { ec } else { max_x });
         let mut line = String::new();
-        for col in row_start..=row_end {
-            let sym = snapshot.symbol_at(col, row);
+        let mut col = row_start;
+        while col <= row_end {
+            let sym = snapshot.symbol_at(col as u16, row);
             if !sym.is_empty() {
                 line.push_str(sym);
+                let cell_w = ratatui::text::Span::raw(sym).width();
+                if cell_w > 1 {
+                    col += cell_w;
+                    continue;
+                }
             }
+            col += 1;
         }
         let cleaned = strip_decorative_rail(line.trim_end());
         lines.push(cleaned);
@@ -234,24 +241,53 @@ pub fn copy_to_clipboard(text: &str) -> Result<usize, String> {
 }
 
 fn try_pipe_clipboard(bin: &str, args: &[&str], text: &str) -> bool {
-    let Ok(mut child) = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(text.as_bytes()).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-        drop(stdin);
-    }
-    child.wait().map(|s| s.success()).unwrap_or(false)
+    let bin_owned = bin.to_string();
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let bytes = text.as_bytes().to_vec();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    std::thread::spawn(move || {
+        let ok = (|| {
+            let Ok(mut child) = Command::new(&bin_owned)
+                .args(&args_owned)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(&bytes).is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                drop(stdin);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(240);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.success(),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                }
+            }
+        })();
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(300))
+        .unwrap_or(false)
 }
 
 fn write_osc52(text: &str) -> bool {
@@ -342,5 +378,14 @@ mod tests {
             extract_last_code_block(md).as_deref(),
             Some("fn main() {}")
         );
+    }
+
+    #[test]
+    fn extract_selected_text_skips_wide_char_continuation_cells() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+        buf.set_string(0, 0, "A中B", ratatui::style::Style::default());
+        let snap = ScreenSnapshot::from_buffer(&buf);
+        let extracted = extract_selected_text(&snap, (0, 0), (11, 0), Rect::new(0, 0, 12, 1));
+        assert_eq!(extracted, "A中B");
     }
 }

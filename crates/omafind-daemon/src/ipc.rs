@@ -72,7 +72,11 @@ pub(crate) async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
 
     if let Ok(mut encoded) = serde_json::to_string(&response) {
         encoded.push('\n');
-        let _ = write_half.write_all(encoded.as_bytes()).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            write_half.write_all(encoded.as_bytes()),
+        )
+        .await;
     }
 }
 
@@ -193,7 +197,7 @@ async fn dispatch_request(
             let q_vec = if query.trim().is_empty() {
                 None
             } else {
-                let health = ollama_health(&state).await;
+                let health = ollama_health_fast(&state).await;
                 embed_query_if_ready(&state, &query, &health).await
             };
             let st = Arc::clone(&state);
@@ -253,7 +257,7 @@ async fn dispatch_request(
             let q_vec = if query.trim().is_empty() {
                 None
             } else {
-                let health = ollama_health(&state).await;
+                let health = ollama_health_fast(&state).await;
                 embed_query_if_ready(&state, &query, &health).await
             };
             let st = Arc::clone(&state);
@@ -760,6 +764,11 @@ async fn dispatch_request(
             })
             .await
             .map_err(|e| e.to_string())??;
+            // Any previously issued WhatsApp `/ok` code for this draft must be invalidated on edit.
+            state
+                .command_centre
+                .gate
+                .invalidate_draft_challenge(&draft.draft_id);
             state.notify_update("drafts");
             Ok(DaemonResponse::DraftUpdated { draft })
         }
@@ -832,14 +841,15 @@ async fn dispatch_request(
             }
             let st = Arc::clone(&state);
             let threads_json = tokio::task::spawn_blocking(move || {
+                let gen_before = st.recent_threads_gen();
                 let db = st.db_reader.lock().map_err(|e| e.to_string())?;
                 let fetch_lim = if lim <= 10 { 10 } else { lim };
                 let rows = db.list_chat_threads(fetch_lim)?;
                 if lim <= 10 {
-                    st.store_recent_threads(&rows);
+                    st.store_recent_threads(gen_before, &rows);
                     Ok::<_, String>(rows.into_iter().take(lim).collect())
                 } else {
-                    st.store_recent_threads(&rows);
+                    st.store_recent_threads(gen_before, &rows);
                     Ok(rows)
                 }
             })
@@ -1122,7 +1132,7 @@ async fn dispatch_request(
     }
 }
 
-fn validate_whatsapp_jids(to: &[String]) -> Result<Vec<String>, String> {
+pub(crate) fn validate_whatsapp_jids(to: &[String]) -> Result<Vec<String>, String> {
     let non_empty: Vec<String> = to
         .iter()
         .map(|s| s.trim().strip_prefix("wa:").unwrap_or(s.trim()).to_string())

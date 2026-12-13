@@ -343,24 +343,28 @@ impl OllamaClient {
     /// Lightweight pre-warm request keeping the chat model resident in RAM (`keep_alive: 15m`)
     /// with the shared `CHAT_NUM_CTX` so the first real turn never triggers a context reload.
     pub async fn warm_model(&self, model: &str) {
-        let _ = self
+        if let Ok(resp) = self
             .http
             .post(format!("{}/api/chat", self.base_url))
             .timeout(Duration::from_secs(30))
             .json(&serde_json::json!({
                 "model": model,
+                "stream": false,
                 "messages": [],
                 "keep_alive": "15m",
                 "options": { "num_ctx": CHAT_NUM_CTX },
             }))
             .send()
-            .await;
+            .await
+        {
+            let _ = resp.bytes().await;
+        }
     }
 
     /// Loads the embedding model into memory without a tight interactive deadline so Ollama
     /// finishes starting the runner instead of aborting on a 200ms client timeout (HTTP 499).
     pub async fn warm_embed_model(&self, model: &str) {
-        let _ = self
+        if let Ok(resp) = self
             .http
             .post(format!("{}/api/embed", self.base_url))
             .timeout(Duration::from_secs(20))
@@ -370,7 +374,10 @@ impl OllamaClient {
                 "keep_alive": "30m",
             }))
             .send()
-            .await;
+            .await
+        {
+            let _ = resp.bytes().await;
+        }
     }
 
     pub async fn embed(&self, model: &str, text: &str) -> Result<Vec<f32>, String> {
@@ -664,67 +671,45 @@ impl OllamaClient {
         let mut full = String::new();
         let mut finished = false;
         let mut hit_length_limit = false;
-        while let Some(bytes) = res
-            .chunk()
+        while let Some(bytes) = tokio::time::timeout(Duration::from_secs(90), res.chunk())
             .await
+            .map_err(|_| "Ollama stream stalled (timed out waiting for next token)".to_string())?
             .map_err(|e| format!("Ollama stream read error: {e}"))?
         {
             framer.push_chunk(&bytes, |raw_line| {
-                if finished {
-                    return;
-                }
-                let line = raw_line.trim();
-                if line.is_empty() {
-                    return;
-                }
-                if let Ok(frame) = serde_json::from_str::<ChatResponse>(line) {
-                    if let Some(tok) = frame.message.and_then(|m| m.content) {
-                        if !tok.is_empty() {
-                            let clean = filter.push(&tok);
-                            if !clean.is_empty() {
-                                on_chunk(&clean);
-                                full.push_str(&clean);
-                            }
-                        }
-                    }
-                    if frame.done {
-                        finished = true;
-                        hit_length_limit = frame.done_reason.as_deref() == Some("length");
-                        frame.timings.report("chat_stream");
-                    }
-                }
+                process_ollama_stream_line(
+                    raw_line,
+                    &mut filter,
+                    &mut full,
+                    &mut finished,
+                    &mut hit_length_limit,
+                    &mut on_chunk,
+                );
             });
             if finished {
-                let tail = filter.finish();
-                if !tail.is_empty() {
-                    on_chunk(&tail);
-                    full.push_str(&tail);
-                }
-                if hit_length_limit {
-                    on_chunk(TRUNCATION_NOTICE);
-                    full.push_str(TRUNCATION_NOTICE);
-                }
-                return Ok(full);
+                break;
             }
         }
-        framer.finish(|raw_line| {
-            let line = raw_line.trim();
-            if let Ok(frame) = serde_json::from_str::<ChatResponse>(line) {
-                if let Some(tok) = frame.message.and_then(|m| m.content) {
-                    if !tok.is_empty() {
-                        let clean = filter.push(&tok);
-                        if !clean.is_empty() {
-                            on_chunk(&clean);
-                            full.push_str(&clean);
-                        }
-                    }
-                }
-            }
-        });
+        if !finished {
+            framer.finish(|raw_line| {
+                process_ollama_stream_line(
+                    raw_line,
+                    &mut filter,
+                    &mut full,
+                    &mut finished,
+                    &mut hit_length_limit,
+                    &mut on_chunk,
+                );
+            });
+        }
         let tail = filter.finish();
         if !tail.is_empty() {
             on_chunk(&tail);
             full.push_str(&tail);
+        }
+        if hit_length_limit {
+            on_chunk(TRUNCATION_NOTICE);
+            full.push_str(TRUNCATION_NOTICE);
         }
         Ok(full)
     }
@@ -745,6 +730,42 @@ impl OllamaClient {
             .filter_map(|m| serde_json::to_value(m).ok())
             .collect();
         self.chat_stream_raw(model, &raw, on_chunk).await
+    }
+}
+
+/// Processes one NDJSON frame from Ollama's streaming `/api/chat` endpoint.
+fn process_ollama_stream_line<F>(
+    raw_line: &str,
+    filter: &mut ThinkTagFilter,
+    full: &mut String,
+    finished: &mut bool,
+    hit_length_limit: &mut bool,
+    on_chunk: &mut F,
+) where
+    F: FnMut(&str),
+{
+    if *finished {
+        return;
+    }
+    let line = raw_line.trim();
+    if line.is_empty() {
+        return;
+    }
+    if let Ok(frame) = serde_json::from_str::<ChatResponse>(line) {
+        if let Some(tok) = frame.message.and_then(|m| m.content) {
+            if !tok.is_empty() {
+                let clean = filter.push(&tok);
+                if !clean.is_empty() {
+                    on_chunk(&clean);
+                    full.push_str(&clean);
+                }
+            }
+        }
+        if frame.done {
+            *finished = true;
+            *hit_length_limit = frame.done_reason.as_deref() == Some("length");
+            frame.timings.report("chat_stream");
+        }
     }
 }
 
@@ -773,7 +794,7 @@ fn strip_think_blocks(raw: &str) -> String {
 struct ThinkTagFilter {
     in_think: bool,
     pending: String,
-    trimmed_leading: bool,
+    emitted_any: bool,
 }
 
 impl ThinkTagFilter {
@@ -785,7 +806,6 @@ impl ThinkTagFilter {
                 if let Some(end) = self.pending.find("</think>") {
                     self.pending.drain(..end + "</think>".len());
                     self.in_think = false;
-                    self.trimmed_leading = false;
                     continue;
                 }
                 // Keep only the last 7 bytes in case `</think>` spans two chunks.
@@ -811,13 +831,16 @@ impl ThinkTagFilter {
                 break;
             }
         }
-        if !self.trimmed_leading && !out.is_empty() {
+        if !self.emitted_any && !out.is_empty() {
             let trimmed = out.trim_start_matches(['\n', '\r']);
             if trimmed.is_empty() {
                 return String::new();
             }
-            self.trimmed_leading = true;
+            self.emitted_any = true;
             return trimmed.to_string();
+        }
+        if !out.is_empty() {
+            self.emitted_any = true;
         }
         out
     }
@@ -828,7 +851,7 @@ impl ThinkTagFilter {
             return String::new();
         }
         let tail = std::mem::take(&mut self.pending);
-        if !self.trimmed_leading {
+        if !self.emitted_any {
             tail.trim_start_matches(['\n', '\r']).to_string()
         } else {
             tail
