@@ -594,13 +594,13 @@ impl MailDigest {
     pub fn format_markdown(&self) -> String {
         let mut src_idx_by_thread: HashMap<&str, usize> = HashMap::new();
         let ordered_hits = self.to_message_hits();
-        for (i, h) in ordered_hits.iter().take(20).enumerate() {
+        for (i, h) in ordered_hits.iter().take(24).enumerate() {
             src_idx_by_thread.entry(h.thread_id.as_str()).or_insert(i + 1);
         }
         let tag_for = |tid: &str| -> String {
             src_idx_by_thread
                 .get(tid)
-                .map(|n| format!("`[{n}]` "))
+                .map(|n| format!("`[M{n}]` "))
                 .unwrap_or_default()
         };
 

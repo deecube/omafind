@@ -1072,7 +1072,7 @@ fn apply_worker_event(
         WorkerEvent::MailDigestLoaded { digest } => {
             let hits = digest.to_message_hits();
             let mut local_sources = Vec::new();
-            for (idx, hit) in hits.iter().take(20).enumerate() {
+            for (idx, hit) in hits.iter().take(24).enumerate() {
                 local_sources.push(omafind_core::sources::SourceRef::from_message(idx + 1, hit));
             }
             let has_sources = !local_sources.is_empty();
