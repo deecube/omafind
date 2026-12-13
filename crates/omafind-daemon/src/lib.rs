@@ -137,10 +137,19 @@ pub async fn run_daemon(
         let email_vault = state.vault.clone();
         let email_db = Arc::clone(&state.db);
         let email_lock = Arc::clone(&state.email_sync_lock);
+        let email_health = state.email_health.clone();
         let cb = make_cb(&state);
         tokio::spawn(async move {
-            run_email_idle_listener(email_cfg, email_vault, email_db, email_lock, email_rx, Some(cb))
-                .await;
+            run_email_idle_listener(
+                email_cfg,
+                email_vault,
+                email_db,
+                email_lock,
+                email_rx,
+                Some(cb),
+                Some(email_health),
+            )
+            .await;
         })
     });
 
@@ -167,6 +176,7 @@ pub async fn run_daemon(
         let wa_db = whatsapp_db_path();
         let db_arc = Arc::clone(&state.db);
         let wa_sender = state.wa_sender.clone();
+        let wa_health = state.whatsapp_health.clone();
         let cb = make_cb(&state);
         let cmd_state = Arc::clone(&state);
         let cmd_cb: SelfCommandCallback = Arc::new(move |env| {
@@ -182,6 +192,7 @@ pub async fn run_daemon(
                 shutdown_rx: wa_rx,
                 on_change: Some(cb),
                 on_self_command: Some(cmd_cb),
+                health: Some(wa_health),
             })
             .await;
         })

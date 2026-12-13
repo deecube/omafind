@@ -30,8 +30,15 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
         mut shutdown_rx,
         on_change,
         on_self_command,
+        health,
     } = opts;
-    if !cfg.enabled || !wa_db_path.exists() {
+    if !cfg.enabled {
+        return;
+    }
+    if !wa_db_path.exists() {
+        if let Some(ref h) = health {
+            h.set_error("not paired (run omafind auth add-whatsapp)");
+        }
         return;
     }
 
@@ -168,6 +175,9 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
             Ok(s) => s,
             Err(err) => {
                 eprintln!("[omafind-d] {err}");
+                if let Some(ref h) = health {
+                    h.set_error(format!("store error: {err}"));
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = &mut shutdown_rx => return,
@@ -194,6 +204,8 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
         let session_closed_ev = Arc::clone(&session_closed);
         let connected_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
         let connected_at_ev = Arc::clone(&connected_at);
+        let health_conn = health.clone();
+        let health_ev = health.clone();
 
         let http_client = whatsapp_rust::http::UreqHttpClient::new()
             .with_max_body_bytes(super::MAX_WA_MEDIA_DOWNLOAD_BYTES + 65_536);
@@ -209,9 +221,13 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 let sender_c = sender_on_conn.clone();
                 let task_slot = Arc::clone(&backfill_task_on_conn);
                 let closed = Arc::clone(&session_closed_conn);
+                let h_conn = health_conn.clone();
                 async move {
                     if closed.load(Ordering::SeqCst) {
                         return;
+                    }
+                    if let Some(ref h) = h_conn {
+                        h.set_ok();
                     }
                     sender_c.set_client(Some(Arc::clone(&client))).await;
                     if !started.swap(true, Ordering::SeqCst) {
@@ -233,13 +249,24 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 let sender_ev = sender_on_ev.clone();
                 let closed = Arc::clone(&session_closed_ev);
                 let conn_at = Arc::clone(&connected_at_ev);
+                let h_ev = health_ev.clone();
                 async move {
                     if matches!(
                         &*event,
-                        whatsapp_rust::types::events::Event::Disconnected(_)
-                            | whatsapp_rust::types::events::Event::LoggedOut(_)
+                        whatsapp_rust::types::events::Event::LoggedOut(_)
                     ) {
                         sender_ev.set_client(None).await;
+                        if let Some(ref h) = h_ev {
+                            h.set_error("logged out (re-pair via omafind auth add-whatsapp)");
+                        }
+                    } else if matches!(
+                        &*event,
+                        whatsapp_rust::types::events::Event::Disconnected(_)
+                    ) {
+                        sender_ev.set_client(None).await;
+                        if let Some(ref h) = h_ev {
+                            h.set_error("disconnected — reconnecting");
+                        }
                     } else if matches!(
                         &*event,
                         whatsapp_rust::types::events::Event::Connected(_)
@@ -247,6 +274,9 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                     {
                         if let Ok(mut g) = conn_at.lock() {
                             g.get_or_insert_with(std::time::Instant::now);
+                        }
+                        if let Some(ref h) = h_ev {
+                            h.set_ok();
                         }
                         sender_ev.set_client(Some(Arc::clone(&client))).await;
                     }
@@ -262,6 +292,9 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 eprintln!(
                     "[omafind-d] failed building WhatsApp listener ({err}); retrying in {backoff_secs}s..."
                 );
+                if let Some(ref h) = health {
+                    h.set_error(format!("init failed: {err}"));
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = &mut shutdown_rx => return,
@@ -285,7 +318,13 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 abort_backfill();
                 wa_sender.set_client(None).await;
                 if logged_out.load(Ordering::SeqCst) {
+                    if let Some(ref h) = health {
+                        h.set_error("logged out (re-pair via omafind auth add-whatsapp)");
+                    }
                     return;
+                }
+                if let Some(ref h) = health {
+                    h.set_error("disconnected — reconnecting");
                 }
                 if connected_at
                     .lock()

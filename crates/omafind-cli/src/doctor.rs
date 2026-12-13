@@ -50,7 +50,9 @@ pub async fn cmd_doctor() -> Result<(), String> {
             pid,
             stats,
             email_enabled,
+            email_error,
             whatsapp_enabled,
+            whatsapp_error,
             ollama,
             ..
         }) => {
@@ -72,11 +74,24 @@ pub async fn cmd_doctor() -> Result<(), String> {
             } else {
                 warn("Local Ollama offline (start ollama.service for private_local synthesis & vectors)");
             }
-            ok(&format!(
-                "Connectors — email: {}, whatsapp: {}",
-                if email_enabled { "enabled" } else { "disabled" },
-                if whatsapp_enabled { "enabled" } else { "disabled" }
-            ));
+            if email_enabled {
+                if let Some(ref err) = email_error {
+                    warn(&format!("Email IMAP connector failed: {err}"));
+                } else {
+                    ok("Email IMAP connector: healthy");
+                }
+            } else {
+                ok("Email IMAP connector: disabled");
+            }
+            if whatsapp_enabled {
+                if let Some(ref err) = whatsapp_error {
+                    warn(&format!("WhatsApp connector failed: {err}"));
+                } else {
+                    ok("WhatsApp connector: healthy");
+                }
+            } else {
+                ok("WhatsApp connector: disabled");
+            }
             if whatsapp_enabled {
                 if cfg.remote.enabled && cfg.connectors.whatsapp.can_send() {
                     ok(&format!(

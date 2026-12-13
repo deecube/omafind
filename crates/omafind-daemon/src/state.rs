@@ -3,6 +3,7 @@
 use crate::agy_planner::AgyPlannerWorker;
 use crate::command_centre::CommandCentre;
 use omafind_connectors::whatsapp::WaSender;
+use omafind_connectors::ConnectorHealthSlot;
 use omafind_core::config::OmafindConfig;
 use omafind_core::db::{EntityIndex, IndexDb, IndexStats};
 use omafind_core::ipc::SendOutcomePayload;
@@ -37,6 +38,8 @@ pub struct DaemonState {
     pub vault: SecretVault,
     pub ollama: OllamaClient,
     pub wa_sender: WaSender,
+    pub email_health: ConnectorHealthSlot,
+    pub whatsapp_health: ConnectorHealthSlot,
     pub agy_planner: AgyPlannerWorker,
     pub command_centre: CommandCentre,
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalState>>,
@@ -104,6 +107,8 @@ impl DaemonState {
             vault,
             ollama,
             wa_sender: WaSender::new(),
+            email_health: ConnectorHealthSlot::new(),
+            whatsapp_health: ConnectorHealthSlot::new(),
             agy_planner: AgyPlannerWorker::new(),
             command_centre: CommandCentre::new(),
             pending_approvals: Mutex::new(HashMap::new()),

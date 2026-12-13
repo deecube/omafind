@@ -327,7 +327,11 @@ pub enum DaemonResponse {
         roots: Vec<String>,
         email_enabled: bool,
         email_address: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email_error: Option<String>,
         whatsapp_enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whatsapp_error: Option<String>,
         ollama: OllamaHealth,
         #[serde(default)]
         has_cloud_key: bool,

@@ -927,48 +927,63 @@ fn build_welcome_lines(
         }
         let roots_w: usize = root_spans.iter().map(Span::width).sum();
 
-        let mut conn_spans: Vec<Span<'static>> = Vec::new();
-        if app.status.email_enabled {
-            conn_spans.push(Span::styled("● ", Style::default().fg(t.green)));
-            conn_spans.push(Span::styled("IMAP", Style::default().fg(t.fg_dim)));
-        }
-        if app.status.whatsapp_enabled {
-            if !conn_spans.is_empty() {
-                conn_spans.push(Span::raw("  "));
-            }
-            conn_spans.push(Span::styled("● ", Style::default().fg(t.green)));
-            conn_spans.push(Span::styled("WA live", Style::default().fg(t.fg_dim)));
-        }
-        let conns_w: usize = conn_spans.iter().map(Span::width).sum();
-
-        if roots_w > 0 || conns_w > 0 {
-            let max_row_w = usable_w.saturating_sub(2);
-            if roots_w > 0 && conns_w > 0 && roots_w + 5 + conns_w <= max_row_w {
-                let mut combined = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
-                combined.extend(root_spans);
-                combined.push(Span::raw("     "));
-                combined.extend(conn_spans);
-                out.push(Line::from(combined));
+        let max_row_w = usable_w.saturating_sub(2);
+        if roots_w > 0 {
+            let mut rline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
+            if roots_w <= max_row_w {
+                rline.extend(root_spans);
             } else {
-                if roots_w > 0 {
-                    let mut rline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
-                    if roots_w <= max_row_w {
-                        rline.extend(root_spans);
-                    } else {
-                        let flat: String = root_spans.iter().map(|s| s.content.as_ref()).collect();
-                        rline.push(Span::styled(
-                            truncate_line(&flat, max_row_w),
-                            Style::default().fg(t.fg_dim),
-                        ));
-                    }
-                    out.push(Line::from(rline));
-                }
-                if conns_w > 0 {
-                    let mut cline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
-                    cline.extend(conn_spans);
-                    out.push(Line::from(cline));
-                }
+                let flat: String = root_spans.iter().map(|s| s.content.as_ref()).collect();
+                rline.push(Span::styled(
+                    truncate_line(&flat, max_row_w),
+                    Style::default().fg(t.fg_dim),
+                ));
             }
+            out.push(Line::from(rline));
+        }
+
+        // Unix Rule of Silence: working connectors make zero UI noise; only surface
+        // an alert when an enabled connector failed to start or dropped.
+        let email_err = app
+            .status
+            .email_enabled
+            .then_some(app.status.email_error.as_deref())
+            .flatten();
+        let wa_err = app
+            .status
+            .whatsapp_enabled
+            .then_some(app.status.whatsapp_error.as_deref())
+            .flatten();
+        if email_err.is_some() || wa_err.is_some() {
+            let mut cline = vec![Span::styled("▎ ", Style::default().fg(t.red))];
+            match (email_err, wa_err) {
+                (Some(e), None) => {
+                    cline.push(Span::styled("● ", Style::default().fg(t.red)));
+                    cline.push(Span::styled(
+                        truncate_line(&format!("IMAP failed — {e}"), max_row_w.saturating_sub(2)),
+                        Style::default().fg(t.fg_dim),
+                    ));
+                }
+                (None, Some(w)) => {
+                    cline.push(Span::styled("● ", Style::default().fg(t.red)));
+                    cline.push(Span::styled(
+                        truncate_line(&format!("WA failed — {w}"), max_row_w.saturating_sub(2)),
+                        Style::default().fg(t.fg_dim),
+                    ));
+                }
+                (Some(_), Some(_)) => {
+                    cline.push(Span::styled("● ", Style::default().fg(t.red)));
+                    cline.push(Span::styled("IMAP failed", Style::default().fg(t.fg_dim)));
+                    cline.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+                    cline.push(Span::styled("● ", Style::default().fg(t.red)));
+                    cline.push(Span::styled(
+                        truncate_line("WA failed (Ctrl+O)", max_row_w.saturating_sub(19)),
+                        Style::default().fg(t.fg_dim),
+                    ));
+                }
+                (None, None) => {}
+            }
+            out.push(Line::from(cline));
         }
     } else if !app.status.loaded {
         // Reserve identical vertical space so slow-daemon status arrival never shifts RECENT/JUMP.
@@ -7912,19 +7927,30 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
             ),
         ],
     ));
+    let email_diag = if !app.status.email_enabled {
+        "off".to_string()
+    } else if let Some(ref err) = app.status.email_error {
+        format!("FAILED ({err})")
+    } else {
+        format!(
+            "on ({})",
+            app.status.email_address.as_deref().unwrap_or("unset")
+        )
+    };
+    let wa_diag = if !app.status.whatsapp_enabled {
+        "off".to_string()
+    } else if let Some(ref err) = app.status.whatsapp_error {
+        format!("FAILED ({err})")
+    } else {
+        "on".to_string()
+    };
+    let any_conn_err = (app.status.email_enabled && app.status.email_error.is_some())
+        || (app.status.whatsapp_enabled && app.status.whatsapp_error.is_some());
     lines.push(kv_row(
         "Connectors",
         vec![Span::styled(
-            truncate_line(
-                &format!(
-                    "email: {} ({}) · whatsapp: {}",
-                    if app.status.email_enabled { "on" } else { "off" },
-                    app.status.email_address.as_deref().unwrap_or("unset"),
-                    if app.status.whatsapp_enabled { "on" } else { "off" }
-                ),
-                val_w,
-            ),
-            Style::default().fg(t.fg),
+            truncate_line(&format!("email: {email_diag} · whatsapp: {wa_diag}"), val_w),
+            Style::default().fg(if any_conn_err { t.red } else { t.fg }),
         )],
     ));
     if !app.status.roots.is_empty() {
@@ -8615,8 +8641,30 @@ dest = "~/Documents/KIRAN/"
         assert!(small_dump.contains("INDEX"));
         assert!(small_dump.contains("100 docs"));
         assert!(small_dump.contains("~/Desktop · ~/Documents"));
-        assert!(small_dump.contains("IMAP"));
-        assert!(small_dump.contains("WA live"));
+        // Unix Rule of Silence: healthy connectors stay silent on the landing screen.
+        assert!(!small_dump.contains("IMAP"));
+        assert!(!small_dump.contains("WA live"));
+
+        // Connector failure indicators surface ONLY when startup/connection fails.
+        land_app.status.email_error = Some("auth failed".into());
+        small_term.draw(|f| draw_ui(f, &mut land_app)).unwrap();
+        let err_buf = small_term.backend().buffer();
+        let err_dump: String = (0..24)
+            .map(|y| (0..80).map(|x| err_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(err_dump.contains("IMAP failed — auth failed"));
+        assert!(!err_dump.contains("WA failed"));
+
+        land_app.status.whatsapp_error = Some("logged out".into());
+        small_term.draw(|f| draw_ui(f, &mut land_app)).unwrap();
+        let both_buf = small_term.backend().buffer();
+        let both_dump: String = (0..24)
+            .map(|y| (0..80).map(|x| both_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(both_dump.contains("IMAP failed"));
+        assert!(both_dump.contains("WA failed"));
 
         // 8. Brand-new install landing shows compact GETTING STARTED checklist when unconfigured.
         let mut fresh_app = AppState::new(TuiLaunchOptions::default());

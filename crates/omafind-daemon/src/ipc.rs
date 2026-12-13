@@ -113,13 +113,16 @@ async fn dispatch_request(
             let email_cfg = &state.config.connectors.email;
             let email_address = (!email_cfg.email_address.trim().is_empty())
                 .then(|| email_cfg.email_address.clone());
+            let wa_enabled = state.config.connectors.whatsapp.enabled;
             Ok(DaemonResponse::Status {
                 pid: std::process::id(),
                 stats,
                 roots,
                 email_enabled: email_cfg.enabled,
                 email_address,
-                whatsapp_enabled: state.config.connectors.whatsapp.enabled,
+                email_error: email_cfg.enabled.then(|| state.email_health.error()).flatten(),
+                whatsapp_enabled: wa_enabled,
+                whatsapp_error: wa_enabled.then(|| state.whatsapp_health.error()).flatten(),
                 ollama,
                 has_cloud_key,
                 has_tavily_key,

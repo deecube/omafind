@@ -151,6 +151,7 @@ pub struct WhatsAppListenerOptions {
     pub shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     pub on_change: Option<WaChangeCallback>,
     pub on_self_command: Option<SelfCommandCallback>,
+    pub health: Option<crate::ConnectorHealthSlot>,
 }
 
 const SENT_ID_RING_CAP: usize = 512;
@@ -399,7 +400,13 @@ pub async fn pair_whatsapp_interactive(
 }
 
 #[cfg(not(feature = "whatsapp"))]
-pub async fn run_whatsapp_listener(_opts: WhatsAppListenerOptions) {}
+pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
+    if opts.cfg.enabled {
+        if let Some(health) = opts.health {
+            health.set_error("daemon built without WhatsApp support");
+        }
+    }
+}
 
 #[cfg(all(test, feature = "whatsapp"))]
 mod tests {

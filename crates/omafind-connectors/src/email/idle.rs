@@ -2,7 +2,7 @@
 
 use super::sync::sync_email_session;
 use super::transport::{connect_imap_session, ImapSession};
-use crate::ChangeCallback;
+use crate::{ChangeCallback, ConnectorHealthSlot};
 use async_imap::extensions::idle::IdleResponse;
 use omafind_core::config::EmailConnectorConfig;
 use omafind_core::db::IndexDb;
@@ -42,10 +42,22 @@ pub async fn run_email_idle_listener(
     sync_lock: Arc<AsyncMutex<()>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     on_change: Option<ChangeCallback>,
+    health: Option<ConnectorHealthSlot>,
 ) {
     if !cfg.enabled {
         return;
     }
+
+    let set_ok = || {
+        if let Some(ref h) = health {
+            h.set_ok();
+        }
+    };
+    let set_err = |msg: String| {
+        if let Some(ref h) = health {
+            h.set_error(msg);
+        }
+    };
 
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_secs(3)) => {}
@@ -64,6 +76,7 @@ pub async fn run_email_idle_listener(
         let creds = match vault.load_email_credentials(&cfg.account_name).await {
             Ok(Some(c)) => c,
             Ok(None) => {
+                set_err("credentials missing (run omafind auth add-email)".into());
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
                     _ = &mut shutdown_rx => return,
@@ -71,6 +84,7 @@ pub async fn run_email_idle_listener(
             }
             Err(err) => {
                 eprintln!("[omafind-d] email vault notice: {err}");
+                set_err(format!("vault error: {err}"));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => continue,
                     _ = &mut shutdown_rx => return,
@@ -89,6 +103,7 @@ pub async fn run_email_idle_listener(
             Ok(s) => s,
             Err(err) => {
                 eprintln!("[omafind-d] email connect notice: {err}");
+                set_err(format!("connect failed: {err}"));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = &mut shutdown_rx => return,
@@ -110,6 +125,7 @@ pub async fn run_email_idle_listener(
         .await
         {
             eprintln!("[omafind-d] email sync notice: {err}");
+            set_err(format!("sync failed: {err}"));
             let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -118,6 +134,7 @@ pub async fn run_email_idle_listener(
             backoff_secs = (backoff_secs * 2).min(120);
             continue;
         }
+        set_ok();
         backoff_secs = 5;
 
         let mut had_error = false;
@@ -191,15 +208,18 @@ pub async fn run_email_idle_listener(
                     .await
                     {
                         eprintln!("[omafind-d] email IDLE sync notice: {err}");
+                        set_err(format!("sync failed: {err}"));
                         let _ =
                             tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
                         had_error = true;
                         break;
                     }
+                    set_ok();
                 }
                 Ok(IdleResponse::ManualInterrupt) => {}
                 Err(err) => {
                     eprintln!("[omafind-d] email IDLE connection notice: {err}");
+                    set_err(format!("IDLE dropped: {err}"));
                     let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
                     had_error = true;
                     break;

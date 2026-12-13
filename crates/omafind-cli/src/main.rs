@@ -328,67 +328,83 @@ pub(crate) fn run_daemon_subcommand(args: &[&str]) -> Result<(), String> {
 
 async fn cmd_status(as_json: bool) -> Result<(), String> {
     let cfg = load_or_init_config()?;
-    let (running, pid, stats, roots, email_enabled, email_address, whatsapp_enabled, ollama) =
-        match send_ipc_request(&DaemonRequest::Status).await {
-            Ok(DaemonResponse::Status {
-                pid,
+    let (
+        running,
+        pid,
+        stats,
+        roots,
+        email_enabled,
+        email_address,
+        email_error,
+        whatsapp_enabled,
+        whatsapp_error,
+        ollama,
+    ) = match send_ipc_request(&DaemonRequest::Status).await {
+        Ok(DaemonResponse::Status {
+            pid,
+            stats,
+            roots,
+            email_enabled,
+            email_address,
+            email_error,
+            whatsapp_enabled,
+            whatsapp_error,
+            ollama,
+            ..
+        }) => (
+            true,
+            Some(pid),
+            stats,
+            roots,
+            email_enabled,
+            email_address,
+            email_error,
+            whatsapp_enabled,
+            whatsapp_error,
+            Some(ollama),
+        ),
+        _ => {
+            let ollama_health = match OllamaClient::new(&cfg.ollama.url) {
+                Ok(c) => Some(
+                    c.health_check(
+                        cfg.ollama.enabled,
+                        &cfg.ollama.chat_model,
+                        &cfg.ollama.embed_model,
+                    )
+                    .await,
+                ),
+                Err(_) => None,
+            };
+            let db_file = db_path();
+            let stats = if db_file.exists() {
+                IndexDb::open(&db_file)?.stats(Some(&db_file))?
+            } else {
+                IndexStats::default()
+            };
+            let roots = PolicyMatcher::from_config(&cfg)
+                .map(|p| {
+                    p.resolved_roots()
+                        .iter()
+                        .map(|(r, s)| format!("{} ({})", r.display(), s.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let email_addr = (!cfg.connectors.email.email_address.trim().is_empty())
+                .then(|| cfg.connectors.email.email_address.clone());
+            (
+                false,
+                None,
                 stats,
                 roots,
-                email_enabled,
-                email_address,
-                whatsapp_enabled,
-                ollama,
-                ..
-            }) => (
-                true,
-                Some(pid),
-                stats,
-                roots,
-                email_enabled,
-                email_address,
-                whatsapp_enabled,
-                Some(ollama),
-            ),
-            _ => {
-                let ollama_health = match OllamaClient::new(&cfg.ollama.url) {
-                    Ok(c) => Some(
-                        c.health_check(
-                            cfg.ollama.enabled,
-                            &cfg.ollama.chat_model,
-                            &cfg.ollama.embed_model,
-                        )
-                        .await,
-                    ),
-                    Err(_) => None,
-                };
-                let db_file = db_path();
-                let stats = if db_file.exists() {
-                    IndexDb::open(&db_file)?.stats(Some(&db_file))?
-                } else {
-                    IndexStats::default()
-                };
-                let roots = PolicyMatcher::from_config(&cfg)
-                    .map(|p| {
-                        p.resolved_roots()
-                            .iter()
-                            .map(|(r, s)| format!("{} ({})", r.display(), s.as_str()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let email_addr = (!cfg.connectors.email.email_address.trim().is_empty())
-                    .then(|| cfg.connectors.email.email_address.clone());
-                (
-                    false,
-                    None,
-                    stats,
-                    roots,
-                    cfg.connectors.email.enabled,
-                    email_addr,
-                    cfg.connectors.whatsapp.enabled,
-                    ollama_health,
-                )
-            }
-        };
+                cfg.connectors.email.enabled,
+                email_addr,
+                None,
+                cfg.connectors.whatsapp.enabled,
+                None,
+                ollama_health,
+            )
+        }
+    };
 
     if as_json {
         println!(
@@ -400,7 +416,9 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
                 "config": config_path(),
                 "emailEnabled": email_enabled,
                 "emailAddress": email_address,
+                "emailError": email_error,
                 "whatsappEnabled": whatsapp_enabled,
+                "whatsappError": whatsapp_error,
                 "ollama": ollama,
                 "stats": stats,
                 "roots": roots,
@@ -420,23 +438,29 @@ async fn cmd_status(as_json: bool) -> Result<(), String> {
             stats.whatsapp_count,
             stats.pending_drafts_count
         );
-        println!(
-            "  email:     {} | whatsapp: {}",
-            if email_enabled {
+        let email_status = if !email_enabled {
+            "disabled".to_string()
+        } else if let Some(ref err) = email_error {
+            format!(
+                "{} (ERROR: {err})",
                 email_address.as_deref().unwrap_or("enabled")
-            } else {
-                "disabled"
-            },
-            if whatsapp_enabled {
-                if cfg.connectors.whatsapp.read_only {
-                    "enabled (read-only)"
-                } else {
-                    "enabled (read+send)"
-                }
-            } else {
-                "disabled"
-            }
-        );
+            )
+        } else {
+            email_address
+                .as_deref()
+                .unwrap_or("enabled")
+                .to_string()
+        };
+        let wa_status = if !whatsapp_enabled {
+            "disabled".to_string()
+        } else if let Some(ref err) = whatsapp_error {
+            format!("ERROR: {err}")
+        } else if cfg.connectors.whatsapp.read_only {
+            "enabled (read-only)".to_string()
+        } else {
+            "enabled (read+send)".to_string()
+        };
+        println!("  email:     {email_status} | whatsapp: {wa_status}");
         if let Some(ref o) = ollama {
             println!(
                 "  ollama:    {} ({})",
