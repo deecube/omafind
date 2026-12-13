@@ -526,14 +526,24 @@ impl IndexDb {
             }
         }
 
-        Ok(fuse_hybrid_hits(
+        let mut fused = fuse_hybrid_hits(
             fts_hits,
             vec_scored,
             by_path,
-            clamped_limit,
+            clamped_limit * 2,
             |h| h.path.clone(),
             |h, score| h.score = score,
-        ))
+        );
+        for hit in &mut fused {
+            hit.score += exact_filename_rrf_bonus(query, &hit.path, &hit.source_type, &terms);
+        }
+        fused.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        fused.truncate(clamped_limit);
+        Ok(fused)
     }
 
     fn recent_documents(
@@ -1059,4 +1069,161 @@ fn document_quality_prior(path: &str, source_type: &str, query_terms: &[String])
         };
     }
     bonus
+}
+
+/// Post-RRF lexical authority boost so an exact filename/stem match (e.g. `lattice_architecture_paper`
+/// or `lattice_architecture_paper.tex`) reliably outranks partially-embedded test fixtures or body
+/// mentions regardless of vector embedding coverage.
+fn exact_filename_rrf_bonus(query: &str, path: &str, source_type: &str, query_terms: &[String]) -> f64 {
+    let q_norm = query
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .to_ascii_lowercase();
+    if q_norm.is_empty() {
+        return 0.0;
+    }
+    let p = std::path::Path::new(path);
+    let file_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let file_stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mut bonus = 0.0;
+    if file_name == q_norm {
+        bonus += 0.045;
+    } else if file_stem == q_norm {
+        bonus += 0.035;
+        // Gentle tie-breaker among equal stems (e.g., `.pdf` vs `.tex` vs `.log`).
+        bonus += document_quality_prior(path, source_type, query_terms) * 0.0005;
+        if source_type == "pdf" && (q_norm.contains("paper") || q_norm.contains("report")) {
+            bonus += 0.002;
+        }
+    } else if !q_norm.contains(char::is_whitespace)
+        && q_norm.len() >= 6
+        && (file_name.contains(&q_norm) || file_stem.contains(&q_norm))
+    {
+        bonus += 0.022;
+        bonus += document_quality_prior(path, source_type, query_terms) * 0.0003;
+    }
+
+    let wants_tests = query_terms
+        .iter()
+        .any(|t| matches!(t.as_str(), "test" | "tests" | "eval" | "golden" | "spec" | "fixture"));
+    if !wants_tests {
+        let low_path = path.to_ascii_lowercase();
+        if low_path.contains("/tests/")
+            || low_path.contains("/test/")
+            || file_stem.ends_with("_test")
+            || file_stem.starts_with("test_")
+            || file_stem.ends_with("_eval")
+        {
+            bonus -= 0.004;
+        }
+    }
+    bonus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Sensitivity;
+    use crate::vector::encode_f32_blob;
+
+    #[test]
+    fn exact_filename_match_outranks_embedded_test_fixture_in_hybrid_search() {
+        let tmp = std::env::temp_dir().join(format!(
+            "omafind_exact_fname_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let mut db = IndexDb::open_with_key(&tmp, None).unwrap();
+
+        // 1. Embedded test fixture that merely mentions `lattice_architecture_paper` in its body.
+        db.upsert_document(&DocumentUpsert {
+            path: "/work/omafind/crates/omafind-daemon/tests/golden_eval.rs",
+            title: "golden_eval.rs",
+            source_type: "code",
+            sensitivity: Sensitivity::Workspace,
+            mtime_ns: 100,
+            size_bytes: 500,
+            content_hash: "h1",
+            chunks: &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 10,
+                text: "let p = dir.join(\"lattice_architecture_paper.tex\"); lattice architecture paper test fixture".to_string(),
+            }],
+        })
+        .unwrap();
+        let q_vec = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let unembedded = db.list_chunks_missing_embeddings(10).unwrap();
+        let test_cid = unembedded[0].0;
+        db.set_chunk_embedding(test_cid, &encode_f32_blob(&q_vec)).unwrap();
+
+        // 2. Unembedded real paper files whose exact stem is `lattice_architecture_paper`.
+        db.upsert_document(&DocumentUpsert {
+            path: "/home/u/Projects/legend-lab/docs/paper/lattice_architecture_paper.pdf",
+            title: "lattice_architecture_paper.pdf",
+            source_type: "pdf",
+            sensitivity: Sensitivity::Workspace,
+            mtime_ns: 90,
+            size_bytes: 600_000,
+            content_hash: "h2",
+            chunks: &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 20,
+                text: "Composable, Semantic-Driven BI with Lattice. Technical Architecture Paper.".to_string(),
+            }],
+        })
+        .unwrap();
+        db.upsert_document(&DocumentUpsert {
+            path: "/home/u/Projects/legend-lab/docs/paper/lattice_architecture_paper.tex",
+            title: "lattice_architecture_paper.tex",
+            source_type: "latex",
+            sensitivity: Sensitivity::Workspace,
+            mtime_ns: 90,
+            size_bytes: 80_000,
+            content_hash: "h3",
+            chunks: &[ChunkInput {
+                chunk_index: 0,
+                start_line: 1,
+                end_line: 20,
+                text: "\\title{Composable, Semantic-Driven BI with Lattice}".to_string(),
+            }],
+        })
+        .unwrap();
+
+        let hits = db
+            .search_documents_hybrid("lattice_architecture_paper", Some(&q_vec), None, None, true, 5)
+            .unwrap();
+        assert!(hits.len() >= 3);
+        assert!(
+            hits[0].path.ends_with("lattice_architecture_paper.pdf"),
+            "Expected exact stem .pdf paper #1, got {:?}",
+            hits.iter().map(|h| (&h.path, h.score)).collect::<Vec<_>>()
+        );
+        assert!(hits[1].path.ends_with("lattice_architecture_paper.tex"));
+
+        // Exact filename with extension must put `.tex` #1.
+        let tex_hits = db
+            .search_documents_hybrid(
+                "lattice_architecture_paper.tex",
+                Some(&q_vec),
+                None,
+                None,
+                true,
+                5,
+            )
+            .unwrap();
+        assert!(tex_hits[0].path.ends_with("lattice_architecture_paper.tex"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

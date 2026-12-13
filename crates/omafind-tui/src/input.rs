@@ -642,11 +642,13 @@ fn handle_chat_key(
             }
             if app.recall_expanded {
                 app.recall_expanded = false;
+                app.scope = ScopeTab::All;
                 app.selected = 0;
                 return AppAction::None;
             }
             if !app.query.is_empty() {
                 app.clear_query();
+                app.scope = ScopeTab::All;
                 app.set_preview(PreviewContent::Empty);
                 app.preview_key = None;
                 schedule_search(app);
@@ -1814,7 +1816,10 @@ fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     }
     app.clear_query();
     app.mode = target;
-    if target == UiMode::History {
+    if target == UiMode::Chat {
+        app.scope = ScopeTab::All;
+        app.recall_expanded = false;
+    } else if target == UiMode::History {
         spawn_load_chat_history(tx.clone());
     } else if target == UiMode::Contacts {
         maybe_load_selected_contact_messages(app, tx);
@@ -1873,6 +1878,8 @@ fn reset_to_landing(
     app.chat_max_scroll = 0;
     app.chat_auto_scroll = true;
     app.mode = UiMode::Chat;
+    app.scope = ScopeTab::All;
+    app.recall_expanded = false;
     app.clear_query();
     spawn_load_chat_history(tx.clone());
 }
@@ -2330,6 +2337,7 @@ pub fn schedule_search(app: &mut AppState) {
     if app.mode == UiMode::Chat && (app.query.trim().is_empty() || app.query.starts_with('/')) {
         app.search_dirty_at = None;
         app.recall_expanded = false;
+        app.scope = ScopeTab::All;
         return;
     }
     app.search_dirty_at = Some(std::time::Instant::now());
@@ -2338,6 +2346,11 @@ pub fn schedule_search(app: &mut AppState) {
 pub fn trigger_search(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     if app.sources_view && app.mode == UiMode::Search && app.query.trim().is_empty() {
         return;
+    }
+    // Live Recall Peek on the Landing/Chat screen hides the scope tab bar, so never allow a
+    // stale scope (e.g. from a prior `/mail` or `/apps` visit) to silently filter landing search.
+    if app.mode == UiMode::Chat && !app.recall_expanded {
+        app.scope = ScopeTab::All;
     }
     app.cancel_search();
     app.search_dirty_at = None;
@@ -3241,5 +3254,33 @@ dest = "~/Documents/KIRAN/{{date:%Y-%m-%d}}/"
             AppAction::LaunchApp(a) => assert_eq!(a.id, "Discord"),
             other => panic!("Expected /apps Enter to launch Discord, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn leaving_scoped_subview_resets_landing_live_recall_scope_to_all() {
+        let mut app = AppState::new(TuiLaunchOptions::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        // Enter `/mail` (sets ScopeTab::Mail), then press Esc back to Landing (`UiMode::Chat`).
+        for ch in "/mail".chars() {
+            handle_key_event(&mut app, KeyEvent::from(KeyCode::Char(ch)), &tx);
+        }
+        handle_key_event(&mut app, KeyEvent::from(KeyCode::Enter), &tx);
+        assert_eq!(app.mode, UiMode::Search);
+        assert_eq!(app.scope, ScopeTab::Mail);
+
+        handle_key_event(&mut app, KeyEvent::from(KeyCode::Esc), &tx);
+        assert_eq!(app.mode, UiMode::Chat);
+        assert_eq!(
+            app.scope,
+            ScopeTab::All,
+            "Returning from /mail to Landing must reset scope back to All so Live Recall searches docs/messages/apps"
+        );
+
+        // Even if scope were mutated while collapsed in Chat, trigger_search must enforce All.
+        app.scope = ScopeTab::Mail;
+        app.set_query_text("lattice_architecture_paper".into());
+        trigger_search(&mut app, &tx);
+        assert_eq!(app.scope, ScopeTab::All);
     }
 }
