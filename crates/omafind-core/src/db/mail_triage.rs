@@ -56,6 +56,28 @@ impl MailCategory {
     }
 }
 
+pub(crate) fn is_verified_editorial_domain(addr: &str) -> bool {
+    domain_matches(addr, "substack.com")
+        || domain_matches(addr, "beehiiv.com")
+        || domain_matches(addr, "buttondown.email")
+        || domain_matches(addr, "ghost.io")
+        || domain_matches(addr, "ck.page")
+        || domain_matches(addr, "finshots.in")
+        || domain_matches(addr, "thejuggernaut.com")
+        || domain_matches(addr, "morningbrew.com")
+        || domain_matches(addr, "tldrnewsletter.com")
+        || domain_matches(addr, "stratechery.com")
+        || domain_matches(addr, "every.to")
+        || domain_matches(addr, "bytebytego.com")
+        || domain_matches(addr, "pragmaticengineer.com")
+        || domain_matches(addr, "lennysnewsletter.com")
+        || domain_matches(addr, "ben-evans.com")
+        || domain_matches(addr, "the-ken.com")
+        || domain_matches(addr, "theken.com")
+        || addr == "thebatch@deeplearning.ai"
+        || addr.starts_with("newsletters-noreply@linkedin.com")
+}
+
 /// Deterministic zero-LLM email classifier operating on sender, subject, bounded body,
 /// and attachment filenames (~0.01ms per message — classifies 13k+ emails in <200ms).
 pub fn classify_email_message(
@@ -143,6 +165,9 @@ pub fn classify_email_message(
         "itinerary",
         "statement is ready",
         "account statement",
+        "e-bill",
+        "ebill",
+        "billing statement",
         "bill payment",
         "transaction alert",
         "payout",
@@ -364,17 +389,7 @@ pub fn classify_email_message(
         "substack",
         "changelog",
     ];
-    let is_editorial_platform = domain_matches(addr, "substack.com")
-        || domain_matches(addr, "beehiiv.com")
-        || domain_matches(addr, "buttondown.email")
-        || domain_matches(addr, "ghost.io")
-        || domain_matches(addr, "ck.page")
-        || domain_matches(addr, "thejuggernaut.com")
-        || domain_matches(addr, "morningbrew.com")
-        || domain_matches(addr, "tldrnewsletter.com")
-        || domain_matches(addr, "stratechery.com")
-        || addr == "thebatch@deeplearning.ai"
-        || addr.starts_with("newsletters-noreply@linkedin.com")
+    let is_editorial_platform = is_verified_editorial_domain(addr)
         || (domain_matches(addr, "medium.com")
             && (subj_l.contains("digest")
                 || sender_l.contains("digest")
@@ -565,11 +580,30 @@ impl MailDigest {
                 hits.push(p.clone());
             }
         }
+        for n in &self.notable_newsletters {
+            if seen_threads.insert(n.thread_id.clone()) {
+                hits.push(n.clone());
+            }
+        }
         hits
     }
 
     /// Concise cross-channel markdown digest shared by TUI `/digest`, AI `/ask`, and WhatsApp.
+    /// Annotates each item with its 1-based `[#]` source index matching `to_message_hits()` so
+    /// users can jump directly into any thread via `Ctrl+S` or clicking a source row.
     pub fn format_markdown(&self) -> String {
+        let mut src_idx_by_thread: HashMap<&str, usize> = HashMap::new();
+        let ordered_hits = self.to_message_hits();
+        for (i, h) in ordered_hits.iter().take(20).enumerate() {
+            src_idx_by_thread.entry(h.thread_id.as_str()).or_insert(i + 1);
+        }
+        let tag_for = |tid: &str| -> String {
+            src_idx_by_thread
+                .get(tid)
+                .map(|n| format!("`[{n}]` "))
+                .unwrap_or_default()
+        };
+
         let wa_part = if self.whatsapp_total > 0 {
             format!(" · **{} WhatsApp**", self.whatsapp_total)
         } else {
@@ -617,11 +651,15 @@ impl MailDigest {
                 } else {
                     format!(" *({})*", item.signal_reason)
                 };
+                let idx_tag = tag_for(&item.thread_id);
                 if ch == "WA" {
-                    lines.push(format!("• **[{ch} · {age}]** **{}**{why}", item.sender.trim()));
+                    lines.push(format!(
+                        "• {idx_tag}**[{ch} · {age}]** **{}**{why}",
+                        item.sender.trim()
+                    ));
                 } else {
                     lines.push(format!(
-                        "• **[{ch} · {age}]** {} — **{}**{why}",
+                        "• {idx_tag}**[{ch} · {age}]** {} — **{}**{why}",
                         item.sender.trim(),
                         subj
                     ));
@@ -641,8 +679,9 @@ impl MailDigest {
                 self.wa_highlights.len()
             ));
             for w in &self.wa_highlights {
+                let idx_tag = tag_for(&w.thread_id);
                 lines.push(format!(
-                    "• **{}** · {} — {}",
+                    "• {idx_tag}**{}** · {} — {}",
                     fmt_ymd(w.sent_at),
                     w.chat_or_folder.trim(),
                     trim_snippet(&w.snippet.replace('\n', " "), 120)
@@ -661,8 +700,9 @@ impl MailDigest {
                 } else {
                     format!(" `[{}]`", r.attachments.join(", "))
                 };
+                let idx_tag = tag_for(&r.thread_id);
                 lines.push(format!(
-                    "• **{}** · {} — {}{att}",
+                    "• {idx_tag}**{}** · {} — {}{att}",
                     fmt_ymd(r.sent_at),
                     r.sender.trim(),
                     r.subject.trim()
@@ -674,22 +714,38 @@ impl MailDigest {
         if !self.recent_personal.is_empty() {
             lines.push(format!("#### Other Human Mail ({})", self.recent_personal.len()));
             for p in &self.recent_personal {
+                let idx_tag = tag_for(&p.thread_id);
                 lines.push(format!(
-                    "• **{}** · {} — {}",
+                    "• {idx_tag}**{}** · {} — {}",
                     fmt_ymd(p.sent_at),
                     p.sender.trim(),
                     p.subject.trim()
                 ));
             }
+            lines.push(String::new());
         }
 
-        if self.stats.promo > 0 {
-            lines.push(String::new());
+        if !self.notable_newsletters.is_empty() {
             lines.push(format!(
-                "_Tip: {} local promo emails can be dry-run checked with `omafind mail prune-promo`._",
-                self.stats.promo
+                "#### High-Signal Reads — Newsletters ({})",
+                self.notable_newsletters.len()
             ));
+            for n in &self.notable_newsletters {
+                let idx_tag = tag_for(&n.thread_id);
+                lines.push(format!(
+                    "• {idx_tag}**{}** · {} — **{}**",
+                    fmt_ymd(n.sent_at),
+                    n.sender.trim(),
+                    n.subject.trim()
+                ));
+            }
+            lines.push(String::new());
         }
+
+        lines.push(
+            "_Tip: Press `Ctrl+S` (or click any numbered source below) to open the full thread directly; `Esc` returns here._"
+                .into(),
+        );
         lines.join("\n")
     }
 }
@@ -1988,6 +2044,10 @@ impl IndexDb {
             .take(cap)
             .collect();
 
+        // Personalized High-Signal Reads (strictly FTRL + semantic prototype + editorial-platform gated;
+        // max 3 items, max 1 per publication, zero muted/commercial noise).
+        let notable_newsletters = self.select_high_signal_newsletters(&affinities, cutoff, cap.min(3))?;
+
         Ok(MailDigest {
             since_days: days,
             generated_at: now,
@@ -1997,8 +2057,197 @@ impl IndexDb {
             wa_highlights,
             recent_receipts,
             recent_personal,
-            notable_newsletters: Vec::new(),
+            notable_newsletters,
         })
+    }
+
+    fn select_high_signal_newsletters(
+        &self,
+        affinities: &HashMap<String, (f64, String)>,
+        cutoff: i64,
+        max_items: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+        let ftrl = super::preference_model::FtrlModelCache::load(&self.conn);
+        let prototypes = super::preference_model::MailPrototypeCentroids::load(&self.conn);
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, connector, chat_or_folder, thread_id, sender, subject, sent_at,
+                        sensitivity, body_text, attachments_json, archived, envelope_json, embedding
+                 FROM messages
+                 WHERE connector = 'email'
+                   AND mail_category = 'newsletter'
+                   AND sent_at >= ?1
+                 ORDER BY sent_at DESC, rowid DESC
+                 LIMIT 120",
+            )
+            .map_err(|e| e.to_string())?;
+        struct NlRow {
+            id: String,
+            connector: String,
+            folder: String,
+            thread_id: String,
+            sender: String,
+            subject: String,
+            sent_at: i64,
+            sensitivity: String,
+            body: String,
+            att_json: String,
+            archived: bool,
+            env_json: String,
+            emb_blob: Option<Vec<u8>>,
+        }
+        let rows: Vec<NlRow> = stmt
+            .query_map(params![cutoff], |r| {
+                Ok(NlRow {
+                    id: r.get(0)?,
+                    connector: r.get(1)?,
+                    folder: r.get(2)?,
+                    thread_id: r.get(3)?,
+                    sender: r.get(4)?,
+                    subject: r.get(5)?,
+                    sent_at: r.get(6)?,
+                    sensitivity: r.get(7)?,
+                    body: r.get(8)?,
+                    att_json: r.get(9)?,
+                    archived: r.get::<_, i64>(10).unwrap_or(0) != 0,
+                    env_json: r.get::<_, String>(11).unwrap_or_else(|_| "{}".into()),
+                    emb_blob: r.get(12).unwrap_or(None),
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        let mut seen_senders: HashSet<String> = HashSet::new();
+        let mut learned_picks: Vec<(f64, MessageHit)> = Vec::new();
+        let mut editorial_cold_picks: Vec<(f64, MessageHit)> = Vec::new();
+
+        for r in rows {
+            let sid = parse_identity(&r.sender);
+            let eff_addr = unwrap_privacy_relay_email(&sid.email_addr)
+                .unwrap_or_else(|| sid.email_addr.clone());
+            let dom = email_domain_of(&eff_addr);
+
+            let (addr_aff, addr_forced) = affinities
+                .get(&format!("addr:{eff_addr}"))
+                .cloned()
+                .unwrap_or((0.0, String::new()));
+            let (dom_aff, dom_forced) = if !dom.is_empty() {
+                affinities
+                    .get(&format!("domain:{dom}"))
+                    .cloned()
+                    .unwrap_or((0.0, String::new()))
+            } else {
+                (0.0, String::new())
+            };
+            if addr_aff <= -1.0
+                || dom_aff <= -1.0
+                || matches!(addr_forced.as_str(), "promo" | "automated")
+                || matches!(dom_forced.as_str(), "promo" | "automated")
+            {
+                continue;
+            }
+            let sender_key = if !eff_addr.is_empty() {
+                eff_addr.clone()
+            } else {
+                r.sender.trim().to_ascii_lowercase()
+            };
+            if !seen_senders.insert(sender_key) {
+                continue;
+            }
+
+            let env = super::envelope::EmailEnvelopeMeta::from_json(&r.env_json);
+            let feats = super::preference_model::extract_email_features(
+                &r.sender,
+                &r.subject,
+                &r.body,
+                &r.att_json,
+                &r.folder,
+                &env,
+                super::preference_model::CorrespondentReciprocity::default(),
+            );
+            let ftrl_raw = ftrl.dot(super::preference_model::HEAD_ATTN, &feats);
+            if ftrl_raw <= -0.35 {
+                // Learned negative preference (muted / quick-bounced / skipped) — never surface.
+                continue;
+            }
+            let emb_vec: Option<Vec<f32>> = r.emb_blob.as_deref().and_then(|b| {
+                if b.is_empty() || !b.len().is_multiple_of(4) {
+                    None
+                } else {
+                    Some(
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect(),
+                    )
+                }
+            });
+            let proto_sim = emb_vec
+                .as_deref()
+                .map(|e| prototypes.similarity_delta(e))
+                .unwrap_or(0.0);
+            let aff_bonus = affinity_bonus_for_message(affinities, &r.sender, &r.subject, &r.body);
+            let flagged_bonus = if env.imap_flagged { 1.2 } else { 0.0 };
+            let learned_score = ftrl_raw * 2.5 + proto_sim + aff_bonus + flagged_bonus;
+
+            let is_verified_editorial = is_verified_editorial_domain(&eff_addr)
+                || env.esp.as_deref().is_some_and(|e| {
+                    matches!(
+                        e,
+                        "substack" | "beehiiv" | "buttondown" | "ghost" | "convertkit"
+                    )
+                });
+
+            let hit = MessageHit {
+                id: r.id,
+                connector: r.connector,
+                chat_or_folder: r.folder,
+                thread_id: r.thread_id,
+                sender: r.sender,
+                subject: r.subject,
+                sent_at: r.sent_at,
+                sensitivity: r.sensitivity,
+                snippet: trim_snippet(&redact_secrets(&r.body), 240),
+                attachments: serde_json::from_str(&r.att_json).unwrap_or_default(),
+                score: learned_score,
+                archived: r.archived,
+                mail_category: "newsletter".into(),
+            };
+
+            if learned_score >= 0.35 {
+                learned_picks.push((learned_score, hit));
+            } else if is_verified_editorial {
+                editorial_cold_picks.push((r.sent_at as f64, hit));
+            }
+        }
+
+        if !learned_picks.is_empty() {
+            learned_picks.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| b.1.sent_at.cmp(&a.1.sent_at))
+            });
+            Ok(learned_picks
+                .into_iter()
+                .map(|(_, h)| h)
+                .take(max_items)
+                .collect())
+        } else {
+            // Cold-start exploration: surface at most 2 verified editorial publications so you can
+            // open (`Alt+O`), dwell, or mute (`Alt+M`) them to train your personalized newsletter taste.
+            editorial_cold_picks.sort_by(|a, b| b.0.total_cmp(&a.0));
+            Ok(editorial_cold_picks
+                .into_iter()
+                .map(|(_, h)| h)
+                .take(max_items.min(2))
+                .collect())
+        }
     }
 }
 
@@ -2618,7 +2867,17 @@ mod tests {
         }])
         .expect("upsert");
         let dig = db.mail_digest("me@acme.org", 7, 5).expect("digest");
-        assert!(dig.notable_newsletters.is_empty());
-        assert!(!dig.format_markdown().contains("Notable Newsletters"));
+        // Verified editorial publication (`substack.com`) surfaces cleanly under High-Signal Reads
+        // and maps 1-to-1 into `to_message_hits()` clickable sources.
+        assert_eq!(dig.notable_newsletters.len(), 1);
+        assert!(dig.format_markdown().contains("High-Signal Reads — Newsletters"));
+        assert!(dig.to_message_hits().iter().any(|h| h.id == "nl1"));
+
+        // Muting that publication immediately removes it from `/digest`.
+        db.record_mail_feedback("newsletter@substack.com", false, 5.0, None, "test_mute")
+            .expect("mute");
+        let dig_after = db.mail_digest("me@acme.org", 7, 5).expect("digest2");
+        assert!(dig_after.notable_newsletters.is_empty());
+        assert!(!dig_after.format_markdown().contains("High-Signal Reads"));
     }
 }

@@ -424,6 +424,20 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                     println!("  {} · {} — {}", dim(&ts), p.sender, p.subject);
                 }
             }
+            if !digest.notable_newsletters.is_empty() {
+                println!();
+                println!(
+                    "{}",
+                    bold(&format!(
+                        "High-Signal Reads — Newsletters ({})",
+                        digest.notable_newsletters.len()
+                    ))
+                );
+                for n in &digest.notable_newsletters {
+                    let ts = format_unix_local(n.sent_at);
+                    println!("  {} · {} — {}", cyan(&ts), n.sender, bold(&n.subject));
+                }
+            }
             Ok(())
         }
         MailSubcommand::PrunePromo {

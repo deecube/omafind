@@ -1072,9 +1072,10 @@ fn apply_worker_event(
         WorkerEvent::MailDigestLoaded { digest } => {
             let hits = digest.to_message_hits();
             let mut local_sources = Vec::new();
-            for (idx, hit) in hits.iter().take(12).enumerate() {
+            for (idx, hit) in hits.iter().take(20).enumerate() {
                 local_sources.push(omafind_core::sources::SourceRef::from_message(idx + 1, hit));
             }
+            let has_sources = !local_sources.is_empty();
             let turn = state::ChatTurn {
                 gen: 0,
                 query: format!("/digest {}d", digest.since_days),
@@ -1101,6 +1102,11 @@ fn apply_worker_event(
             };
             app.mode = UiMode::Chat;
             app.turns.push(turn);
+            if has_sources {
+                // Auto-reveal the clickable/Ctrl+S Sources drawer beneath `/digest` so every
+                // `[1]`..`[N]` digest item opens directly into the editorial split-pane reader.
+                app.show_sources = true;
+            }
             app.chat_auto_scroll = true;
             if let Some(snapshot) = app.build_persisted_chat_thread() {
                 app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
