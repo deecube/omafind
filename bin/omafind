@@ -25,8 +25,8 @@ Privacy-first personal knowledge engine, interactive Rust TUI, AI search CLI, an
 Running 'omafind' with no arguments opens the interactive TUI.
 
 Runtime Commands (native Rust binary):
-  hud [--floating] [--with-screen] [--query <q>] [--draft <id>]
-                   Launch or toggle the floating interactive omafind TUI HUD.
+  hud [--floating] [--prewarm] [--with-screen] [--query <q>] [--draft <id>]
+                   Launch, toggle, or silently pre-warm the floating interactive omafind TUI HUD.
   apps [query] [--json]
                    Search installed desktop & Omarchy web apps ranked by frecency.
   open [name]      Launch a desktop or web app natively via uwsm-app + gtk-launch.
@@ -161,6 +161,20 @@ for c in json.loads(out):
         subprocess.run(["hyprctl", "dispatch", "closewindow", f"address:{addr}"], check=False)
 PY
   fi
+}
+
+prewarm_hud() {
+  [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || return 0
+  local cli_bin
+  cli_bin="$(find_cli_bin 2>/dev/null || true)"
+  [[ -n $cli_bin && -x $cli_bin ]] || return 0
+  # Wait briefly for omafind-d's Unix socket after restart so the pre-warmed HUD paints live stats on Frame 1.
+  local sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omafind/omafind.sock"
+  for _ in $(seq 1 30); do
+    [[ -S $sock ]] && break
+    sleep 0.05
+  done
+  "$cli_bin" hud --prewarm >/dev/null 2>&1 || true
 }
 
 cargo_build_fast() {
@@ -322,13 +336,17 @@ cmd_install() {
     fi
   fi
 
-  # 5. Update Hyprland bindings
+  # 5. Update Hyprland bindings (zero-fork in-process Hyprlua toggle + native omafind-cli fallback)
   local bindings_file="$HOME/.config/hypr/bindings.lua"
-  local bin_ref
-  if [[ -x "$HOME/.local/bin/omafind" ]]; then
-    bin_ref='os.getenv("HOME") .. "/.local/bin/omafind'
+  local cli_ref
+  if [[ -x "$HOME/.local/bin/omafind-cli" ]]; then
+    cli_ref='os.getenv("HOME") .. "/.local/bin/omafind-cli"'
+  elif [[ -x /usr/bin/omafind-cli ]]; then
+    cli_ref='"/usr/bin/omafind-cli"'
+  elif [[ -x "$HOME/.local/bin/omafind" ]]; then
+    cli_ref='os.getenv("HOME") .. "/.local/bin/omafind"'
   else
-    bin_ref='"/usr/bin/omafind'
+    cli_ref='"/usr/bin/omafind"'
   fi
 
   if ! $keep_shortcuts && [[ -f $bindings_file ]]; then
@@ -336,9 +354,9 @@ cmd_install() {
       printf '[dry-run] update managed omafind bindings block in %s\n' "$bindings_file"
     else
       cp -f "$bindings_file" "${bindings_file}.bak"
-      python3 - "$bindings_file" "$bin_ref" <<'PY'
+      python3 - "$bindings_file" "$cli_ref" <<'PY'
 import pathlib, sys
-path, bin_ref = pathlib.Path(sys.argv[1]), sys.argv[2]
+path, cli_ref = pathlib.Path(sys.argv[1]), sys.argv[2]
 start_mark, end_mark = "-- >>> omafind >>>", "-- <<< omafind <<<"
 lines = path.read_text().splitlines()
 out, skip = [], False
@@ -355,9 +373,71 @@ while out and out[-1] == "":
 block = [
     "",
     start_mark,
-    f'o.rebind("SUPER + SPACE", "omafind Unified HUD", {bin_ref} hud")',
-    'o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
-    f'o.bind("SUPER + ALT + A", "Ask Screen (omafind)", {bin_ref} ask-screen")',
+    "do",
+    f"  local omafind_cli = {cli_ref}",
+    "  local function toggle_omafind_hud()",
+    "    local hud = nil",
+    "    for _, w in ipairs(hl.get_windows()) do",
+    '      if w.class == "org.omarchy.omafind" then',
+    "        if hud then",
+    '          hl.dispatch(hl.dsp.window.close({ window = "address:" .. w.address }))',
+    "        else",
+    "          hud = w",
+    "        end",
+    "      end",
+    "    end",
+    "    if not hud then",
+    '      hl.exec_cmd(omafind_cli .. " hud")',
+    "      return",
+    "    end",
+    '    local target = "address:" .. hud.address',
+    "    local ws = hl.get_active_workspace()",
+    "    local active_ws_id = (ws and ws.id and ws.id > 0) and ws.id or 1",
+    "    local hud_ws = hud.workspace",
+    '    local hud_ws_name = (hud_ws and hud_ws.name) or ""',
+    '    local is_stashed = hud_ws_name:sub(1, 8) == "special:"',
+    "    local aw = hl.get_active_window()",
+    "    local should_hide = false",
+    "    if not is_stashed then",
+    '      local is_focused = aw and aw.address and aw.address ~= ""',
+    '        and (aw.address == hud.address or aw.class == "org.omarchy.omafind")',
+    "      if is_focused then",
+    "        should_hide = true",
+    "      else",
+    "        local is_on_active_ws = hud_ws and hud_ws.id == active_ws_id",
+    '        local aw_ws_name = (aw and aw.workspace and aw.workspace.name) or ""',
+    '        local covered = aw and aw.address and aw.address ~= ""',
+    "          and aw.address ~= hud.address",
+    '          and aw.class ~= "org.omarchy.omafind"',
+    '          and (aw_ws_name:sub(1, 8) == "special:" or aw.floating)',
+    "        should_hide = is_on_active_ws and not covered",
+    "      end",
+    "    end",
+    "    if should_hide then",
+    '      hl.dispatch(hl.dsp.window.move({ workspace = "special:omafind_stash", follow = false, window = target }))',
+    "      hl.dispatch(hl.dsp.focus({ workspace = tostring(active_ws_id) }))",
+    "    else",
+    "      local crossed_monitor = hud.monitor and ws and ws.monitor and hud.monitor.id ~= ws.monitor.id",
+    "      hl.dispatch(hl.dsp.window.move({ workspace = tostring(active_ws_id), follow = false, window = target }))",
+    "      if not hud.floating then",
+    '        hl.dispatch(hl.dsp.window.float({ action = "on", window = target }))',
+    "        hl.dispatch(hl.dsp.window.resize({ window = target, x = 1060, y = 680 }))",
+    "      end",
+    "      hl.dispatch(hl.dsp.focus({ window = target }))",
+    "      hl.dispatch(hl.dsp.window.center({ window = target }))",
+    '      hl.dispatch(hl.dsp.window.alter_zorder({ window = target, mode = "top" }))',
+    "      if crossed_monitor then",
+    "        hl.timer(function()",
+    "          hl.dispatch(hl.dsp.window.center({ window = target }))",
+    '        end, { timeout = 1, type = "oneshot" })',
+    "      end",
+    "    end",
+    "  end",
+    '  o.bind_commands[toggle_omafind_hud] = omafind_cli .. " hud"',
+    '  o.rebind("SUPER + SPACE", "omafind Unified HUD", toggle_omafind_hud)',
+    '  o.rebind("SUPER + ALT + SPACE", "Omarchy menu", { menu = "root" })',
+    '  o.bind("SUPER + ALT + A", "Ask Screen (omafind)", omafind_cli .. " ask-screen")',
+    "end",
     end_mark,
 ]
 path.write_text("\n".join(out + block) + "\n")
@@ -372,12 +452,12 @@ PY
   local hyprland_file="$HOME/.config/hypr/hyprland.lua"
   if [[ -f $hyprland_file ]]; then
     if $dry_run; then
-      printf '[dry-run] update managed org.omarchy.omafind floating rule in %s\n' "$hyprland_file"
+      printf '[dry-run] update managed org.omarchy.omafind floating rule & startup prewarm in %s\n' "$hyprland_file"
     else
       cp -f "$hyprland_file" "${hyprland_file}.bak"
-      python3 - "$hyprland_file" <<'PY'
+      python3 - "$hyprland_file" "$cli_ref" <<'PY'
 import pathlib, sys
-path = pathlib.Path(sys.argv[1])
+path, cli_ref = pathlib.Path(sys.argv[1]), sys.argv[2]
 start_mark, end_mark = "-- >>> omafind >>>", "-- <<< omafind <<<"
 lines = path.read_text().splitlines()
 out, skip = [], False
@@ -395,6 +475,7 @@ block = [
     "",
     start_mark,
     'o.window("org.omarchy.omafind", { float = true, center = true, size = { 1060, 680 } })',
+    f'o.exec_on_start("sleep 1 && " .. ({cli_ref}) .. " hud --prewarm")',
     end_mark,
 ]
 path.write_text("\n".join(out + block) + "\n")
@@ -406,7 +487,9 @@ PY
     fi
   elif ! $keep_shortcuts && [[ -f "$HOME/.config/hypr/hyprland.conf" ]]; then
     local conf_file="$HOME/.config/hypr/hyprland.conf"
-    local conf_bin="${HOME}/.local/bin/omafind"
+    local conf_bin="${HOME}/.local/bin/omafind-cli"
+    [[ ! -x $conf_bin && -x /usr/bin/omafind-cli ]] && conf_bin="/usr/bin/omafind-cli"
+    [[ ! -x $conf_bin && -x "$HOME/.local/bin/omafind" ]] && conf_bin="$HOME/.local/bin/omafind"
     [[ ! -x $conf_bin && -x /usr/bin/omafind ]] && conf_bin="/usr/bin/omafind"
     if $dry_run; then
       printf '[dry-run] update managed omafind rules & bindings in %s\n' "$conf_file"
@@ -436,6 +519,7 @@ block = [
     "windowrulev2 = float, class:^(org\\.omarchy\\.omafind)$",
     "windowrulev2 = center, class:^(org\\.omarchy\\.omafind)$",
     "windowrulev2 = size 1060 680, class:^(org\\.omarchy\\.omafind)$",
+    f"exec-once = sleep 1 && {bin_path} hud --prewarm",
     end_mark,
 ]
 path.write_text("\n".join(out + block) + "\n")
@@ -444,6 +528,10 @@ PY
         hyprctl reload >/dev/null || true
       fi
     fi
+  fi
+
+  if ! $dry_run && ! $skip_engine; then
+    prewarm_hud
   fi
 
   log "Install complete in $((SECONDS - t_start))s."
@@ -526,6 +614,7 @@ cmd_update() {
       fi
     fi
   fi
+  prewarm_hud
   log "Update complete in $((SECONDS - t_start))s."
 }
 
@@ -558,6 +647,9 @@ cmd_uninstall() {
   remove_path "$HOME/.config/systemd/user/omafind-d.service"
   if ! $dry_run; then
     systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  if ! $dry_run; then
+    retire_stashed_hud
   fi
   remove_path "$HOME/.local/bin/omafind"
   remove_path "$HOME/.local/bin/omafind-cli"

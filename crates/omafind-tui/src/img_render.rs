@@ -78,6 +78,16 @@ fn query_terminal_cell_pixels() -> Option<(u16, u16)> {
 }
 
 fn detect_terminal_graphics_protocol() -> ProtocolType {
+    if let Ok(explicit) = std::env::var("OMAFIND_TERMINAL_PROTOCOL") {
+        match explicit.trim().to_ascii_lowercase().as_str() {
+            "sixel" => return ProtocolType::Sixel,
+            "kitty" => return ProtocolType::Kitty,
+            "iterm2" | "iterm" => return ProtocolType::Iterm2,
+            "halfblocks" | "none" => return ProtocolType::Halfblocks,
+            _ => {}
+        }
+    }
+
     let term = std::env::var("TERM")
         .unwrap_or_default()
         .to_ascii_lowercase();

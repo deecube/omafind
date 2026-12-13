@@ -20,7 +20,7 @@ use clap::{Parser, Subcommand};
 use context::{capture_screen_context, cmd_context, write_screen_snapshot};
 use doctor::cmd_doctor;
 use drafts::{cmd_drafts, DraftsSubcommand};
-use handoff::{cmd_handoff, launch_floating_tui, HandoffOptions};
+use handoff::{cmd_handoff, launch_floating_tui, prewarm_stashed_hud, HandoffOptions};
 use mcp::{cmd_mcp_setup, run_mcp_server};
 use omafind_core::config::{load_or_init_config, save_config, RootConfig};
 use omafind_core::db::{IndexDb, IndexStats};
@@ -184,6 +184,9 @@ enum Commands {
     Hud {
         #[arg(long)]
         floating: bool,
+        /// Silently pre-warm a hidden HUD instance in Hyprland's stash workspace for instant toggle
+        #[arg(long)]
+        prewarm: bool,
         #[arg(long)]
         with_screen: bool,
         #[arg(long)]
@@ -851,8 +854,10 @@ fn main() {
             print_only,
             new_window,
         }),
+        Some(Commands::Hud { prewarm: true, .. }) => prewarm_stashed_hud(),
         Some(Commands::Hud {
             floating,
+            prewarm: false,
             with_screen,
             query,
             draft,

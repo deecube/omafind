@@ -267,14 +267,6 @@ fn decide_hud_toggle_action(
     }
 }
 
-#[derive(Deserialize)]
-struct HyprMonitor {
-    #[serde(default)]
-    focused: bool,
-    #[serde(default)]
-    scale: f64,
-}
-
 fn hypr_socket_path() -> Option<PathBuf> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
@@ -298,18 +290,7 @@ fn hypr_socket_request(payload: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn focused_monitor_scale() -> f64 {
-    hyprctl_json::<Vec<HyprMonitor>>("monitors")
-        .and_then(|ms| {
-            ms.into_iter()
-                .find(|m| m.focused)
-                .map(|m| m.scale)
-                .filter(|s| *s > 0.25 && *s <= 4.0)
-        })
-        .unwrap_or(1.0)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
     Ghostty,
     Foot,
@@ -342,13 +323,219 @@ fn detect_default_terminal_kind() -> TerminalKind {
             return TerminalKind::FallbackXdg;
         }
     }
-    if Path::new("/usr/bin/ghostty").is_file() {
-        TerminalKind::Ghostty
-    } else if Path::new("/usr/bin/foot").is_file() {
+    if Path::new("/usr/bin/foot").is_file() {
         TerminalKind::Foot
+    } else if Path::new("/usr/bin/ghostty").is_file() {
+        TerminalKind::Ghostty
     } else {
         TerminalKind::FallbackXdg
     }
+}
+
+/// Resolves the terminal emulator for the dedicated floating HUD (`org.omarchy.omafind`).
+/// Prefers `foot` (`~73 ms` cold boot, ~12 MB RAM, native Wayland + Sixel + live Omarchy theme)
+/// over heavier GTK/GPU terminals (`~880 ms` cold boot) unless overridden via `OMAFIND_HUD_TERMINAL`.
+fn resolve_hud_terminal_kind(
+    override_name: Option<&str>,
+    has_foot: bool,
+    has_ghostty: bool,
+    has_alacritty: bool,
+    has_kitty: bool,
+    default_kind: TerminalKind,
+) -> TerminalKind {
+    if let Some(raw) = override_name.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "foot" if has_foot => return TerminalKind::Foot,
+            "ghostty" if has_ghostty => return TerminalKind::Ghostty,
+            "alacritty" if has_alacritty => return TerminalKind::Alacritty,
+            "kitty" if has_kitty => return TerminalKind::Kitty,
+            "default" | "xdg" => return default_kind,
+            _ => {}
+        }
+    }
+    if has_foot {
+        TerminalKind::Foot
+    } else {
+        default_kind
+    }
+}
+
+fn detect_hud_terminal_kind() -> TerminalKind {
+    let override_val = std::env::var("OMAFIND_HUD_TERMINAL").ok();
+    resolve_hud_terminal_kind(
+        override_val.as_deref(),
+        Path::new("/usr/bin/foot").is_file(),
+        Path::new("/usr/bin/ghostty").is_file(),
+        Path::new("/usr/bin/alacritty").is_file(),
+        Path::new("/usr/bin/kitty").is_file(),
+        detect_default_terminal_kind(),
+    )
+}
+
+fn lua_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_hud_terminal_command(
+    title: &str,
+    exe: &str,
+    args: &[&str],
+) -> (&'static str, Vec<String>, Option<&'static str>) {
+    let (program, mut term_args, protocol): (&'static str, Vec<String>, Option<&'static str>) =
+        match detect_hud_terminal_kind() {
+            TerminalKind::Foot => {
+                // Pass exact logical `1060x680` matching `o.window("org.omarchy.omafind")` so foot
+                // maps cleanly at final geometry on fractional displays without an initial jump.
+                if let Some(sock) = find_foot_server_socket() {
+                    if Path::new("/usr/bin/footclient").is_file() {
+                        (
+                            "/usr/bin/footclient",
+                            vec![
+                                format!("--server-socket={}", sock.display()),
+                                format!("--app-id={OMAFIND_APP_ID}"),
+                                format!("--title={title}"),
+                                "--window-size-pixels=1060x680".to_string(),
+                                exe.to_string(),
+                            ],
+                            Some("sixel"),
+                        )
+                    } else {
+                        (
+                            "/usr/bin/foot",
+                            vec![
+                                format!("--app-id={OMAFIND_APP_ID}"),
+                                format!("--title={title}"),
+                                "--window-size-pixels=1060x680".to_string(),
+                                "-e".to_string(),
+                                exe.to_string(),
+                            ],
+                            Some("sixel"),
+                        )
+                    }
+                } else {
+                    (
+                        "/usr/bin/foot",
+                        vec![
+                            format!("--app-id={OMAFIND_APP_ID}"),
+                            format!("--title={title}"),
+                            "--window-size-pixels=1060x680".to_string(),
+                            "-e".to_string(),
+                            exe.to_string(),
+                        ],
+                        Some("sixel"),
+                    )
+                }
+            }
+            TerminalKind::Ghostty => (
+                "/usr/bin/ghostty",
+                vec![
+                    // Dedicated HUD app-id cannot share the main GTK single-instance process;
+                    // disabling GTK single-instance skips D-Bus name probing on cold start.
+                    "--gtk-single-instance=false".to_string(),
+                    format!("--class={OMAFIND_APP_ID}"),
+                    format!("--title={title}"),
+                    "-e".to_string(),
+                    exe.to_string(),
+                ],
+                Some("kitty"),
+            ),
+            TerminalKind::Alacritty => (
+                "/usr/bin/alacritty",
+                vec![
+                    "--class".to_string(),
+                    OMAFIND_APP_ID.to_string(),
+                    "--title".to_string(),
+                    title.to_string(),
+                    "-e".to_string(),
+                    exe.to_string(),
+                ],
+                None,
+            ),
+            TerminalKind::Kitty => (
+                "/usr/bin/kitty",
+                vec![
+                    format!("--class={OMAFIND_APP_ID}"),
+                    format!("--title={title}"),
+                    exe.to_string(),
+                ],
+                Some("kitty"),
+            ),
+            TerminalKind::FallbackXdg => (
+                "xdg-terminal-exec",
+                vec![
+                    format!("--app-id={OMAFIND_APP_ID}"),
+                    format!("--title={title}"),
+                    "-e".to_string(),
+                    exe.to_string(),
+                ],
+                None,
+            ),
+        };
+    term_args.extend(args.iter().map(|s| (*s).to_string()));
+    (program, term_args, protocol)
+}
+
+fn build_prewarm_shell_command(
+    program: &str,
+    term_args: &[String],
+    protocol: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        "env".to_string(),
+        "OMAFIND_HUD_WINDOW=1".to_string(),
+        "OMAFIND_HUD_PREWARM=1".to_string(),
+    ];
+    if let Some(proto) = protocol {
+        parts.push(format!("OMAFIND_TERMINAL_PROTOCOL={proto}"));
+    }
+    parts.push(shell_escape(program));
+    for arg in term_args {
+        parts.push(shell_escape(arg));
+    }
+    parts.join(" ")
+}
+
+/// Silently pre-warms a single floating `org.omarchy.omafind` HUD directly inside Hyprland's
+/// `special:omafind_stash` workspace with zero flash and zero focus steal, so even the very first
+/// `SUPER + SPACE` press after login or `omafind update` summons in `< 1 ms`.
+pub fn prewarm_stashed_hud() -> Result<(), String> {
+    if hypr_socket_path().is_none() {
+        return Ok(());
+    }
+    if let Some(clients) = hyprctl_json::<Vec<HyprClient>>("clients") {
+        if clients.iter().any(is_omafind_hud_client) {
+            return Ok(());
+        }
+    }
+    if spawn_recently_in_flight() {
+        return Ok(());
+    }
+    record_spawn_stamp();
+
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "omafind-cli".to_string());
+    let (program, term_args, protocol) = build_hud_terminal_command("omafind", &exe, &["hud"]);
+    let shell_cmd = build_prewarm_shell_command(program, &term_args, protocol);
+    let lua_cmd = format!(
+        "hl.dsp.exec_cmd(\"{}\", {{ workspace = \"{OMAFIND_STASH_WORKSPACE} silent\", float = true, size = \"1060 680\", center = true }})",
+        lua_escape_string(&shell_cmd)
+    );
+    let legacy_param =
+        format!("[workspace {OMAFIND_STASH_WORKSPACE} silent; float; size 1060 680; center] {shell_cmd}");
+    hypr_dispatch_batch(&[(&lua_cmd, "exec", Some(&legacy_param))]);
+    Ok(())
 }
 
 fn find_foot_server_socket() -> Option<PathBuf> {
@@ -496,8 +683,8 @@ pub fn launch_floating_tui(
             let addr = &existing.address;
             if force_respawn {
                 hypr_close_window(addr);
-                for _ in 0..10 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                for _ in 0..16 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                     let still_open = hyprctl_json::<Vec<HyprClient>>("clients")
                         .is_some_and(|cs| cs.iter().any(|c| c.address == *addr));
                     if !still_open {
@@ -582,91 +769,9 @@ pub fn launch_floating_tui(
         .unwrap_or_else(|| "omafind-cli".to_string());
 
     // Direct terminal launch bypassing `setsid` + `uwsm-app` (~56ms) + `xdg-terminal-exec` (~26ms):
-    // resolves ~/.config/xdg-terminals.list natively in <0.1ms and detaches via `libc::setsid()`.
-    let (program, mut term_args): (&str, Vec<String>) = match detect_default_terminal_kind() {
-        TerminalKind::Ghostty => (
-            "/usr/bin/ghostty",
-            vec![
-                // Dedicated HUD app-id cannot share the main GTK single-instance process; disabling
-                // GTK single-instance skips D-Bus name probing/registration on cold start.
-                "--gtk-single-instance=false".to_string(),
-                format!("--class={OMAFIND_APP_ID}"),
-                format!("--title={title}"),
-                "-e".to_string(),
-                exe,
-            ],
-        ),
-        TerminalKind::Foot => {
-            let scale = focused_monitor_scale();
-            let w_px = (1060.0 * scale).round() as u32;
-            let h_px = (680.0 * scale).round() as u32;
-            if let Some(sock) = find_foot_server_socket() {
-                if Path::new("/usr/bin/footclient").is_file() {
-                    (
-                        "/usr/bin/footclient",
-                        vec![
-                            format!("--server-socket={}", sock.display()),
-                            format!("--app-id={OMAFIND_APP_ID}"),
-                            format!("--title={title}"),
-                            format!("--window-size-pixels={w_px}x{h_px}"),
-                            exe,
-                        ],
-                    )
-                } else {
-                    (
-                        "/usr/bin/foot",
-                        vec![
-                            format!("--app-id={OMAFIND_APP_ID}"),
-                            format!("--title={title}"),
-                            format!("--window-size-pixels={w_px}x{h_px}"),
-                            "-e".to_string(),
-                            exe,
-                        ],
-                    )
-                }
-            } else {
-                (
-                    "/usr/bin/foot",
-                    vec![
-                        format!("--app-id={OMAFIND_APP_ID}"),
-                        format!("--title={title}"),
-                        format!("--window-size-pixels={w_px}x{h_px}"),
-                        "-e".to_string(),
-                        exe,
-                    ],
-                )
-            }
-        }
-        TerminalKind::Alacritty => (
-            "/usr/bin/alacritty",
-            vec![
-                "--class".to_string(),
-                OMAFIND_APP_ID.to_string(),
-                "--title".to_string(),
-                title.to_string(),
-                "-e".to_string(),
-                exe,
-            ],
-        ),
-        TerminalKind::Kitty => (
-            "/usr/bin/kitty",
-            vec![
-                format!("--class={OMAFIND_APP_ID}"),
-                format!("--title={title}"),
-                exe,
-            ],
-        ),
-        TerminalKind::FallbackXdg => (
-            "xdg-terminal-exec",
-            vec![
-                format!("--app-id={OMAFIND_APP_ID}"),
-                format!("--title={title}"),
-                "-e".to_string(),
-                exe,
-            ],
-        ),
-    };
-    term_args.extend(args.iter().map(|s| (*s).to_string()));
+    // prefers `foot` (~73ms cold boot vs ~880ms Ghostty) unless overridden via `OMAFIND_HUD_TERMINAL`,
+    // and detaches cleanly via `libc::setsid()`.
+    let (program, term_args, protocol) = build_hud_terminal_command(title, &exe, args);
 
     let mut cmd = Command::new(program);
     cmd.args(&term_args)
@@ -674,6 +779,9 @@ pub fn launch_floating_tui(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(proto) = protocol {
+        cmd.env("OMAFIND_TERMINAL_PROTOCOL", proto);
+    }
     // Detach cleanly into its own session without spawning an external `setsid` binary.
     unsafe {
         cmd.pre_exec(|| {
@@ -783,5 +891,61 @@ mod tests {
             decide_hud_toggle_action("0xabc", &ws1, 1, Some(&qconsole)),
             HudToggleAction::Summon
         );
+    }
+
+    #[test]
+    fn hud_terminal_prefers_foot_and_respects_override() {
+        assert_eq!(
+            resolve_hud_terminal_kind(None, true, true, true, true, TerminalKind::Ghostty),
+            TerminalKind::Foot
+        );
+        assert_eq!(
+            resolve_hud_terminal_kind(None, false, true, false, false, TerminalKind::Ghostty),
+            TerminalKind::Ghostty
+        );
+        assert_eq!(
+            resolve_hud_terminal_kind(
+                Some("ghostty"),
+                true,
+                true,
+                false,
+                false,
+                TerminalKind::Foot
+            ),
+            TerminalKind::Ghostty
+        );
+        assert_eq!(
+            resolve_hud_terminal_kind(
+                Some("default"),
+                true,
+                true,
+                false,
+                false,
+                TerminalKind::Ghostty
+            ),
+            TerminalKind::Ghostty
+        );
+    }
+
+    #[test]
+    fn prewarm_shell_and_lua_escaping_handles_quotes_and_spaces() {
+        let cmd = build_prewarm_shell_command(
+            "/usr/bin/foot",
+            &[
+                "--title=omafind's HUD".into(),
+                "-e".into(),
+                "/home/me/my dir/omafind-cli".into(),
+                "hud".into(),
+            ],
+            Some("sixel"),
+        );
+        assert!(cmd.starts_with(
+            "env OMAFIND_HUD_WINDOW=1 OMAFIND_HUD_PREWARM=1 OMAFIND_TERMINAL_PROTOCOL=sixel '/usr/bin/foot'"
+        ));
+        assert!(cmd.contains("'--title=omafind'\\''s HUD'"));
+        assert!(cmd.contains("'/home/me/my dir/omafind-cli'"));
+
+        let escaped = lua_escape_string("a\"b\\c\nd");
+        assert_eq!(escaped, "a\\\"b\\\\c\\nd");
     }
 }

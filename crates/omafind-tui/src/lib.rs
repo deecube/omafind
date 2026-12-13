@@ -128,6 +128,8 @@ where
     // DEC Mode 2026 frame with zero pop-in jump.
     let mut initial_paint_pending = true;
     let initial_settle_deadline = Instant::now() + Duration::from_millis(45);
+    let mut window_focused = std::env::var_os("OMAFIND_HUD_PREWARM").is_none();
+    let mut last_focus_refresh = Instant::now();
     let mut needs_redraw = false;
     let mut token_redraw_pending = false;
     let mut last_reveal_at = Instant::now();
@@ -298,13 +300,15 @@ where
         }
 
         // Advance poll pacing only while streaming (120 FPS text glide / ~18 FPS spinner) — 0 idle redraws.
+        // When hidden/unfocused in `special:omafind_stash`, drop idle wakeups to ~3 Hz (~0.0% CPU)
+        // while `poll(2)` still wakes in microseconds on `FocusGained` or keypress.
         let poll_ms = if needs_redraw {
             0
         } else if initial_paint_pending {
             initial_settle_deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .min(5) as u64
+                .min(1) as u64
         } else if has_unrevealed || token_redraw_pending {
             Duration::from_millis(STREAM_FRAME_MS)
                 .saturating_sub(last_reveal_at.elapsed())
@@ -322,6 +326,8 @@ where
                 .clamp(1, u128::from(STREAM_FRAME_MS)) as u64
         } else if app.search_dirty_at.is_some() {
             16
+        } else if !window_focused {
+            300
         } else {
             60
         };
@@ -330,12 +336,19 @@ where
             loop {
                 match event::read().map_err(|e| e.to_string())? {
                     Event::FocusGained => {
+                        window_focused = true;
                         // When a stashed HUD window is re-summoned, refresh status, attention
                         // digest, and recent chats quietly in background (<2ms from daemon cache).
-                        spawn_status_refresh(tx.clone());
-                        if app.turns.is_empty() && app.mode == UiMode::Chat {
-                            worker::spawn_load_recent_chat_history(tx.clone());
+                        if last_focus_refresh.elapsed() >= Duration::from_millis(250) {
+                            last_focus_refresh = Instant::now();
+                            spawn_status_refresh(tx.clone());
+                            if app.turns.is_empty() && app.mode == UiMode::Chat {
+                                worker::spawn_load_recent_chat_history(tx.clone());
+                            }
                         }
+                    }
+                    Event::FocusLost => {
+                        window_focused = false;
                     }
                     Event::Resize(_, _) => {
                         if !initial_paint_pending {
@@ -374,11 +387,13 @@ where
                                     }
                                     return Ok(TuiExitAction::Done);
                                 }
+                                window_focused = false;
                             }
                             AppAction::LaunchApp(desktop_app) => {
                                 match omafind_core::apps::launch_desktop_app(&desktop_app) {
                                     Ok(()) => {
                                         if app.is_hud_window && stash_floating_hud_window() {
+                                            window_focused = false;
                                             app.mode = UiMode::Chat;
                                             app.clear_query();
                                             app.recall_expanded = false;
