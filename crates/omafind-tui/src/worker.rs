@@ -38,6 +38,7 @@ pub enum WorkerEvent {
         items: Vec<ResultItem>,
         elapsed_ms: u64,
         mail_meta: Option<(Option<omafind_core::db::MailCursor>, usize, bool)>,
+        mail_unread_ids: Vec<String>,
     },
     MailPageAppended {
         gen: u64,
@@ -45,7 +46,23 @@ pub enum WorkerEvent {
         next_cursor: Option<omafind_core::db::MailCursor>,
         total_count: usize,
         has_more: bool,
+        unread_ids: Vec<String>,
     },
+    MailActionApplied {
+        message_id: String,
+        remove_from_list: bool,
+        is_read: Option<bool>,
+        summary: String,
+    },
+    MailUnsubscribeInfo {
+        message_id: String,
+        mode: String,
+        url: Option<String>,
+        confirmed: bool,
+        executed: bool,
+        summary: String,
+    },
+    QuickDraftCreated(DraftRecord),
     MailFeedbackDone {
         message: String,
         refresh_mail: bool,
@@ -302,12 +319,14 @@ pub fn spawn_search(
                 items: Vec::new(),
                 elapsed_ms: 0,
                 mail_meta: None,
+                mail_unread_ids: Vec::new(),
             });
             return;
         }
 
         let mut items = Vec::new();
         let mut mail_meta: Option<(Option<omafind_core::db::MailCursor>, usize, bool)> = None;
+        let mut mail_unread_ids: Vec<String> = Vec::new();
         if !trimmed.is_empty() && !matches!(scope, ScopeTab::Drafts | ScopeTab::Apps) {
             items.push(ResultItem::AskAi {
                 query: trimmed.clone(),
@@ -430,6 +449,7 @@ pub fn spawn_search(
                             .await
                         {
                             mail_meta = Some((page.next_cursor, page.total_count, page.has_more));
+                            mail_unread_ids = page.unread_ids;
                             items.extend(page.hits.into_iter().map(ResultItem::Message));
                         }
                     }
@@ -523,6 +543,7 @@ pub fn spawn_search(
             items,
             elapsed_ms: start.elapsed().as_millis() as u64,
             mail_meta,
+            mail_unread_ids,
         });
     })
 }
@@ -553,7 +574,198 @@ pub fn spawn_load_more_mail(
                 next_cursor: page.next_cursor,
                 total_count: page.total_count,
                 has_more: page.has_more,
+                unread_ids: page.unread_ids,
             });
+        }
+    });
+}
+
+pub fn spawn_mail_archive(tx: mpsc::UnboundedSender<WorkerEvent>, message_id: String) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailArchive {
+            message_id: message_id.clone(),
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailActionDone {
+                message_id,
+                summary,
+                ..
+            }) => {
+                let _ = tx.send(WorkerEvent::MailActionApplied {
+                    message_id,
+                    remove_from_list: true,
+                    is_read: None,
+                    summary,
+                });
+            }
+            Ok(DaemonResponse::Error { message }) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Archive failed: {message}")));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Archive failed: {e}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_mail_set_read(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    message_id: String,
+    is_read: bool,
+) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailSetRead {
+            message_id: message_id.clone(),
+            is_read,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailActionDone {
+                message_id,
+                summary,
+                ..
+            }) => {
+                let _ = tx.send(WorkerEvent::MailActionApplied {
+                    message_id,
+                    remove_from_list: false,
+                    is_read: Some(is_read),
+                    summary,
+                });
+            }
+            Ok(DaemonResponse::Error { message }) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Flag update failed: {message}")));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Flag update failed: {e}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_mail_snooze(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    message_id: String,
+    thread_id: String,
+    snooze_secs: i64,
+    reminder_title: String,
+) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailSnooze {
+            message_id: message_id.clone(),
+            thread_id,
+            snooze_secs,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailActionDone {
+                message_id,
+                summary,
+                ..
+            }) => {
+                // Best-effort native Omarchy desktop reminder for snoozed emails (<= 48h).
+                if snooze_secs > 0 && snooze_secs <= 48 * 3600 {
+                    let mins = (snooze_secs / 60).max(1).to_string();
+                    let label = format!(
+                        "Mail: {}",
+                        reminder_title.chars().take(60).collect::<String>()
+                    );
+                    let _ = std::process::Command::new("omarchy")
+                        .args(["reminder", &mins, &label])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn();
+                }
+                let _ = tx.send(WorkerEvent::MailActionApplied {
+                    message_id,
+                    remove_from_list: snooze_secs > 0,
+                    is_read: None,
+                    summary,
+                });
+            }
+            Ok(DaemonResponse::Error { message }) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Snooze failed: {message}")));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Snooze failed: {e}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_mail_unsubscribe(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    message_id: String,
+    confirm: bool,
+) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailUnsubscribe {
+            message_id: message_id.clone(),
+            confirm,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailUnsubscribeResult {
+                message_id,
+                mode,
+                url,
+                executed,
+                summary,
+                ..
+            }) => {
+                let _ = tx.send(WorkerEvent::MailUnsubscribeInfo {
+                    message_id,
+                    mode,
+                    url,
+                    confirmed: confirm,
+                    executed,
+                    summary,
+                });
+            }
+            Ok(DaemonResponse::Error { message }) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Unsubscribe failed: {message}")));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Unsubscribe failed: {e}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_create_quick_reply_draft(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    connector: String,
+    to: Vec<String>,
+    subject: String,
+    reply_to_message_id: Option<String>,
+) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::CreateDraft {
+            connector,
+            to,
+            cc: Vec::new(),
+            subject,
+            body: String::new(),
+            attachments: Vec::new(),
+            reply_to_message_id,
+        })
+        .await
+        {
+            Ok(DaemonResponse::DraftCreated { draft }) => {
+                let _ = tx.send(WorkerEvent::QuickDraftCreated(draft));
+            }
+            Ok(DaemonResponse::Error { message }) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Draft creation failed: {message}")));
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Draft creation failed: {e}")));
+            }
+            _ => {}
         }
     });
 }

@@ -305,6 +305,27 @@ pub enum DaemonRequest {
     /// Runs a fast zero-body RFC header + IMAP flag enrichment pass across enabled email accounts,
     /// followed by calibrated re-triage.
     MailEnrichHeaders,
+    /// Archives an email locally and immediately writes back via IMAP MOVE/COPY+EXPUNGE (offline fallback).
+    MailArchive {
+        message_id: String,
+    },
+    /// Marks an email read/unread locally and writes `\Seen` back via IMAP UID STORE (offline fallback).
+    MailSetRead {
+        message_id: String,
+        is_read: bool,
+    },
+    /// Snoozes an email thread (`snooze_secs > 0`) or clears snooze (`0`), hiding it from ATTENTION/Reply.
+    MailSnooze {
+        message_id: String,
+        thread_id: String,
+        snooze_secs: i64,
+    },
+    /// Inspects (`confirm = false`) or executes (`confirm = true`) RFC 8058 one-click / browser / mailto unsubscribe.
+    MailUnsubscribe {
+        message_id: String,
+        #[serde(default)]
+        confirm: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -487,6 +508,21 @@ pub enum DaemonResponse {
     MailEnriched {
         enriched_count: usize,
         stats: MailTriageStats,
+    },
+    MailActionDone {
+        action: String,
+        message_id: String,
+        synced_remote: bool,
+        summary: String,
+    },
+    MailUnsubscribeResult {
+        message_id: String,
+        /// `"one_click"` | `"browser"` | `"mailto"` | `"none"`
+        mode: String,
+        url: Option<String>,
+        one_click: bool,
+        executed: bool,
+        summary: String,
     },
     Error {
         message: String,

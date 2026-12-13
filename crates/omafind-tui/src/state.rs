@@ -100,6 +100,8 @@ pub enum LandingJumpAction {
     MailAwaitReply,
     MailReceipts,
     Drafts,
+    QuickCopy(usize),
+    QuickOpen(usize),
 }
 
 pub const CONTACTS_FILTER_TABS: &[&str] = &["All", "People", "Mail", "WA", "Both"];
@@ -862,6 +864,10 @@ pub struct AppState {
     pub mail_preview_opened_at: Option<(String, Instant)>,
     pub mail_preview_dwell_recorded: bool,
     pub confirm_prune_promo: bool,
+    pub mail_unread_ids: std::collections::HashSet<String>,
+    pub confirm_unsub_msg_id: Option<String>,
+    pub mail_snooze_step: Option<(String, u8)>,
+    pub pending_edit_draft: Option<Box<DraftRecord>>,
     pub items: Vec<ResultItem>,
     pub selected: usize,
     pub preview: PreviewContent,
@@ -1033,6 +1039,10 @@ impl AppState {
             mail_preview_opened_at: None,
             mail_preview_dwell_recorded: false,
             confirm_prune_promo: false,
+            mail_unread_ids: std::collections::HashSet::new(),
+            confirm_unsub_msg_id: None,
+            mail_snooze_step: None,
+            pending_edit_draft: None,
             items: Vec::new(),
             selected: 0,
             preview,

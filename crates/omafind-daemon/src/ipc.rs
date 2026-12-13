@@ -8,6 +8,9 @@ use crate::embedder::{embed_query_if_ready, ollama_health, ollama_health_fast};
 use crate::indexer::full_scan_with_options;
 use crate::search::{handle_deidentify_for_web, handle_distill_private, handle_unified_query};
 use crate::state::DaemonState;
+use omafind_connectors::email::actions::{
+    archive_email_imap, execute_one_click_unsubscribe, set_email_seen_imap,
+};
 use omafind_connectors::email::sync::{enrich_email_headers_account, sync_email_account};
 use omafind_core::db::{DraftInput, MessageFilter};
 use omafind_core::ipc::{verify_same_uid, DaemonRequest, DaemonResponse, EmailSyncSummary};
@@ -1330,6 +1333,310 @@ async fn dispatch_request(
                 enriched_count,
                 stats,
             })
+        }
+        DaemonRequest::MailArchive { message_id } => {
+            let st_read = Arc::clone(&state);
+            let mid_read = message_id.clone();
+            let target = tokio::task::spawn_blocking(move || {
+                let db = st_read.db_reader.lock().map_err(|e| e.to_string())?;
+                db.get_email_action_target(&mid_read)
+            })
+            .await
+            .map_err(|e| e.to_string())??
+            .ok_or_else(|| format!("Email `{message_id}` not found in local index."))?;
+
+            let acct_opt = state
+                .config
+                .connectors
+                .resolve_send_account(Some(&target.id), None)
+                .cloned();
+            let mut archive_folder = acct_opt
+                .as_ref()
+                .and_then(|a| {
+                    a.sync_folders
+                        .iter()
+                        .find(|f| omafind_connectors::email::is_archive_folder(f))
+                        .cloned()
+                })
+                .unwrap_or_else(|| "Archive".to_string());
+
+            let mut synced_remote = false;
+            let mut remote_note = String::new();
+            if let Some(acct) = acct_opt {
+                if acct.enabled {
+                    let lock = state.email_sync_lock_for(&acct.account_name);
+                    let _guard = lock.lock().await;
+                    if let Ok(Some(creds)) = state
+                        .vault
+                        .load_email_credentials(&acct.account_name)
+                        .await
+                    {
+                        match archive_email_imap(
+                            &acct,
+                            &creds,
+                            &target.chat_or_folder,
+                            target.imap_uid,
+                            target.imap_uid_validity,
+                            &target.id,
+                        )
+                        .await
+                        {
+                            Ok(dest) => {
+                                archive_folder = dest;
+                                synced_remote = true;
+                                remote_note = format!("synced to {}", acct.account_name);
+                            }
+                            Err(e) => {
+                                remote_note = format!("local only ({e})");
+                            }
+                        }
+                    } else {
+                        remote_note = "local only (no IMAP credentials)".into();
+                    }
+                }
+            }
+
+            let st_w = Arc::clone(&state);
+            let mid_w = message_id.clone();
+            let dest_w = archive_folder.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut db = st_w.db.lock().map_err(|e| e.to_string())?;
+                db.mark_email_archived_local(&mid_w, &dest_w)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.invalidate_mail_digest_cache();
+            state.notify_update("email");
+            let summary = if synced_remote {
+                format!("Archived → {archive_folder} ({remote_note}).")
+            } else if remote_note.is_empty() {
+                format!("Archived locally → {archive_folder}.")
+            } else {
+                format!("Archived → {archive_folder} ({remote_note}).")
+            };
+            Ok(DaemonResponse::MailActionDone {
+                action: "archive".into(),
+                message_id,
+                synced_remote,
+                summary,
+            })
+        }
+        DaemonRequest::MailSetRead {
+            message_id,
+            is_read,
+        } => {
+            let st_read = Arc::clone(&state);
+            let mid_read = message_id.clone();
+            let target = tokio::task::spawn_blocking(move || {
+                let db = st_read.db_reader.lock().map_err(|e| e.to_string())?;
+                db.get_email_action_target(&mid_read)
+            })
+            .await
+            .map_err(|e| e.to_string())??
+            .ok_or_else(|| format!("Email `{message_id}` not found in local index."))?;
+
+            let mut synced_remote = false;
+            let mut remote_note = String::new();
+            if let Some(acct) = state
+                .config
+                .connectors
+                .resolve_send_account(Some(&target.id), None)
+                .cloned()
+            {
+                if acct.enabled {
+                    let lock = state.email_sync_lock_for(&acct.account_name);
+                    let _guard = lock.lock().await;
+                    if let Ok(Some(creds)) = state
+                        .vault
+                        .load_email_credentials(&acct.account_name)
+                        .await
+                    {
+                        match set_email_seen_imap(
+                            &acct,
+                            &creds,
+                            &target.chat_or_folder,
+                            target.imap_uid,
+                            target.imap_uid_validity,
+                            &target.id,
+                            is_read,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                synced_remote = true;
+                                remote_note = format!("synced to {}", acct.account_name);
+                            }
+                            Err(e) => {
+                                remote_note = format!("local only ({e})");
+                            }
+                        }
+                    }
+                }
+            }
+
+            let st_w = Arc::clone(&state);
+            let mid_w = message_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut db = st_w.db.lock().map_err(|e| e.to_string())?;
+                db.set_email_read_local(&mid_w, is_read)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("email");
+            let verb = if is_read { "Marked read" } else { "Marked unread" };
+            let summary = if remote_note.is_empty() {
+                format!("{verb} locally.")
+            } else {
+                format!("{verb} ({remote_note}).")
+            };
+            Ok(DaemonResponse::MailActionDone {
+                action: if is_read { "mark_read" } else { "mark_unread" }.into(),
+                message_id,
+                synced_remote,
+                summary,
+            })
+        }
+        DaemonRequest::MailSnooze {
+            message_id,
+            thread_id,
+            snooze_secs,
+        } => {
+            let until = if snooze_secs > 0 {
+                omafind_core::util::unix_secs().saturating_add(snooze_secs)
+            } else {
+                0
+            };
+            let st_w = Arc::clone(&state);
+            let mid_w = message_id.clone();
+            let tid_w = thread_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut db = st_w.db.lock().map_err(|e| e.to_string())?;
+                db.set_message_snooze(&mid_w, &tid_w, until)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.invalidate_mail_digest_cache();
+            state.notify_update("email");
+            let summary = if until == 0 {
+                "Cleared snooze on thread.".into()
+            } else {
+                format!(
+                    "Snoozed thread until {} (hidden from ATTENTION & Reply).",
+                    omafind_core::util::format_unix_local(until)
+                )
+            };
+            Ok(DaemonResponse::MailActionDone {
+                action: "snooze".into(),
+                message_id,
+                synced_remote: false,
+                summary,
+            })
+        }
+        DaemonRequest::MailUnsubscribe {
+            message_id,
+            confirm,
+        } => {
+            let st_read = Arc::clone(&state);
+            let mid_read = message_id.clone();
+            let target = tokio::task::spawn_blocking(move || {
+                let db = st_read.db_reader.lock().map_err(|e| e.to_string())?;
+                db.get_email_action_target(&mid_read)
+            })
+            .await
+            .map_err(|e| e.to_string())??
+            .ok_or_else(|| format!("Email `{message_id}` not found in local index."))?;
+
+            let meta = omafind_core::db::EmailEnvelopeMeta::from_json(&target.envelope_json);
+            let Some(url) = meta.unsubscribe_url.filter(|u| !u.trim().is_empty()) else {
+                return Ok(DaemonResponse::MailUnsubscribeResult {
+                    message_id,
+                    mode: "none".into(),
+                    url: None,
+                    one_click: false,
+                    executed: false,
+                    summary: "No List-Unsubscribe header found on this email (use Alt+M to mute sender).".into(),
+                });
+            };
+            let low = url.to_ascii_lowercase();
+            let mode = if meta.one_click_unsub && low.starts_with("https://") {
+                "one_click"
+            } else if low.starts_with("https://") || low.starts_with("http://") {
+                "browser"
+            } else if low.starts_with("mailto:") {
+                "mailto"
+            } else {
+                "none"
+            };
+
+            if !confirm {
+                let desc = match mode {
+                    "one_click" => "RFC 8058 one-click POST",
+                    "browser" => "open unsubscribe page in browser",
+                    "mailto" => "create unsubscribe mailto draft",
+                    _ => "unsupported scheme",
+                };
+                return Ok(DaemonResponse::MailUnsubscribeResult {
+                    message_id,
+                    mode: mode.into(),
+                    url: Some(url),
+                    one_click: mode == "one_click",
+                    executed: false,
+                    summary: format!(
+                        "Confirm unsubscribe from {} ({desc})? Press Alt+U again.",
+                        target.sender
+                    ),
+                });
+            }
+
+            if mode == "one_click" {
+                match execute_one_click_unsubscribe(&url).await {
+                    Ok(status) => {
+                        let st_w = Arc::clone(&state);
+                        let sender_w = target.sender.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut db) = st_w.db.lock() {
+                                let _ = db.record_mail_feedback(
+                                    &sender_w,
+                                    false,
+                                    10.0,
+                                    Some("promo"),
+                                    "one_click_unsubscribe",
+                                );
+                            }
+                        })
+                        .await;
+                        state.invalidate_mail_digest_cache();
+                        state.notify_update("email");
+                        Ok(DaemonResponse::MailUnsubscribeResult {
+                            message_id,
+                            mode: "one_click".into(),
+                            url: Some(url),
+                            one_click: true,
+                            executed: true,
+                            summary: format!(
+                                "Unsubscribed via RFC 8058 one-click POST (HTTP {status}) & muted sender."
+                            ),
+                        })
+                    }
+                    Err(e) => Ok(DaemonResponse::MailUnsubscribeResult {
+                        message_id,
+                        mode: "browser".into(),
+                        url: Some(url),
+                        one_click: false,
+                        executed: false,
+                        summary: format!("One-click POST failed ({e}); opening in browser."),
+                    }),
+                }
+            } else {
+                Ok(DaemonResponse::MailUnsubscribeResult {
+                    message_id,
+                    mode: mode.into(),
+                    url: Some(url),
+                    one_click: false,
+                    executed: false,
+                    summary: format!("Ready to unsubscribe ({mode})."),
+                })
+            }
         }
     }
 }

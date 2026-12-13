@@ -1220,6 +1220,8 @@ impl IndexDb {
                 "SELECT id, thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category, attachments_json, envelope_json, embedding
                  FROM messages
                  WHERE connector = 'email'
+                   AND archived = 0
+                   AND (snoozed_until = 0 OR snoozed_until <= ?2)
                    AND sent_at >= ?1
                    AND (mail_category = 'personal' OR mail_category = '')
                  ORDER BY sent_at DESC, rowid DESC
@@ -1227,7 +1229,7 @@ impl IndexDb {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![cutoff], |r| {
+            .query_map(params![cutoff, now], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

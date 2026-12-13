@@ -184,6 +184,26 @@ where
                 break;
             }
         }
+        if let Some(draft) = app.pending_edit_draft.take() {
+            guard.leave();
+            let res = edit_cb(EditorTarget::Draft(draft)).await;
+            guard.reenter()?;
+            match res {
+                Ok(EditorOutcome::Draft(updated)) => {
+                    app.status_banner = Some(format!(
+                        "Saved draft {} — open /drafts (Ctrl+S to send).",
+                        updated.draft_id
+                    ));
+                    spawn_status_refresh(tx.clone());
+                }
+                Ok(EditorOutcome::File { .. }) => {}
+                Err(err) => {
+                    app.status_banner = Some(format!("Edit error: {err}"));
+                }
+            }
+            needs_redraw = true;
+        }
+
         if let Some(deadline) = focus_refresh_coalesce {
             if Instant::now() >= deadline {
                 focus_refresh_coalesce = None;
@@ -680,11 +700,13 @@ fn apply_worker_event(
             items,
             elapsed_ms,
             mail_meta,
+            mail_unread_ids,
         } => {
             if gen == app.search_gen {
                 app.search_in_flight = false;
                 app.mail_loading_more = false;
                 app.last_search_ms = Some(elapsed_ms);
+                app.mail_unread_ids = mail_unread_ids.into_iter().collect();
                 if let Some((cursor, total, has_more)) = mail_meta {
                     app.mail_next_cursor = cursor;
                     app.mail_total_count = total;
@@ -715,14 +737,119 @@ fn apply_worker_event(
             next_cursor,
             total_count,
             has_more,
+            unread_ids,
         } => {
             if gen == app.search_gen {
                 app.mail_loading_more = false;
                 app.mail_next_cursor = next_cursor;
                 app.mail_total_count = total_count;
                 app.mail_has_more = has_more;
+                app.mail_unread_ids.extend(unread_ids);
                 app.append_mail_page_hits(hits);
             }
+        }
+        WorkerEvent::MailActionApplied {
+            message_id,
+            remove_from_list,
+            is_read,
+            summary,
+        } => {
+            app.status_banner = Some(summary);
+            if let Some(read) = is_read {
+                if read {
+                    app.mail_unread_ids.remove(&message_id);
+                } else {
+                    app.mail_unread_ids.insert(message_id.clone());
+                }
+            }
+            if remove_from_list
+                && app.mode == UiMode::Search
+                && app.scope == state::ScopeTab::Mail
+                && app.mail_filter != state::MailFilterTab::All
+            {
+                app.items.retain(|it| {
+                    !matches!(it, state::ResultItem::Message(m) if m.id == message_id)
+                });
+                if app.selected >= app.items.len() {
+                    app.selected = app.items.len().saturating_sub(1);
+                }
+                app.preview_key = None;
+                input::maybe_load_selected_preview(app, tx);
+            }
+            spawn_status_refresh(tx.clone());
+        }
+        WorkerEvent::MailUnsubscribeInfo {
+            message_id,
+            mode,
+            url,
+            confirmed,
+            executed,
+            summary,
+        } => {
+            if executed {
+                app.confirm_unsub_msg_id = None;
+                app.status_banner = Some(summary);
+                if app.mode == UiMode::Search && app.scope == state::ScopeTab::Mail {
+                    input::trigger_search(app, tx);
+                }
+                spawn_status_refresh(tx.clone());
+            } else if !confirmed {
+                if mode == "none" {
+                    app.confirm_unsub_msg_id = None;
+                } else {
+                    app.confirm_unsub_msg_id = Some(message_id);
+                }
+                app.status_banner = Some(summary);
+            } else {
+                app.confirm_unsub_msg_id = None;
+                if mode == "browser" {
+                    if let Some(ref u) = url {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(u)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        app.status_banner = Some(format!(
+                            "Opened unsubscribe page: {}",
+                            crate::link_preview::clean_display_url(u)
+                        ));
+                    } else {
+                        app.status_banner = Some(summary);
+                    }
+                } else if mode == "mailto" {
+                    if let Some(ref raw) = url {
+                        let stripped = raw.trim().strip_prefix("mailto:").unwrap_or(raw);
+                        let (addr, query_part) =
+                            stripped.split_once('?').unwrap_or((stripped, ""));
+                        let subj = query_part
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("subject="))
+                            .unwrap_or("Unsubscribe")
+                            .replace("%20", " ");
+                        if !addr.trim().is_empty() {
+                            worker::spawn_create_quick_reply_draft(
+                                tx.clone(),
+                                "email".into(),
+                                vec![addr.trim().to_string()],
+                                subj,
+                                Some(message_id),
+                            );
+                            app.status_banner =
+                                Some(format!("Creating unsubscribe draft to {}…", addr.trim()));
+                        } else {
+                            app.status_banner = Some(summary);
+                        }
+                    } else {
+                        app.status_banner = Some(summary);
+                    }
+                } else {
+                    app.status_banner = Some(summary);
+                }
+            }
+        }
+        WorkerEvent::QuickDraftCreated(draft) => {
+            app.pending_edit_draft = Some(Box::new(draft));
         }
         WorkerEvent::MailFeedbackDone {
             message,

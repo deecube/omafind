@@ -28,5 +28,5 @@
                                                  │
 
 
-   Enter open   ↑↓ nav   Tab scope   ←→/Ctrl+B tab   Alt+A acct   Alt+C move   Alt+Q quotes   Esc back    Alt+H hints
+   Enter open   ↑↓ nav   Tab scope   Alt+E arch   Alt+K read   Alt+S snooze   Alt+R/N reply   Esc back    Alt+H hints
 

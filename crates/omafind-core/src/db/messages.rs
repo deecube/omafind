@@ -202,8 +202,8 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json, is_read)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                      ON CONFLICT(id) DO UPDATE SET
                         chat_or_folder = CASE
                             WHEN excluded.archived = 1 AND messages.archived = 0 THEN messages.chat_or_folder
@@ -226,6 +226,10 @@ impl IndexDb {
                         envelope_json = CASE
                             WHEN excluded.envelope_json != '{}' THEN excluded.envelope_json
                             ELSE messages.envelope_json
+                        END,
+                        is_read = CASE
+                            WHEN excluded.envelope_json != '{}' THEN excluded.is_read
+                            ELSE messages.is_read
                         END,
                         embedding = CASE
                             WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
@@ -271,6 +275,7 @@ impl IndexDb {
                 } else {
                     (String::new(), String::new())
                 };
+                let is_read_flag: i64 = env_opt.map(|e| if e.imap_seen { 1 } else { 0 }).unwrap_or(1);
                 stmt.execute(params![
                     &m.id,
                     &m.connector,
@@ -287,6 +292,7 @@ impl IndexDb {
                     &mail_cat,
                     &cat_reason,
                     &env_json,
+                    is_read_flag,
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
@@ -337,6 +343,44 @@ impl IndexDb {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
+    }
+
+    /// Stamps IMAP `(uid, uid_validity, is_read)` metadata onto synced email rows so subsequent
+    /// archive / mark-read write-back avoids `UID SEARCH` round-trips whenever UIDVALIDITY matches.
+    pub fn update_email_imap_uids(
+        &mut self,
+        rows: &[(String, u32, u32, bool)],
+    ) -> Result<usize, String> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE messages SET imap_uid = ?1, imap_uid_validity = ?2, is_read = ?3 WHERE id = ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            for (id, uid, uid_validity, seen) in rows {
+                if *uid == 0 {
+                    continue;
+                }
+                updated += stmt
+                    .execute(params![
+                        *uid as i64,
+                        *uid_validity as i64,
+                        if *seen { 1_i64 } else { 0_i64 },
+                        id
+                    ])
+                    .unwrap_or(0);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     /// Updates `envelope_json` on existing email rows during a fast zero-body RFC header sweep.

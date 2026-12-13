@@ -15,6 +15,7 @@ pub mod paths;
 pub mod planner;
 pub mod policy;
 pub mod protocols;
+pub mod quick_extract;
 pub mod reader;
 pub mod redact;
 pub mod sources;

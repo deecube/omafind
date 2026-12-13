@@ -368,6 +368,43 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed migrating messages.envelope_json column: {e}"))?;
     }
 
+    if !table_has_column(conn, "messages", "imap_uid")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN imap_uid INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.imap_uid column: {e}"))?;
+    }
+
+    if !table_has_column(conn, "messages", "imap_uid_validity")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN imap_uid_validity INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.imap_uid_validity column: {e}"))?;
+    }
+
+    if !table_has_column(conn, "messages", "is_read")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN is_read INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.is_read column: {e}"))?;
+        // Backfill unread state from already-parsed IMAP `\Seen` flags in `envelope_json`.
+        let _ = conn.execute(
+            "UPDATE messages SET is_read = 0 WHERE connector = 'email' AND envelope_json LIKE '%\"imap_seen\":false%'",
+            [],
+        );
+    }
+
+    if !table_has_column(conn, "messages", "snoozed_until")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN snoozed_until INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.snoozed_until column: {e}"))?;
+    }
+
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_documents_mtime ON documents(mtime_ns DESC);
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);

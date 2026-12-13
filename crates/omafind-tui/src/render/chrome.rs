@@ -773,20 +773,25 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 };
                 let mut v = vec![("Enter", open_lbl), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
-                    v.push(("←→/Ctrl+B", "tab"));
-                    if app.configured_mail_accounts.len() > 1 {
-                        v.push(("Alt+A", "acct"));
-                    }
                     if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email")
                     {
+                        v.push(("Alt+E", "arch"));
+                        v.push(("Alt+K", "read"));
+                        v.push(("Alt+S", "snooze"));
+                        v.push(("Alt+R/N", "reply"));
                         v.push(("Alt+C", "move"));
+                        v.push(("Alt+U", "unsub"));
                         v.push(("Alt+Q", "quotes"));
                         v.push(("Alt+O", "link"));
-                        v.push(("Alt+R", "reply"));
                         v.push(("Ctrl+Z", "undo"));
                     } else if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "whatsapp")
                     {
+                        v.push(("Alt+R/N", "reply"));
                         v.push(("Alt+M/V", "mute/vip"));
+                    }
+                    v.push(("←→", "tab"));
+                    if app.configured_mail_accounts.len() > 1 {
+                        v.push(("Alt+A", "acct"));
                     }
                     if app.mail_filter == MailFilterTab::Promo {
                         v.push(("Ctrl+X", "prune >90d"));
@@ -794,6 +799,7 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 } else if app.scope == ScopeTab::WhatsApp
                     && matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "whatsapp")
                 {
+                    v.push(("Alt+R/N", "reply"));
                     v.push(("Alt+M/V", "mute/vip"));
                 }
                 v.push(("Ctrl+Y", "copy"));
@@ -820,6 +826,7 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ],
             UiMode::Contacts => vec![
                 ("Enter", "messages"),
+                ("Alt+R", "reply"),
                 ("↑↓", "select"),
                 ("Tab", "filter"),
                 ("Ctrl+Y", "copy"),
@@ -851,6 +858,17 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Span::raw("   "),
                 Span::styled(
                     "Press Ctrl+X again to delete local >90d promo emails (IMAP untouched), or Esc to cancel.",
+                    Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(confirm), area);
+            return;
+        }
+        if app.mode == UiMode::Search && app.confirm_unsub_msg_id.is_some() {
+            let confirm = Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    "Press Alt+U again to unsubscribe from this sender, or Esc to cancel.",
                     Style::default().fg(t.red).add_modifier(Modifier::BOLD),
                 ),
             ]);

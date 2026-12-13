@@ -6,10 +6,11 @@ use crate::state::{
     MailFilterTab, PreviewContent, ResultItem, ScopeTab, TextSelection, UiMode,
 };
 use crate::worker::{
-    spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
-    spawn_load_contact_messages, spawn_load_contacts, spawn_load_more_mail,
-    spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback,
-    spawn_mail_implicit_signal, spawn_mail_move_category, spawn_mail_undo, spawn_preview,
+    spawn_ai_turn, spawn_audit_watcher, spawn_create_quick_reply_draft, spawn_delete_chat_thread,
+    spawn_load_chat_history, spawn_load_contact_messages, spawn_load_contacts,
+    spawn_load_more_mail, spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_archive,
+    spawn_mail_digest, spawn_mail_feedback, spawn_mail_implicit_signal, spawn_mail_move_category,
+    spawn_mail_set_read, spawn_mail_snooze, spawn_mail_undo, spawn_mail_unsubscribe, spawn_preview,
     spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft,
     spawn_roots_command, spawn_screen_capture, spawn_search, WorkerEvent,
 };
@@ -158,6 +159,42 @@ pub fn handle_mouse_event(
                                         }
                                         LandingJumpAction::Drafts => {
                                             open_search_scope(app, ScopeTab::Drafts, String::new(), tx);
+                                        }
+                                        LandingJumpAction::QuickCopy(idx) => {
+                                            if let Some(qa) = app
+                                                .status
+                                                .attention_digest
+                                                .as_ref()
+                                                .and_then(|d| d.quick_actions.get(idx))
+                                                .cloned()
+                                            {
+                                                copy_text_with_banner(
+                                                    app,
+                                                    &qa.value,
+                                                    &format!("{} {}", qa.kind.badge(), qa.value),
+                                                );
+                                            }
+                                        }
+                                        LandingJumpAction::QuickOpen(idx) => {
+                                            if let Some(qa) = app
+                                                .status
+                                                .attention_digest
+                                                .as_ref()
+                                                .and_then(|d| d.quick_actions.get(idx))
+                                                .cloned()
+                                            {
+                                                let _ = std::process::Command::new("xdg-open")
+                                                    .arg(&qa.value)
+                                                    .stdin(std::process::Stdio::null())
+                                                    .stdout(std::process::Stdio::null())
+                                                    .stderr(std::process::Stdio::null())
+                                                    .spawn();
+                                                app.status_banner = Some(format!(
+                                                    "Opened {}: {}",
+                                                    qa.kind.badge(),
+                                                    qa.label
+                                                ));
+                                            }
                                         }
                                     }
                                     return;
@@ -588,6 +625,10 @@ fn handle_chat_key(
         (KeyCode::Esc, _) => {
             if app.confirm_prune_promo {
                 app.confirm_prune_promo = false;
+                return AppAction::None;
+            }
+            if app.confirm_unsub_msg_id.is_some() {
+                app.confirm_unsub_msg_id = None;
                 return AppAction::None;
             }
             if app.confirm_send_draft_id.is_some() {
@@ -1041,6 +1082,10 @@ fn handle_search_key(
                 app.confirm_prune_promo = false;
                 return AppAction::None;
             }
+            if app.confirm_unsub_msg_id.is_some() {
+                app.confirm_unsub_msg_id = None;
+                return AppAction::None;
+            }
             if app.confirm_send_draft_id.is_some() {
                 app.confirm_send_draft_id = None;
                 return AppAction::None;
@@ -1127,7 +1172,128 @@ fn handle_search_key(
             }
             AppAction::None
         }
-        (KeyCode::Char('r'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+        (KeyCode::Char('e'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    app.confirm_unsub_msg_id = None;
+                    app.status_banner = Some("Archiving email…".into());
+                    spawn_mail_archive(tx.clone(), msg.id);
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('k'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    let currently_unread = app.mail_unread_ids.contains(&msg.id);
+                    let target_read = currently_unread;
+                    if target_read {
+                        app.mail_unread_ids.remove(&msg.id);
+                    } else {
+                        app.mail_unread_ids.insert(msg.id.clone());
+                    }
+                    app.status_banner = Some(if target_read {
+                        "Marking read…".into()
+                    } else {
+                        "Marking unread…".into()
+                    });
+                    spawn_mail_set_read(tx.clone(), msg.id, target_read);
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('s'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    // Cycle quick snooze presets: 2h -> 24h -> 7d -> clear
+                    let next_step = match app.mail_snooze_step {
+                        Some((ref id, step)) if id == &msg.id => (step + 1) % 4,
+                        _ => 0,
+                    };
+                    app.mail_snooze_step = Some((msg.id.clone(), next_step));
+                    let (secs, lbl) = match next_step {
+                        0 => (2 * 3600, "2h"),
+                        1 => (24 * 3600, "24h"),
+                        2 => (7 * 86_400, "7d"),
+                        _ => (0, "cleared"),
+                    };
+                    let title = if msg.subject.trim().is_empty() {
+                        msg.sender.clone()
+                    } else {
+                        msg.subject.clone()
+                    };
+                    app.status_banner = Some(format!("Snooze ({lbl})…"));
+                    spawn_mail_snooze(tx.clone(), msg.id, msg.thread_id, secs, title);
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('u'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    let confirmed = app.confirm_unsub_msg_id.as_deref() == Some(msg.id.as_str());
+                    app.status_banner = Some(if confirmed {
+                        "Executing unsubscribe…".into()
+                    } else {
+                        "Checking List-Unsubscribe header…".into()
+                    });
+                    spawn_mail_unsubscribe(tx.clone(), msg.id, confirmed);
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('n'), KeyModifiers::ALT)
+            if matches!(app.scope, ScopeTab::Mail | ScopeTab::WhatsApp) =>
+        {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    let to_addr = msg
+                        .sender
+                        .find('<')
+                        .and_then(|s| msg.sender[s + 1..].split('>').next())
+                        .map(str::trim)
+                        .filter(|s| s.contains('@'))
+                        .unwrap_or(msg.sender.trim())
+                        .to_string();
+                    let subj = if msg.subject.trim().to_ascii_lowercase().starts_with("re:") {
+                        msg.subject.trim().to_string()
+                    } else if msg.subject.trim().is_empty() {
+                        "Re:".to_string()
+                    } else {
+                        format!("Re: {}", msg.subject.trim())
+                    };
+                    app.status_banner = Some(format!("Opening reply draft to {to_addr}…"));
+                    spawn_create_quick_reply_draft(
+                        tx.clone(),
+                        "email".into(),
+                        vec![to_addr],
+                        subj,
+                        Some(msg.id),
+                    );
+                } else if msg.connector == "whatsapp" {
+                    let jid = msg
+                        .thread_id
+                        .strip_prefix("wa:")
+                        .unwrap_or(&msg.thread_id)
+                        .to_string();
+                    app.status_banner = Some(format!(
+                        "Opening WhatsApp draft to {}…",
+                        msg.chat_or_folder
+                    ));
+                    spawn_create_quick_reply_draft(
+                        tx.clone(),
+                        "whatsapp".into(),
+                        vec![jid],
+                        msg.chat_or_folder,
+                        Some(msg.id),
+                    );
+                }
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('r'), KeyModifiers::ALT)
+            if matches!(app.scope, ScopeTab::Mail | ScopeTab::WhatsApp) =>
+        {
             if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
                 if msg.connector == "email" {
                     app.mail_preview_dwell_recorded = true;
@@ -1141,6 +1307,18 @@ fn handle_search_key(
                     let prompt = format!(
                         "Draft a concise reply to {} regarding \"{}\"",
                         msg.sender, subj
+                    );
+                    app.mode = UiMode::Chat;
+                    app.record_input_history(&prompt);
+                    trigger_ai(app, prompt, false, tx);
+                } else if msg.connector == "whatsapp" {
+                    let chat_lbl = if msg.chat_or_folder.trim().is_empty() {
+                        msg.sender.clone()
+                    } else {
+                        msg.chat_or_folder.clone()
+                    };
+                    let prompt = format!(
+                        "Draft a concise WhatsApp reply to \"{chat_lbl}\" responding to the latest message."
                     );
                     app.mode = UiMode::Chat;
                     app.record_input_history(&prompt);
@@ -1220,6 +1398,7 @@ fn handle_search_key(
             AppAction::None
         }
         (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
+            app.confirm_unsub_msg_id = None;
             app.move_selection(1);
             record_selected_mail_opened(app);
             maybe_prefetch_more_mail(app, tx);
@@ -1227,6 +1406,7 @@ fn handle_search_key(
             AppAction::None
         }
         (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
+            app.confirm_unsub_msg_id = None;
             app.move_selection(-1);
             record_selected_mail_opened(app);
             maybe_load_selected_preview_debounced(app, tx);

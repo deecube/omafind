@@ -394,7 +394,9 @@ fn draw_results_list(
         let cards: Vec<NavCard> = app
             .items
             .iter()
-            .map(|item| build_detailed_result_card(item, &t, app.show_inline_hints))
+            .map(|item| {
+                build_detailed_result_card(item, &t, app.show_inline_hints, &app.mail_unread_ids)
+            })
             .collect();
         draw_nav_card_list(frame, list_area, &cards, sel_idx, &t, bg);
     }
@@ -494,6 +496,7 @@ fn build_detailed_result_card(
     item: &ResultItem,
     t: &ThemePalette,
     show_hints: bool,
+    unread_ids: &std::collections::HashSet<String>,
 ) -> NavCard {
     match item {
         ResultItem::AskAi { query } => NavCard {
@@ -639,8 +642,13 @@ fn build_detailed_result_card(
                 }
                 sub.push((excerpt, t.fg_dim));
             }
+            let status_glyph = if msg.connector == "email" && unread_ids.contains(&msg.id) {
+                Some(("●", t.accent))
+            } else {
+                None
+            };
             NavCard {
-                status_glyph: None,
+                status_glyph,
                 tag,
                 title: clean_title,
                 right_meta: format_compact_date(msg.sent_at, false),

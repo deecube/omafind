@@ -404,7 +404,11 @@ async fn fetch_uid_batch_size_aware(
     Ok((parsed_all, min_uid, max_uid))
 }
 
-fn persist_parsed_batch(db: &Mutex<IndexDb>, batch: &[ParsedEmail]) -> Result<usize, String> {
+fn persist_parsed_batch(
+    db: &Mutex<IndexDb>,
+    batch: &[ParsedEmail],
+    uid_validity: u32,
+) -> Result<usize, String> {
     if batch.is_empty() {
         return Ok(0);
     }
@@ -413,8 +417,17 @@ fn persist_parsed_batch(db: &Mutex<IndexDb>, batch: &[ParsedEmail]) -> Result<us
         .iter()
         .map(|p| (p.input.id.clone(), p.envelope.clone()))
         .collect();
+    let uid_rows: Vec<(String, u32, u32, bool)> = batch
+        .iter()
+        .filter(|p| p.imap_uid > 0)
+        .map(|p| (p.input.id.clone(), p.imap_uid, uid_validity, p.envelope.imap_seen))
+        .collect();
     let mut db_guard = db.lock().map_err(|e| e.to_string())?;
-    db_guard.upsert_messages_with_envelopes(&inputs, &envelopes)
+    let count = db_guard.upsert_messages_with_envelopes(&inputs, &envelopes)?;
+    if uid_validity > 0 && !uid_rows.is_empty() {
+        let _ = db_guard.update_email_imap_uids(&uid_rows);
+    }
+    Ok(count)
 }
 
 pub(crate) async fn sync_email_session(
@@ -552,7 +565,7 @@ pub(crate) async fn sync_email_session_with_options(
             if chunk_min < lowest_fetched {
                 lowest_fetched = chunk_min;
             }
-            total_upserted += persist_parsed_batch(db, &batch)?;
+            total_upserted += persist_parsed_batch(db, &batch, uid_validity)?;
             let db_guard = db.lock().map_err(|e| e.to_string())?;
             if max_uid_seen > 0 {
                 db_guard.set_sync_state(&folder_key, uid_validity, max_uid_seen)?;
@@ -586,7 +599,7 @@ pub(crate) async fn sync_email_session_with_options(
                 for chunk in slice.chunks(META_BATCH_SIZE).rev() {
                     let (batch, chunk_min, _) =
                         fetch_uid_batch_size_aware(session, folder, chunk, cfg).await?;
-                    total_upserted += persist_parsed_batch(db, &batch)?;
+                    total_upserted += persist_parsed_batch(db, &batch, uid_validity)?;
                     backfill_budget = backfill_budget.saturating_sub(chunk.len());
                     if chunk_min < lowest_fetched {
                         lowest_fetched = chunk_min;
@@ -757,7 +770,7 @@ pub(crate) async fn enrich_email_headers_session(
             if let Ok((parsed, _, _)) =
                 fetch_uid_batch_size_aware(session, folder, rchunk, cfg).await
             {
-                if let Ok(n) = persist_parsed_batch(db, &parsed) {
+                if let Ok(n) = persist_parsed_batch(db, &parsed, 0) {
                     total_enriched += n;
                 }
             }
@@ -887,7 +900,7 @@ pub async fn refetch_truncated_html_emails_account(
             if let Ok((parsed, _, _)) =
                 fetch_uid_batch_size_aware(&mut session, folder, rchunk, cfg).await
             {
-                if let Ok(n) = persist_parsed_batch(db, &parsed) {
+                if let Ok(n) = persist_parsed_batch(db, &parsed, 0) {
                     total_repaired += n;
                 }
             }

@@ -22,6 +22,7 @@ pub(crate) struct ImapFlags {
 pub(crate) struct ParsedEmail {
     pub input: MessageInput,
     pub envelope: EmailEnvelopeMeta,
+    pub imap_uid: u32,
 }
 
 /// Converts Unix timestamp into IMAP SEARCH date (`02-Nov-2026`) cleanly in pure Rust.
@@ -455,6 +456,7 @@ pub(crate) fn parse_raw_email_with_flags(
     let canonical_id = canonical_email_id(&parsed, account_name, folder, uid);
 
     Some(ParsedEmail {
+        imap_uid: uid,
         input: MessageInput {
             id: canonical_id,
             connector: "email".into(),

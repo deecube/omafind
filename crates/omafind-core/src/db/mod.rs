@@ -32,8 +32,9 @@ pub use envelope::{
 };
 pub use mail_triage::{
     classify_email_message, normalize_affinity_key, normalize_email_subject_core,
-    MailAffinityRecord, MailAwaitReplyItem, MailCategory, MailCursor, MailDigest, MailPageResult,
-    MailPruneResult, MailSenderStat, MailTriageStats, DIGEST_SOURCE_CAP,
+    EmailActionTarget, MailAffinityRecord, MailAwaitReplyItem, MailCategory, MailCursor,
+    MailDigest, MailPageResult, MailPruneResult, MailSenderStat, MailTriageStats,
+    DIGEST_SOURCE_CAP,
 };
 pub use preference_model::{
     classify_email_calibrated, extract_email_features, ClassificationOutcome,

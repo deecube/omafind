@@ -195,7 +195,51 @@ pub(super) fn build_welcome_lines(
         }
     }
 
-    // 2. Attention Now (high-signal digest highlights: pending replies, recent receipts, drafts).
+    // 2. Quick Actions (silent when empty: fresh OTPs, meeting join links, active tracking URLs).
+    if let Some(ref dig) = app.status.attention_digest {
+        if !dig.quick_actions.is_empty() {
+            out.push(Line::raw(""));
+            out.push(Line::raw(""));
+            let mut qa_hdr = vec![Span::styled(
+                "QUICK",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if app.show_inline_hints {
+                let hdr_right = "click OTP to copy · link to open";
+                let hdr_gap = usable_w.saturating_sub(5 + hdr_right.chars().count()).max(2);
+                qa_hdr.push(Span::raw(" ".repeat(hdr_gap)));
+                qa_hdr.push(Span::styled(hdr_right, Style::default().fg(t.border_muted)));
+            }
+            out.push(Line::from(qa_hdr));
+            for (idx, qa) in dig.quick_actions.iter().take(3).enumerate() {
+                let is_otp = qa.kind == omafind_core::quick_extract::QuickActionKind::Otp;
+                let action = if is_otp {
+                    LandingJumpAction::QuickCopy(idx)
+                } else {
+                    LandingJumpAction::QuickOpen(idx)
+                };
+                hits.push((out.len(), action));
+                let badge = format!("{:<5}  ", qa.kind.badge());
+                let badge_col = if is_otp { t.accent } else { t.cyan };
+                out.push(Line::from(vec![
+                    Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(badge_col)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        truncate_line(&qa.label, usable_w.saturating_sub(7)),
+                        Style::default().fg(if is_otp { t.fg_bright } else { t.fg }),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    // 3. Attention Now (high-signal digest highlights: pending replies, recent receipts, drafts).
     if let Some(ref dig) = app.status.attention_digest {
         let pending_drafts = app
             .status

@@ -7,7 +7,7 @@ use super::query::{escape_like, trim_snippet};
 use super::{IndexDb, MessageHit};
 use crate::redact::redact_secrets;
 use crate::util::{format_unix_local, unix_secs};
-use rusqlite::{params, params_from_iter, types::Value, Connection};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -451,6 +451,26 @@ pub struct MailPageResult {
     pub next_cursor: Option<MailCursor>,
     pub total_count: usize,
     pub has_more: bool,
+    /// Message IDs within `hits` that currently have `is_read == 0` (unread).
+    #[serde(default)]
+    pub unread_ids: Vec<String>,
+}
+
+/// Metadata required by the daemon to perform IMAP write-back (archive / mark-read) or
+/// RFC 8058 unsubscribe / snooze on a specific synced email.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailActionTarget {
+    pub id: String,
+    pub thread_id: String,
+    pub chat_or_folder: String,
+    pub sender: String,
+    pub subject: String,
+    pub imap_uid: u32,
+    pub imap_uid_validity: u32,
+    pub is_read: bool,
+    pub archived: bool,
+    pub snoozed_until: i64,
+    pub envelope_json: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -531,6 +551,8 @@ pub struct MailDigest {
     pub recent_receipts: Vec<MessageHit>,
     pub recent_personal: Vec<MessageHit>,
     pub notable_newsletters: Vec<MessageHit>,
+    #[serde(default)]
+    pub quick_actions: Vec<crate::quick_extract::QuickActionItem>,
 }
 
 impl MailDigest {
@@ -629,6 +651,19 @@ impl MailDigest {
             ),
             String::new(),
         ];
+
+        if !self.quick_actions.is_empty() {
+            lines.push(format!("#### Quick Actions ({})", self.quick_actions.len()));
+            for qa in &self.quick_actions {
+                lines.push(format!(
+                    "• **[{}]** {} — `{}`",
+                    qa.kind.badge(),
+                    qa.label,
+                    qa.value
+                ));
+            }
+            lines.push(String::new());
+        }
 
         lines.push(format!(
             "#### Needs Your Reply — Email & WhatsApp ({})",
@@ -1846,6 +1881,13 @@ impl IndexDb {
                 base_where.push_str(" AND m.mail_category = ?");
                 base_bind.push(Value::Text(c.clone()));
             }
+            // Active triage tabs exclude archived and actively snoozed emails; `All` and
+            // keyword search keep full history searchable.
+            if q.is_empty() {
+                let now = unix_secs();
+                base_where.push_str(" AND m.archived = 0 AND (m.snoozed_until = 0 OR m.snoozed_until <= ?)");
+                base_bind.push(Value::Integer(now));
+            }
         }
         if let Some(ref a) = acct {
             base_where.push_str(" AND m.id LIKE ? ESCAPE '\\'");
@@ -1887,7 +1929,7 @@ impl IndexDb {
         let sql = format!(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
-                    m.mail_category, m.rowid
+                    m.mail_category, m.rowid, m.is_read
              {from_clause}
              {page_where}
              {order_sql}
@@ -1899,12 +1941,14 @@ impl IndexDb {
         let mut rows = stmt.query(params_from_iter(page_bind)).map_err(|e| e.to_string())?;
         let mut seen_threads = HashSet::with_capacity(page_size * 2);
         let mut hits = Vec::with_capacity(page_size);
+        let mut unread_ids = Vec::new();
         let mut last_cursor: Option<MailCursor> = None;
         let mut has_more = false;
 
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let sent_at: i64 = r.get(6).map_err(|e| e.to_string())?;
             let rowid: i64 = r.get(12).map_err(|e| e.to_string())?;
+            let is_read: i64 = r.get(13).unwrap_or(1);
             let thread_id: String = r.get(3).map_err(|e| e.to_string())?;
             if !seen_threads.insert(thread_id.clone()) {
                 continue;
@@ -1913,13 +1957,17 @@ impl IndexDb {
                 has_more = true;
                 break;
             }
+            let id: String = r.get(0).map_err(|e| e.to_string())?;
+            if is_read == 0 {
+                unread_ids.push(id.clone());
+            }
             let body: String = r.get(8).map_err(|e| e.to_string())?;
             let att_raw: String = r.get(9).map_err(|e| e.to_string())?;
             let mail_cat: String = r.get(11).map_err(|e| e.to_string())?;
             let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
             last_cursor = Some(MailCursor { sent_at, rowid });
             hits.push(MessageHit {
-                id: r.get(0).map_err(|e| e.to_string())?,
+                id,
                 connector: r.get(1).map_err(|e| e.to_string())?,
                 chat_or_folder: r.get(2).map_err(|e| e.to_string())?,
                 thread_id,
@@ -1949,7 +1997,103 @@ impl IndexDb {
             next_cursor: if has_more { last_cursor } else { None },
             total_count,
             has_more,
+            unread_ids,
         })
+    }
+
+    pub fn get_email_action_target(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<EmailActionTarget>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, thread_id, chat_or_folder, sender, subject,
+                        imap_uid, imap_uid_validity, is_read, archived, snoozed_until, envelope_json
+                 FROM messages
+                 WHERE id = ?1 AND connector = 'email'",
+                params![message_id],
+                |r| {
+                    Ok(EmailActionTarget {
+                        id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        chat_or_folder: r.get(2)?,
+                        sender: r.get(3)?,
+                        subject: r.get(4)?,
+                        imap_uid: r.get::<_, i64>(5).unwrap_or(0).max(0) as u32,
+                        imap_uid_validity: r.get::<_, i64>(6).unwrap_or(0).max(0) as u32,
+                        is_read: r.get::<_, i64>(7).unwrap_or(1) != 0,
+                        archived: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                        snoozed_until: r.get::<_, i64>(9).unwrap_or(0),
+                        envelope_json: r.get::<_, String>(10).unwrap_or_else(|_| "{}".into()),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_email_archived_local(
+        &mut self,
+        message_id: &str,
+        archive_folder: &str,
+    ) -> Result<bool, String> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET archived = 1, chat_or_folder = ?1, imap_uid = 0 WHERE id = ?2",
+                params![archive_folder, message_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_email_read_local(&mut self, message_id: &str, is_read: bool) -> Result<bool, String> {
+        let env_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT envelope_json FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(raw) = env_raw else {
+            return Ok(false);
+        };
+        let mut meta = super::envelope::EmailEnvelopeMeta::from_json(&raw);
+        meta.imap_seen = is_read;
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET is_read = ?1, envelope_json = ?2 WHERE id = ?3",
+                params![if is_read { 1_i64 } else { 0_i64 }, meta.to_json(), message_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_message_snooze(
+        &mut self,
+        message_id: &str,
+        thread_id: &str,
+        snoozed_until: i64,
+    ) -> Result<usize, String> {
+        let updated = if !thread_id.trim().is_empty() {
+            self.conn
+                .execute(
+                    "UPDATE messages SET snoozed_until = ?1 WHERE thread_id = ?2 OR id = ?3",
+                    params![snoozed_until, thread_id, message_id],
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE messages SET snoozed_until = ?1 WHERE id = ?2",
+                    params![snoozed_until, message_id],
+                )
+                .map_err(|e| e.to_string())?
+        };
+        Ok(updated)
     }
 
     /// Queries indexed emails filtered by `mail_category` (`personal`, `receipt`, `newsletter`,
@@ -2076,6 +2220,7 @@ impl IndexDb {
         // Personalized High-Signal Reads (strictly FTRL + semantic prototype + editorial-platform gated;
         // max 3 items, max 1 per publication, zero muted/commercial noise).
         let notable_newsletters = self.select_high_signal_newsletters(&affinities, cutoff, cap.min(3))?;
+        let quick_actions = self.extract_recent_quick_actions(now, 4).unwrap_or_default();
 
         Ok(MailDigest {
             since_days: days,
@@ -2087,7 +2232,62 @@ impl IndexDb {
             recent_receipts,
             recent_personal,
             notable_newsletters,
+            quick_actions,
         })
+    }
+
+    fn extract_recent_quick_actions(
+        &self,
+        now: i64,
+        max_items: usize,
+    ) -> Result<Vec<crate::quick_extract::QuickActionItem>, String> {
+        let cutoff = now.saturating_sub(14 * 86_400);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, connector, sender, subject, body_text, sent_at
+                 FROM messages
+                 WHERE sent_at >= ?1
+                   AND archived = 0
+                   AND (connector != 'email' OR mail_category != 'promo')
+                 ORDER BY sent_at DESC
+                 LIMIT 60",
+            )
+            .map_err(|e| e.to_string())?;
+        struct QaRow {
+            id: String,
+            connector: String,
+            sender: String,
+            subject: String,
+            body: String,
+            sent_at: i64,
+        }
+        let rows: Vec<QaRow> = stmt
+            .query_map(params![cutoff], |r| {
+                Ok(QaRow {
+                    id: r.get(0)?,
+                    connector: r.get(1)?,
+                    sender: r.get(2)?,
+                    subject: r.get(3)?,
+                    body: r.get(4)?,
+                    sent_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        let inputs: Vec<crate::quick_extract::QuickExtractInput<'_>> = rows
+            .iter()
+            .map(|r| crate::quick_extract::QuickExtractInput {
+                message_id: &r.id,
+                channel: &r.connector,
+                sender: &r.sender,
+                subject: &r.subject,
+                body: &r.body,
+                sent_at: r.sent_at,
+            })
+            .collect();
+        Ok(crate::quick_extract::extract_quick_actions(&inputs, now, max_items))
     }
 
     fn select_high_signal_newsletters(
@@ -2949,5 +3149,90 @@ mod tests {
             p_rollup.contains("COVERING INDEX"),
             "mail_sender_rollup must use covering index, got: {p_rollup}"
         );
+    }
+
+    #[test]
+    fn mail_triage_archive_read_snooze_and_quick_actions_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("triage_actions.db");
+        let mut db = IndexDb::open_with_key(&db_path, None).unwrap();
+        let now = unix_secs();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "email:primary:m1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "thr_1".into(),
+                sender: "Alice <alice@example.org>".into(),
+                recipients: vec!["me@example.org".into()],
+                subject: "Can you confirm the meeting?".into(),
+                sent_at: now - 120,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Please join https://meet.google.com/xyz-abcd-efg at 3pm?".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:gmail:m2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "thr_2".into(),
+                sender: "Security <noreply@service.example>".into(),
+                recipients: vec!["me@example.org".into()],
+                subject: "Your login verification code".into(),
+                sent_at: now - 60,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Your one-time verification code is 739104.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        // 1. Mark unread -> shows in page.unread_ids; mark read -> clears it
+        assert!(db.set_email_read_local("email:primary:m1", false).unwrap());
+        let page = db
+            .query_mail_page("", Some("personal"), None, None, true, 20)
+            .unwrap();
+        assert!(page.unread_ids.contains(&"email:primary:m1".to_string()));
+        assert!(db.set_email_read_local("email:primary:m1", true).unwrap());
+        let page2 = db
+            .query_mail_page("", Some("personal"), None, None, true, 20)
+            .unwrap();
+        assert!(!page2.unread_ids.contains(&"email:primary:m1".to_string()));
+
+        // 2. Quick actions in MailDigest extract both fresh OTP and Meet link
+        let dig = db.mail_digest("me@example.org", 7, 6).unwrap();
+        assert!(
+            dig.quick_actions
+                .iter()
+                .any(|q| q.kind == crate::quick_extract::QuickActionKind::Otp && q.value == "739104")
+        );
+        assert!(
+            dig.quick_actions
+                .iter()
+                .any(|q| q.kind == crate::quick_extract::QuickActionKind::Meeting)
+        );
+
+        // 3. Snoozing hides thread from active personal tab; clearing restores it
+        db.set_message_snooze("email:primary:m1", "thr_1", now + 3600)
+            .unwrap();
+        let snoozed_page = db
+            .query_mail_page("", Some("personal"), None, None, true, 20)
+            .unwrap();
+        assert!(!snoozed_page.hits.iter().any(|h| h.id == "email:primary:m1"));
+        db.set_message_snooze("email:primary:m1", "thr_1", 0).unwrap();
+
+        // 4. Archiving hides from active personal tab while remaining searchable in All
+        assert!(db
+            .mark_email_archived_local("email:primary:m1", "Archive")
+            .unwrap());
+        let after_arch = db
+            .query_mail_page("", Some("personal"), None, None, true, 20)
+            .unwrap();
+        assert!(!after_arch.hits.iter().any(|h| h.id == "email:primary:m1"));
+        let all_page = db.query_mail_page("", None, None, None, true, 20).unwrap();
+        assert!(all_page.hits.iter().any(|h| h.id == "email:primary:m1" && h.archived));
     }
 }
