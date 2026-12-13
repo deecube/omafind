@@ -2200,6 +2200,9 @@ mod tests {
                 body_text: "Attached invoice.".into(),
                 attachments: vec![],
                 archived: false,
+                mail_category: String::new(),
+                category_reason: String::new(),
+                envelope_json: String::new(),
             },
             MessageRecord {
                 id: "em_me_reply".into(),
@@ -2214,6 +2217,9 @@ mod tests {
                 body_text: "Received, checking now.".into(),
                 attachments: vec![],
                 archived: false,
+                mail_category: String::new(),
+                category_reason: String::new(),
+                envelope_json: String::new(),
             },
         ];
 

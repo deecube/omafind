@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS messages (
     attachments_json TEXT NOT NULL DEFAULT '[]',
     archived INTEGER NOT NULL DEFAULT 0,
     mail_category TEXT NOT NULL DEFAULT '',
+    category_reason TEXT NOT NULL DEFAULT '',
+    envelope_json TEXT NOT NULL DEFAULT '{}',
     embedding BLOB
 );
 
@@ -349,6 +351,22 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed migrating messages.mail_category column: {e}"))?;
     }
 
+    if !table_has_column(conn, "messages", "category_reason")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN category_reason TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.category_reason column: {e}"))?;
+    }
+
+    if !table_has_column(conn, "messages", "envelope_json")? {
+        conn.execute(
+            "ALTER TABLE messages ADD COLUMN envelope_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating messages.envelope_json column: {e}"))?;
+    }
+
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_documents_mtime ON documents(mtime_ns DESC);
          CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
@@ -373,6 +391,34 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
              negative_events INTEGER NOT NULL DEFAULT 0,
              last_event_at INTEGER NOT NULL DEFAULT 0,
              last_reason TEXT NOT NULL DEFAULT ''
+         );
+         -- Sparse online FTRL-Proximal per-coordinate accumulators (McMahan et al., Google KDD 2013)
+         -- across attention utility (`attn`) and 5 personalized category delta heads (`cat_0`..`cat_4`).
+         CREATE TABLE IF NOT EXISTS mail_ftrl_weights (
+             head TEXT NOT NULL,
+             feature_key TEXT NOT NULL,
+             z REAL NOT NULL DEFAULT 0.0,
+             n REAL NOT NULL DEFAULT 0.0,
+             updated_at INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (head, feature_key)
+         );
+         -- Reversible triage/feedback audit log enabling instant Ctrl+Z Undo in /mail and /digest.
+         CREATE TABLE IF NOT EXISTS mail_feedback_log (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             message_id TEXT NOT NULL DEFAULT '',
+             target_key TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL,
+             prev_category TEXT NOT NULL DEFAULT '',
+             new_category TEXT NOT NULL DEFAULT '',
+             weight_deltas_json TEXT NOT NULL DEFAULT '[]',
+             created_at INTEGER NOT NULL
+         );
+         -- Dense normalized prototype centroids (positive / muted) for semantic topic affinity.
+         CREATE TABLE IF NOT EXISTS mail_prototypes (
+             kind TEXT PRIMARY KEY,
+             count INTEGER NOT NULL DEFAULT 0,
+             centroid BLOB NOT NULL,
+             updated_at INTEGER NOT NULL DEFAULT 0
          );",
     )
     .map_err(|e| format!("Failed creating performance indexes: {e}"))?;

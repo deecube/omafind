@@ -36,6 +36,18 @@ pub enum WorkerEvent {
         gen: u64,
         items: Vec<ResultItem>,
         elapsed_ms: u64,
+        mail_meta: Option<(Option<omafind_core::db::MailCursor>, usize, bool)>,
+    },
+    MailPageAppended {
+        gen: u64,
+        hits: Vec<MessageHit>,
+        next_cursor: Option<omafind_core::db::MailCursor>,
+        total_count: usize,
+        has_more: bool,
+    },
+    MailFeedbackDone {
+        message: String,
+        refresh_mail: bool,
     },
     PreviewLoaded {
         key: String,
@@ -277,6 +289,7 @@ pub fn spawn_search(
     query: String,
     scope: ScopeTab,
     mail_filter: MailFilterTab,
+    mail_account: Option<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let start = Instant::now();
@@ -286,11 +299,13 @@ pub fn spawn_search(
                 gen,
                 items: Vec::new(),
                 elapsed_ms: 0,
+                mail_meta: None,
             });
             return;
         }
 
         let mut items = Vec::new();
+        let mut mail_meta: Option<(Option<omafind_core::db::MailCursor>, usize, bool)> = None;
         if !trimmed.is_empty() && !matches!(scope, ScopeTab::Drafts | ScopeTab::Apps) {
             items.push(ResultItem::AskAi {
                 query: trimmed.clone(),
@@ -396,47 +411,24 @@ pub fn spawn_search(
                             }
                         }
                     }
-                    MailFilterTab::Receipts if trimmed.is_empty() => {
-                        if let Ok(DaemonResponse::MessageResults { hits }) = send_ipc_request(
-                            &DaemonRequest::MailReceipts {
-                                since_days: None,
-                                limit: 30,
-                            },
-                        )
-                        .await
-                        {
-                            items.extend(hits.into_iter().map(ResultItem::Message));
-                        }
-                    }
-                    MailFilterTab::Core
+                    MailFilterTab::All
+                    | MailFilterTab::Core
                     | MailFilterTab::Receipts
+                    | MailFilterTab::Updates
                     | MailFilterTab::Newsletter
                     | MailFilterTab::Promo => {
-                        if let Ok(DaemonResponse::MessageResults { hits }) =
-                            send_ipc_request(&DaemonRequest::MailSearch {
+                        if let Ok(DaemonResponse::MailPage(page)) =
+                            send_ipc_request(&DaemonRequest::MailListPage {
                                 query: trimmed,
                                 category: mail_filter.db_category().map(str::to_string),
-                                limit: 30,
+                                account: mail_account,
+                                before_cursor: None,
+                                limit: 80,
                             })
                             .await
                         {
-                            items.extend(hits.into_iter().map(ResultItem::Message));
-                        }
-                    }
-                    MailFilterTab::All => {
-                        if let Ok(DaemonResponse::MessageResults { hits }) =
-                            send_ipc_request(&DaemonRequest::SearchMessages {
-                                query: trimmed,
-                                connector: Some("email".into()),
-                                sender: None,
-                                since_ts: None,
-                                archived: None,
-                                allow_private: true,
-                                limit: 25,
-                            })
-                            .await
-                        {
-                            items.extend(hits.into_iter().map(ResultItem::Message));
+                            mail_meta = Some((page.next_cursor, page.total_count, page.has_more));
+                            items.extend(page.hits.into_iter().map(ResultItem::Message));
                         }
                     }
                 }
@@ -528,8 +520,40 @@ pub fn spawn_search(
             gen,
             items,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            mail_meta,
         });
     })
+}
+
+/// Keyset-paginated infinite scroll loader for `/mail` (fetches next 80 threads in `<2ms`).
+pub fn spawn_load_more_mail(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    gen: u64,
+    query: String,
+    mail_filter: MailFilterTab,
+    mail_account: Option<String>,
+    before_cursor: omafind_core::db::MailCursor,
+) {
+    tokio::spawn(async move {
+        if let Ok(DaemonResponse::MailPage(page)) =
+            send_ipc_request(&DaemonRequest::MailListPage {
+                query: query.trim().to_string(),
+                category: mail_filter.db_category().map(str::to_string),
+                account: mail_account,
+                before_cursor: Some(before_cursor),
+                limit: 80,
+            })
+            .await
+        {
+            let _ = tx.send(WorkerEvent::MailPageAppended {
+                gen,
+                hits: page.hits,
+                next_cursor: page.next_cursor,
+                total_count: page.total_count,
+                has_more: page.has_more,
+            });
+        }
+    });
 }
 
 struct ThreadPreviewResult {
@@ -1784,10 +1808,13 @@ pub fn spawn_mail_feedback(
         {
             Ok(DaemonResponse::MailAffinity(rec)) => {
                 let verb = if positive { "VIP boosted" } else { "Muted" };
-                let _ = tx.send(WorkerEvent::Banner(format!(
-                    "Learned: {verb} {} -> {} (score {:+.1})",
-                    rec.target_key, rec.forced_category, rec.affinity_score
-                )));
+                let _ = tx.send(WorkerEvent::MailFeedbackDone {
+                    message: format!(
+                        "Learned: {verb} {} -> {} (score {:+.1})",
+                        rec.target_key, rec.forced_category, rec.affinity_score
+                    ),
+                    refresh_mail: true,
+                });
                 spawn_status_refresh(tx);
             }
             Ok(DaemonResponse::Error { message }) | Err(message) => {
@@ -1798,13 +1825,70 @@ pub fn spawn_mail_feedback(
     });
 }
 
-pub fn spawn_learn_engagement(topic_text: String, senders: Vec<String>, reason: &'static str) {
+pub fn spawn_mail_move_category(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    message_id: String,
+    category: &'static str,
+    apply_to_sender: bool,
+) {
     tokio::spawn(async move {
-        let _ = send_ipc_request(&DaemonRequest::MailLearnEngagement {
-            topic_text,
-            senders,
-            weight: 0.45,
-            reason: reason.to_string(),
+        match send_ipc_request(&DaemonRequest::MailMoveCategory {
+            message_id,
+            category: category.to_string(),
+            apply_to_sender,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MailCategoryMoved {
+                category: moved,
+                updated_count,
+            }) => {
+                let _ = tx.send(WorkerEvent::MailFeedbackDone {
+                    message: format!(
+                        "Moved to {moved} ({updated_count} email(s) updated · Ctrl+Z to undo)"
+                    ),
+                    refresh_mail: true,
+                });
+                spawn_status_refresh(tx);
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Move failed: {message}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_mail_undo(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        match send_ipc_request(&DaemonRequest::MailUndoFeedback).await {
+            Ok(DaemonResponse::MailUndone(res)) => {
+                let _ = tx.send(WorkerEvent::MailFeedbackDone {
+                    message: res.summary,
+                    refresh_mail: res.undone,
+                });
+                if res.undone {
+                    spawn_status_refresh(tx);
+                }
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Undo failed: {message}")));
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn spawn_mail_implicit_signal(
+    message_id: String,
+    kind: &'static str,
+    skipped_above_ids: Vec<String>,
+) {
+    tokio::spawn(async move {
+        let _ = send_ipc_request(&DaemonRequest::MailImplicitSignal {
+            message_id,
+            kind: kind.to_string(),
+            skipped_above_ids,
         })
         .await;
     });

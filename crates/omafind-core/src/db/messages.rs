@@ -83,6 +83,16 @@ impl IndexDb {
     }
 
     pub fn upsert_messages_batch(&mut self, messages: &[MessageInput]) -> Result<usize, String> {
+        self.upsert_messages_with_envelopes(messages, &HashMap::new())
+    }
+
+    /// Atomically upserts messages alongside lossless RFC `EmailEnvelopeMeta` headers, running the
+    /// calibrated 5-class classifier + online FTRL-Proximal weights at ingest time.
+    pub fn upsert_messages_with_envelopes(
+        &mut self,
+        messages: &[MessageInput],
+        envelopes: &HashMap<String, super::envelope::EmailEnvelopeMeta>,
+    ) -> Result<usize, String> {
         if messages.is_empty() {
             return Ok(0);
         }
@@ -91,6 +101,7 @@ impl IndexDb {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         let affinities = super::mail_triage::load_affinity_map_conn(&tx);
+        let ftrl = super::preference_model::FtrlModelCache::load(&tx);
         let mut count = 0usize;
         let mut newly_inserted_contacts: Vec<(String, String, i64)> = Vec::new();
         {
@@ -99,8 +110,8 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                      ON CONFLICT(id) DO UPDATE SET
                         chat_or_folder = CASE
                             WHEN excluded.archived = 1 AND messages.archived = 0 THEN messages.chat_or_folder
@@ -119,6 +130,11 @@ impl IndexDb {
                             ELSE messages.archived
                         END,
                         mail_category = excluded.mail_category,
+                        category_reason = excluded.category_reason,
+                        envelope_json = CASE
+                            WHEN excluded.envelope_json != '{}' THEN excluded.envelope_json
+                            ELSE messages.envelope_json
+                        END,
                         embedding = CASE
                             WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
                             THEN NULL
@@ -141,18 +157,27 @@ impl IndexDb {
                     serde_json::to_string(&m.recipients).unwrap_or_else(|_| "[]".into());
                 let attachments_json =
                     serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
-                let mail_cat = if m.connector == "email" {
-                    super::mail_triage::classify_email_with_learned_overrides(
+                let env_opt = envelopes.get(&m.id);
+                let env_json = env_opt
+                    .map(super::envelope::EmailEnvelopeMeta::to_json)
+                    .unwrap_or_else(|| "{}".into());
+                let (mail_cat, cat_reason) = if m.connector == "email" {
+                    let default_env = super::envelope::EmailEnvelopeMeta::default();
+                    let env_ref = env_opt.unwrap_or(&default_env);
+                    let outcome = super::preference_model::classify_email_calibrated(
                         &affinities,
+                        &ftrl,
                         &clean_sender,
                         &clean_subject,
                         &clean_body,
                         &attachments_json,
                         &clean_chat,
-                    )
-                    .as_str()
+                        env_ref,
+                        super::preference_model::CorrespondentReciprocity::default(),
+                    );
+                    (outcome.category.as_str().to_string(), outcome.reason)
                 } else {
-                    ""
+                    (String::new(), String::new())
                 };
                 stmt.execute(params![
                     &m.id,
@@ -167,7 +192,9 @@ impl IndexDb {
                     &clean_body,
                     &attachments_json,
                     if m.archived { 1 } else { 0 },
-                    mail_cat,
+                    &mail_cat,
+                    &cat_reason,
+                    &env_json,
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
@@ -218,6 +245,34 @@ impl IndexDb {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
+    }
+
+    /// Updates `envelope_json` on existing email rows during a fast zero-body RFC header sweep.
+    pub fn update_email_envelopes_batch(
+        &mut self,
+        pairs: &[(String, super::envelope::EmailEnvelopeMeta)],
+    ) -> Result<usize, String> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE messages SET envelope_json = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, env) in pairs {
+                let json = env.to_json();
+                updated += stmt
+                    .execute(params![&json, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
     }
 
     /// Fetches deduplicated latest-per-thread messages matching ANY of the exact resolved
@@ -586,7 +641,7 @@ impl IndexDb {
     ) -> Result<Vec<MessageRecord>, String> {
         let clamped = max_messages.clamp(1, 2000);
         let mut inner = String::from(
-            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, rowid AS rid
+            "SELECT id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json, rowid AS rid
              FROM messages
              WHERE thread_id = ?1",
         );
@@ -615,6 +670,9 @@ impl IndexDb {
                     body_text: redact_secrets(&row.get::<_, String>(9)?),
                     attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
                     archived: archived_int != 0,
+                    mail_category: row.get(12).unwrap_or_default(),
+                    category_reason: row.get(13).unwrap_or_default(),
+                    envelope_json: row.get(14).unwrap_or_default(),
                 })
             })
             .map_err(|e| e.to_string())?;

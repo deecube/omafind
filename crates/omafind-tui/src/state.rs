@@ -180,16 +180,18 @@ pub enum MailFilterTab {
     Core,
     AwaitReply,
     Receipts,
+    Updates,
     Newsletter,
     Promo,
 }
 
 impl MailFilterTab {
-    pub const ALL: [MailFilterTab; 6] = [
+    pub const ALL: [MailFilterTab; 7] = [
         Self::All,
         Self::Core,
         Self::AwaitReply,
         Self::Receipts,
+        Self::Updates,
         Self::Newsletter,
         Self::Promo,
     ];
@@ -200,6 +202,19 @@ impl MailFilterTab {
             Self::Core => "Core",
             Self::AwaitReply => "Await Reply",
             Self::Receipts => "Receipts",
+            Self::Updates => "Updates",
+            Self::Newsletter => "News",
+            Self::Promo => "Promo",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Core => "Core",
+            Self::AwaitReply => "Reply",
+            Self::Receipts => "Rcpt",
+            Self::Updates => "Updates",
             Self::Newsletter => "News",
             Self::Promo => "Promo",
         }
@@ -209,6 +224,7 @@ impl MailFilterTab {
         match self {
             Self::Core => Some("personal"),
             Self::Receipts => Some("receipt"),
+            Self::Updates => Some("automated"),
             Self::Newsletter => Some("newsletter"),
             Self::Promo => Some("promo"),
             Self::All | Self::AwaitReply => None,
@@ -223,6 +239,7 @@ impl MailFilterTab {
             "core" | "personal" | "human" => Self::Core,
             "reply" | "await" | "await-reply" | "awaiting" | "pending" => Self::AwaitReply,
             "receipt" | "receipts" | "invoice" | "invoices" | "bills" => Self::Receipts,
+            "update" | "updates" | "auto" | "automated" | "alerts" | "otp" => Self::Updates,
             "news" | "newsletter" | "newsletters" => Self::Newsletter,
             "promo" | "promos" | "spam" => Self::Promo,
             _ => return None,
@@ -822,6 +839,16 @@ pub struct AppState {
     pub scope: ScopeTab,
     pub mail_filter: MailFilterTab,
     pub mail_filter_hitboxes: Vec<(u16, u16, u16, MailFilterTab)>,
+    pub mail_account_filter: Option<String>,
+    pub configured_mail_accounts: Vec<(String, String)>,
+    pub mail_next_cursor: Option<omafind_core::db::MailCursor>,
+    pub mail_total_count: usize,
+    pub mail_has_more: bool,
+    pub mail_loading_more: bool,
+    pub mail_triage_bar_open: bool,
+    pub mail_expand_quotes: bool,
+    pub mail_preview_opened_at: Option<(String, Instant)>,
+    pub mail_preview_dwell_recorded: bool,
     pub confirm_prune_promo: bool,
     pub items: Vec<ResultItem>,
     pub selected: usize,
@@ -972,6 +999,24 @@ impl AppState {
             scope: opts.initial_scope,
             mail_filter: MailFilterTab::All,
             mail_filter_hitboxes: Vec::new(),
+            mail_account_filter: None,
+            configured_mail_accounts: omafind_core::config::load_or_init_config()
+                .map(|c| {
+                    c.connectors
+                        .enabled_email_accounts()
+                        .into_iter()
+                        .map(|a| (a.account_name.clone(), a.email_address.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            mail_next_cursor: None,
+            mail_total_count: 0,
+            mail_has_more: false,
+            mail_loading_more: false,
+            mail_triage_bar_open: false,
+            mail_expand_quotes: false,
+            mail_preview_opened_at: None,
+            mail_preview_dwell_recorded: false,
             confirm_prune_promo: false,
             items: Vec::new(),
             selected: 0,
@@ -1098,6 +1143,72 @@ impl AppState {
             .copied()
             .filter(|(cmd, _)| cmd.starts_with(&prefix))
             .collect()
+    }
+
+    pub fn cycle_mail_account_filter(&mut self) {
+        if self.configured_mail_accounts.len() <= 1 {
+            self.mail_account_filter = None;
+            return;
+        }
+        let next = match self.mail_account_filter.as_deref() {
+            None => self.configured_mail_accounts.first().map(|(a, _)| a.clone()),
+            Some(cur) => {
+                let idx = self
+                    .configured_mail_accounts
+                    .iter()
+                    .position(|(a, _)| a.eq_ignore_ascii_case(cur));
+                match idx {
+                    Some(i) if i + 1 < self.configured_mail_accounts.len() => {
+                        Some(self.configured_mail_accounts[i + 1].0.clone())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        self.mail_account_filter = next;
+    }
+
+    pub fn mail_account_filter_label(&self) -> String {
+        match self.mail_account_filter.as_deref() {
+            None => "All Accounts".into(),
+            Some(acct) => {
+                if acct.eq_ignore_ascii_case("primary") {
+                    if let Some((_, addr)) = self
+                        .configured_mail_accounts
+                        .iter()
+                        .find(|(a, _)| a.eq_ignore_ascii_case(acct))
+                    {
+                        if addr.to_ascii_lowercase().contains("icloud") {
+                            return "iCloud".into();
+                        }
+                        if addr.to_ascii_lowercase().contains("gmail") {
+                            return "Gmail".into();
+                        }
+                    }
+                    "Primary".into()
+                } else if acct.eq_ignore_ascii_case("gmail") {
+                    "Gmail".into()
+                } else {
+                    acct.to_string()
+                }
+            }
+        }
+    }
+
+    pub fn append_mail_page_hits(&mut self, hits: Vec<MessageHit>) {
+        let mut seen: HashSet<String> = self
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                ResultItem::Message(m) => Some(m.thread_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for hit in hits {
+            if seen.insert(hit.thread_id.clone()) {
+                self.items.push(ResultItem::Message(hit));
+            }
+        }
     }
 
     pub fn build_persisted_chat_thread(&self) -> Option<PersistedChatThread> {

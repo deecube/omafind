@@ -2,8 +2,8 @@
 
 use crate::db::{
     ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MailAffinityRecord,
-    MailAwaitReplyItem, MailDigest, MailPruneResult, MailSenderStat, MailTriageStats, MessageHit,
-    MessageRecord, RemoteAuditRecord,
+    MailAwaitReplyItem, MailCursor, MailDigest, MailPageResult, MailPruneResult, MailSenderStat,
+    MailTriageStats, MailUndoResult, MessageHit, MessageRecord, RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -249,13 +249,48 @@ pub enum DaemonRequest {
     MailClearFeedback {
         target: String,
     },
-    /// Records implicit topic + sender engagement from intentional user `/ask` queries or explicit `Enter` opens.
+    /// Records implicit topic + sender engagement from intentional user `/ask` queries.
     MailLearnEngagement {
         topic_text: String,
         senders: Vec<String>,
         weight: f64,
         reason: String,
     },
+    /// Keyset-paginated email query supporting chronological `All`, any category, and account filter.
+    MailListPage {
+        query: String,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        before_cursor: Option<MailCursor>,
+        limit: usize,
+    },
+    /// Explicit 1-keystroke category move updating FTRL-Proximal weights & reversible undo log.
+    MailMoveCategory {
+        message_id: String,
+        category: String,
+        #[serde(default = "default_true")]
+        apply_to_sender: bool,
+    },
+    /// De-biased implicit interaction event (dwell_read, reply_or_action, copy_or_open_link, quick_bounce)
+    /// plus optional Skip-Above-Click pairwise comparison IDs.
+    MailImplicitSignal {
+        message_id: String,
+        kind: String,
+        #[serde(default)]
+        skipped_above_ids: Vec<String>,
+    },
+    /// Reverts the most recent triage/feedback action cleanly (`Ctrl+Z` Undo).
+    MailUndoFeedback,
+    /// Runs a fast zero-body RFC header + IMAP flag enrichment pass across enabled email accounts,
+    /// followed by calibrated re-triage.
+    MailEnrichHeaders,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +458,16 @@ pub enum DaemonResponse {
         removed: bool,
     },
     MailEngagementRecorded,
+    MailPage(MailPageResult),
+    MailCategoryMoved {
+        category: String,
+        updated_count: usize,
+    },
+    MailUndone(MailUndoResult),
+    MailEnriched {
+        enriched_count: usize,
+        stats: MailTriageStats,
+    },
     Error {
         message: String,
     },
@@ -457,6 +502,7 @@ impl DaemonRequest {
                 | Self::MailAwaitReply { .. }
                 | Self::MailDigest { .. }
                 | Self::MailSearch { .. }
+                | Self::MailListPage { .. }
                 | Self::MailAffinities { .. }
         )
     }
@@ -481,7 +527,8 @@ fn default_timeout_for(req: &DaemonRequest) -> Duration {
         DaemonRequest::PlanQuery { .. } => Duration::from_secs(75),
         DaemonRequest::Reindex { .. }
         | DaemonRequest::SyncEmail
-        | DaemonRequest::DistillPrivate { .. } => Duration::from_secs(120),
+        | DaemonRequest::MailEnrichHeaders
+        | DaemonRequest::DistillPrivate { .. } => Duration::from_secs(240),
         _ => Duration::from_secs(15),
     }
 }

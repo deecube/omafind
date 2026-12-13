@@ -424,6 +424,20 @@ pub fn classify_email_message(
     MailCategory::Personal
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailCursor {
+    pub sent_at: i64,
+    pub rowid: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MailPageResult {
+    pub hits: Vec<MessageHit>,
+    pub next_cursor: Option<MailCursor>,
+    pub total_count: usize,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailTriageStats {
     pub total_emails: usize,
@@ -1052,62 +1066,64 @@ impl IndexDb {
     /// embeddings from `promo` / `automated` noise to keep vector sweeps lean.
     pub fn triage_all_emails(&mut self, force_all: bool) -> Result<MailTriageStats, String> {
         let _ = self.bootstrap_affinity_from_history();
+        let _ = self.seed_ftrl_from_legacy_affinities();
         let affinities = load_affinity_map_conn(&self.conn);
+        let ftrl = super::preference_model::FtrlModelCache::load(&self.conn);
+        let (replied_addrs, wa_compact) = super::preference_model::build_reciprocity_sets(&self.conn);
         // Quick behavioral counts per email address so repeated 0-reply blasts refine cleanly.
-        let mut outbound_addrs: HashSet<String> = HashSet::new();
         let mut inbound_counts: HashMap<String, usize> = HashMap::new();
         if force_all {
             if let Ok(mut gstmt) = self
                 .conn
-                .prepare("SELECT chat_or_folder, sender, recipients_json FROM messages WHERE connector = 'email'")
+                .prepare("SELECT chat_or_folder, sender FROM messages WHERE connector = 'email'")
             {
                 if let Ok(grows) = gstmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 }) {
-                    for (folder, sender, recips_json) in grows.flatten() {
-                        if is_sent_folder(&folder) {
-                            if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
-                                for rec in recips {
-                                    let rid = parse_identity(&rec);
-                                    if !rid.email_addr.is_empty() {
-                                        outbound_addrs.insert(rid.email_addr);
-                                    }
-                                }
-                            }
-                        } else {
+                    for (folder, sender) in grows.flatten() {
+                        if !is_sent_folder(&folder) {
                             let sid = parse_identity(&sender);
-                            if !sid.email_addr.is_empty() {
-                                *inbound_counts.entry(sid.email_addr).or_insert(0) += 1;
+                            let eff = unwrap_privacy_relay_email(&sid.email_addr)
+                                .unwrap_or(sid.email_addr);
+                            if !eff.is_empty() {
+                                *inbound_counts.entry(eff).or_insert(0) += 1;
                             }
                         }
                     }
                 }
             }
         }
-        let items: Vec<(String, String, String, String, String, String, String)> = {
+        struct TriageEmailRow {
+            id: String,
+            sender: String,
+            subj: String,
+            body: String,
+            att: String,
+            folder: String,
+            old_cat: String,
+            env_json: String,
+        }
+        let items: Vec<TriageEmailRow> = {
             let sql = if force_all {
-                "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category
+                "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category, envelope_json
                  FROM messages WHERE connector = 'email'"
             } else {
-                "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category
+                "SELECT id, sender, subject, body_text, attachments_json, chat_or_folder, mail_category, envelope_json
                  FROM messages WHERE connector = 'email' AND mail_category = ''"
             };
             let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
+                    Ok(TriageEmailRow {
+                        id: r.get::<_, String>(0)?,
+                        sender: r.get::<_, String>(1)?,
+                        subj: r.get::<_, String>(2)?,
+                        body: r.get::<_, String>(3)?,
+                        att: r.get::<_, String>(4)?,
+                        folder: r.get::<_, String>(5)?,
+                        old_cat: r.get::<_, String>(6)?,
+                        env_json: r.get::<_, String>(7).unwrap_or_else(|_| "{}".into()),
+                    })
                 })
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -1121,43 +1137,54 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             {
                 let mut upd = tx
-                    .prepare("UPDATE messages SET mail_category = ?1 WHERE id = ?2")
+                    .prepare("UPDATE messages SET mail_category = ?1, category_reason = ?2 WHERE id = ?3")
                     .map_err(|e| e.to_string())?;
                 let mut upd_clear_emb = tx
-                    .prepare("UPDATE messages SET mail_category = ?1, embedding = NULL WHERE id = ?2")
+                    .prepare("UPDATE messages SET mail_category = ?1, category_reason = ?2, embedding = NULL WHERE id = ?3")
                     .map_err(|e| e.to_string())?;
-                for (id, sender, subj, body, att, folder, old_cat) in items {
-                    let mut new_cat = classify_email_with_learned_overrides(
+                for TriageEmailRow {
+                    id,
+                    sender,
+                    subj,
+                    body,
+                    att,
+                    folder,
+                    old_cat,
+                    env_json,
+                } in items
+                {
+                    let env = super::envelope::EmailEnvelopeMeta::from_json(&env_json);
+                    let sid = parse_identity(&sender);
+                    let eff_addr = if !env.from_addr.is_empty() {
+                        env.from_addr.clone()
+                    } else {
+                        unwrap_privacy_relay_email(&sid.email_addr).unwrap_or(sid.email_addr.clone())
+                    };
+                    let user_replied = env.imap_answered
+                        || (!eff_addr.is_empty() && replied_addrs.contains(&eff_addr));
+                    let wa_match = !sid.compact_key.is_empty() && wa_compact.contains(&sid.compact_key);
+                    let one_way_bulk = force_all
+                        && !is_sent_folder(&folder)
+                        && !user_replied
+                        && !eff_addr.is_empty()
+                        && inbound_counts.get(&eff_addr).copied().unwrap_or(0) >= 4;
+                    let outcome = super::preference_model::classify_email_calibrated(
                         &affinities,
+                        &ftrl,
                         &sender,
                         &subj,
                         &body,
                         &att,
                         &folder,
+                        &env,
+                        super::preference_model::CorrespondentReciprocity {
+                            user_replied,
+                            one_way_bulk,
+                            wa_contact_match: wa_match,
+                        },
                     );
-                    if force_all && new_cat == MailCategory::Personal {
-                        let sid = parse_identity(&sender);
-                        let dom = email_domain_of(&sid.email_addr);
-                        let subj_l = subj.trim().to_ascii_lowercase();
-                        let has_addr_override = affinities
-                            .get(&format!("addr:{}", sid.email_addr))
-                            .is_some_and(|(s, f)| !f.is_empty() || *s >= 1.5);
-                        let has_dom_override = !dom.is_empty()
-                            && affinities
-                                .get(&format!("domain:{dom}"))
-                                .is_some_and(|(s, f)| !f.is_empty() || *s >= 1.5);
-                        if !has_addr_override
-                            && !has_dom_override
-                            && !is_sent_folder(&folder)
-                            && !subj_l.starts_with("re:")
-                            && !subj_l.starts_with("re :")
-                            && !outbound_addrs.contains(&sid.email_addr)
-                            && inbound_counts.get(&sid.email_addr).copied().unwrap_or(0) >= 4
-                        {
-                            new_cat = MailCategory::Automated;
-                        }
-                    }
-                    if new_cat.as_str() != old_cat {
+                    let new_cat = outcome.category;
+                    if new_cat.as_str() != old_cat || force_all {
                         if matches!(
                             new_cat,
                             MailCategory::Promo
@@ -1165,10 +1192,10 @@ impl IndexDb {
                                 | MailCategory::Newsletter
                         ) {
                             upd_clear_emb
-                                .execute(params![new_cat.as_str(), &id])
+                                .execute(params![new_cat.as_str(), &outcome.reason, &id])
                                 .map_err(|e| e.to_string())?;
                         } else {
-                            upd.execute(params![new_cat.as_str(), &id])
+                            upd.execute(params![new_cat.as_str(), &outcome.reason, &id])
                                 .map_err(|e| e.to_string())?;
                         }
                     }
@@ -1690,90 +1717,130 @@ impl IndexDb {
         })
     }
 
-    /// Queries indexed emails filtered by `mail_category` (`personal`, `receipt`, `newsletter`,
-    /// `automated`, `promo`, or `None`/`"all"`). Empty query returns newest threads in that bucket.
-    pub fn search_emails_by_category(
+    /// O(log N) keyset-paginated email query supporting true chronological `All`, any category
+    /// (`personal`, `receipt`, `automated`, `newsletter`, `promo`), optional account filter
+    /// (`primary`, `gmail`, ...), and optional FTS5 keyword query.
+    pub fn query_mail_page(
         &self,
         query: &str,
         category: Option<&str>,
+        account: Option<&str>,
+        before_cursor: Option<MailCursor>,
         allow_private: bool,
         limit: usize,
-    ) -> Result<Vec<MessageHit>, String> {
-        let clamped_limit = limit.clamp(1, 50);
+    ) -> Result<MailPageResult, String> {
+        let page_size = limit.clamp(1, 200);
         let cat = category
             .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty() && c != "all");
+        let acct = account
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty() && a != "all");
         let q = query.trim();
 
-        let (mut sql, mut bind, is_fts) = if q.is_empty() {
-            (
-                String::from(
-                    "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                            m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
-                            m.mail_category
-                     FROM messages m
-                     WHERE m.connector = 'email'",
-                ),
-                Vec::new(),
-                false,
-            )
+        let (mut base_where, mut base_bind, is_fts) = if q.is_empty() {
+            (String::from("WHERE m.connector = 'email'"), Vec::new(), false)
         } else {
             let Some(fts_expr) = super::query::build_fts_match(q, false) else {
-                return Ok(Vec::new());
+                return Ok(MailPageResult::default());
             };
             (
-                String::from(
-                    "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
-                            m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
-                            m.mail_category
-                     FROM messages_fts
-                     JOIN messages m ON messages_fts.rowid = m.rowid
-                     WHERE messages_fts MATCH ? AND m.connector = 'email'",
-                ),
+                String::from("WHERE messages_fts MATCH ? AND m.connector = 'email'"),
                 vec![Value::Text(fts_expr)],
                 true,
             )
         };
 
         if !allow_private {
-            sql.push_str(" AND m.sensitivity != 'private_local'");
+            base_where.push_str(" AND m.sensitivity != 'private_local'");
         }
         if let Some(ref c) = cat {
             if c == "personal" {
-                sql.push_str(" AND (m.mail_category = 'personal' OR m.mail_category = '')");
+                base_where.push_str(" AND (m.mail_category = 'personal' OR m.mail_category = '')");
             } else {
-                sql.push_str(" AND m.mail_category = ?");
-                bind.push(Value::Text(c.clone()));
+                base_where.push_str(" AND m.mail_category = ?");
+                base_bind.push(Value::Text(c.clone()));
             }
         }
-        if is_fts {
-            sql.push_str(" ORDER BY bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) ASC, m.sent_at DESC LIMIT ?");
-        } else {
-            sql.push_str(" ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?");
+        if let Some(ref a) = acct {
+            base_where.push_str(" AND m.id LIKE ? ESCAPE '\\'");
+            base_bind.push(Value::Text(format!("email:{}:%", escape_like(a))));
         }
-        bind.push(Value::Integer((clamped_limit * 4).clamp(40, 200) as i64));
+
+        let from_clause = if is_fts {
+            "FROM messages_fts JOIN messages m ON messages_fts.rowid = m.rowid"
+        } else {
+            "FROM messages m"
+        };
+
+        let count_sql = format!("SELECT COUNT(*) {from_clause} {base_where}");
+        let total_count = self
+            .conn
+            .query_row(&count_sql, params_from_iter(base_bind.clone()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0) as usize;
+
+        let mut page_where = base_where;
+        let mut page_bind = base_bind;
+        if let Some(cur) = before_cursor {
+            if !is_fts {
+                page_where.push_str(" AND (m.sent_at < ? OR (m.sent_at = ? AND m.rowid < ?))");
+                page_bind.push(Value::Integer(cur.sent_at));
+                page_bind.push(Value::Integer(cur.sent_at));
+                page_bind.push(Value::Integer(cur.rowid));
+            }
+        }
+
+        let order_sql = if is_fts {
+            "ORDER BY bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) ASC, m.sent_at DESC, m.rowid DESC"
+        } else {
+            "ORDER BY m.sent_at DESC, m.rowid DESC"
+        };
+
+        let scan_cap = (page_size * 4).clamp(120, 600) as i64;
+        let sql = format!(
+            "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
+                    m.sent_at, m.sensitivity, m.body_text, m.attachments_json, m.archived,
+                    m.mail_category, m.rowid
+             {from_clause}
+             {page_where}
+             {order_sql}
+             LIMIT ?"
+        );
+        page_bind.push(Value::Integer(scan_cap));
 
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let mut rows = stmt.query(params_from_iter(bind)).map_err(|e| e.to_string())?;
-        let mut seen_threads = HashSet::with_capacity(clamped_limit * 2);
-        let mut out = Vec::with_capacity(clamped_limit);
+        let mut rows = stmt.query(params_from_iter(page_bind)).map_err(|e| e.to_string())?;
+        let mut seen_threads = HashSet::with_capacity(page_size * 2);
+        let mut hits = Vec::with_capacity(page_size);
+        let mut last_cursor: Option<MailCursor> = None;
+        let mut has_more = false;
+
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let sent_at: i64 = r.get(6).map_err(|e| e.to_string())?;
+            let rowid: i64 = r.get(12).map_err(|e| e.to_string())?;
             let thread_id: String = r.get(3).map_err(|e| e.to_string())?;
             if !seen_threads.insert(thread_id.clone()) {
                 continue;
+            }
+            if hits.len() >= page_size {
+                has_more = true;
+                break;
             }
             let body: String = r.get(8).map_err(|e| e.to_string())?;
             let att_raw: String = r.get(9).map_err(|e| e.to_string())?;
             let mail_cat: String = r.get(11).map_err(|e| e.to_string())?;
             let attachments: Vec<String> = serde_json::from_str(&att_raw).unwrap_or_default();
-            out.push(MessageHit {
+            last_cursor = Some(MailCursor { sent_at, rowid });
+            hits.push(MessageHit {
                 id: r.get(0).map_err(|e| e.to_string())?,
                 connector: r.get(1).map_err(|e| e.to_string())?,
                 chat_or_folder: r.get(2).map_err(|e| e.to_string())?,
                 thread_id,
                 sender: r.get(4).map_err(|e| e.to_string())?,
                 subject: r.get(5).map_err(|e| e.to_string())?,
-                sent_at: r.get(6).map_err(|e| e.to_string())?,
+                sent_at,
                 sensitivity: r.get(7).map_err(|e| e.to_string())?,
                 snippet: trim_snippet(&redact_secrets(&body), 420),
                 attachments,
@@ -1785,11 +1852,33 @@ impl IndexDb {
                     mail_cat
                 },
             });
-            if out.len() >= clamped_limit {
-                break;
-            }
         }
-        Ok(out)
+
+        if is_fts {
+            has_more = false;
+            last_cursor = None;
+        }
+
+        Ok(MailPageResult {
+            hits,
+            next_cursor: if has_more { last_cursor } else { None },
+            total_count,
+            has_more,
+        })
+    }
+
+    /// Queries indexed emails filtered by `mail_category` (`personal`, `receipt`, `newsletter`,
+    /// `automated`, `promo`, or `None`/`"all"`). Empty query returns newest threads in that bucket.
+    pub fn search_emails_by_category(
+        &self,
+        query: &str,
+        category: Option<&str>,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<MessageHit>, String> {
+        Ok(self
+            .query_mail_page(query, category, None, None, allow_private, limit)?
+            .hits)
     }
 
     /// Generates an instant zero-LLM cross-channel high-signal digest across Email AND WhatsApp

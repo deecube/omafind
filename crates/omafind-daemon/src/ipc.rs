@@ -8,7 +8,7 @@ use crate::embedder::{embed_query_if_ready, ollama_health, ollama_health_fast};
 use crate::indexer::full_scan_with_options;
 use crate::search::{handle_deidentify_for_web, handle_distill_private, handle_unified_query};
 use crate::state::DaemonState;
-use omafind_connectors::email::sync::sync_email_account;
+use omafind_connectors::email::sync::{enrich_email_headers_account, sync_email_account};
 use omafind_core::db::{DraftInput, MessageFilter};
 use omafind_core::ipc::{verify_same_uid, DaemonRequest, DaemonResponse, EmailSyncSummary};
 use omafind_core::paths::expand_home;
@@ -1182,6 +1182,110 @@ async fn dispatch_request(
                 }
             });
             Ok(DaemonResponse::MailEngagementRecorded)
+        }
+        DaemonRequest::MailListPage {
+            query,
+            category,
+            account,
+            before_cursor,
+            limit,
+        } => {
+            let st = Arc::clone(&state);
+            let page = tokio::task::spawn_blocking(move || {
+                st.db_reader
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .query_mail_page(
+                        &query,
+                        category.as_deref(),
+                        account.as_deref(),
+                        before_cursor,
+                        true,
+                        limit,
+                    )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MailPage(page))
+        }
+        DaemonRequest::MailMoveCategory {
+            message_id,
+            category,
+            apply_to_sender,
+        } => {
+            let st = Arc::clone(&state);
+            let (moved_cat, updated_count) = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.record_category_move(&message_id, &category, apply_to_sender)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("email");
+            Ok(DaemonResponse::MailCategoryMoved {
+                category: moved_cat.as_str().to_string(),
+                updated_count,
+            })
+        }
+        DaemonRequest::MailImplicitSignal {
+            message_id,
+            kind,
+            skipped_above_ids,
+        } => {
+            let st = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                if let Ok(mut db) = st.db.try_lock() {
+                    let _ = db.record_implicit_interaction(&message_id, &kind, &skipped_above_ids);
+                }
+            });
+            Ok(DaemonResponse::Ok)
+        }
+        DaemonRequest::MailUndoFeedback => {
+            let st = Arc::clone(&state);
+            let res = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.undo_last_mail_feedback()
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if res.undone {
+                state.notify_update("email");
+            }
+            Ok(DaemonResponse::MailUndone(res))
+        }
+        DaemonRequest::MailEnrichHeaders => {
+            let enabled: Vec<omafind_core::config::EmailConnectorConfig> = state
+                .config
+                .connectors
+                .enabled_email_accounts()
+                .into_iter()
+                .cloned()
+                .collect();
+            let mut enriched_count = 0usize;
+            for acct in &enabled {
+                let lock = state.email_sync_lock_for(&acct.account_name);
+                let _guard = lock.lock().await;
+                if let Ok(Some(creds)) = state
+                    .vault
+                    .load_email_credentials(&acct.account_name)
+                    .await
+                {
+                    if let Ok(n) = enrich_email_headers_account(acct, &creds, &state.db).await {
+                        enriched_count += n;
+                    }
+                }
+            }
+            let st = Arc::clone(&state);
+            let stats = tokio::task::spawn_blocking(move || {
+                let mut db = st.db.lock().map_err(|e| e.to_string())?;
+                db.triage_all_emails(true)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            state.notify_update("email");
+            Ok(DaemonResponse::MailEnriched {
+                enriched_count,
+                stats,
+            })
         }
     }
 }

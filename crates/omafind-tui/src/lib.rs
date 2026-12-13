@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod code_render;
+mod email_render;
 mod img_render;
 mod input;
 mod link_preview;
@@ -484,10 +485,21 @@ fn apply_worker_event(
             gen,
             items,
             elapsed_ms,
+            mail_meta,
         } => {
             if gen == app.search_gen {
                 app.search_in_flight = false;
+                app.mail_loading_more = false;
                 app.last_search_ms = Some(elapsed_ms);
+                if let Some((cursor, total, has_more)) = mail_meta {
+                    app.mail_next_cursor = cursor;
+                    app.mail_total_count = total;
+                    app.mail_has_more = has_more;
+                } else {
+                    app.mail_next_cursor = None;
+                    app.mail_total_count = items.len();
+                    app.mail_has_more = false;
+                }
                 app.set_items(items);
                 if std::mem::take(&mut app.select_first_hit_on_results) {
                     if let Some(i) = app
@@ -501,6 +513,32 @@ fn apply_worker_event(
                 if app.mode == UiMode::Search || app.is_live_recall_open() {
                     input::maybe_load_selected_preview(app, tx);
                 }
+            }
+        }
+        WorkerEvent::MailPageAppended {
+            gen,
+            hits,
+            next_cursor,
+            total_count,
+            has_more,
+        } => {
+            if gen == app.search_gen {
+                app.mail_loading_more = false;
+                app.mail_next_cursor = next_cursor;
+                app.mail_total_count = total_count;
+                app.mail_has_more = has_more;
+                app.append_mail_page_hits(hits);
+            }
+        }
+        WorkerEvent::MailFeedbackDone {
+            message,
+            refresh_mail,
+        } => {
+            app.status_banner = Some(message);
+            if refresh_mail && app.mode == UiMode::Search && app.scope == state::ScopeTab::Mail {
+                app.preview_cache.clear();
+                app.preview_cache_order.clear();
+                input::trigger_search(app, tx);
             }
         }
         WorkerEvent::PreviewLoaded { key, content } => {

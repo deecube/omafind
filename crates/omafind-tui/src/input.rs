@@ -7,10 +7,11 @@ use crate::state::{
 };
 use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_delete_chat_thread, spawn_load_chat_history,
-    spawn_load_contact_messages, spawn_load_contacts, spawn_load_protocols_view,
-    spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback, spawn_preview,
+    spawn_load_contact_messages, spawn_load_contacts, spawn_load_more_mail,
+    spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_digest, spawn_mail_feedback,
+    spawn_mail_implicit_signal, spawn_mail_move_category, spawn_mail_undo, spawn_preview,
     spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft,
-    spawn_roots_command, spawn_screen_capture, spawn_search, spawn_learn_engagement, WorkerEvent,
+    spawn_roots_command, spawn_screen_capture, spawn_search, WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::{Duration, Instant};
@@ -215,6 +216,8 @@ pub fn handle_mouse_event(
         UiMode::Search => {
             if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
                 app.move_selection(delta as isize);
+                record_selected_mail_opened(app);
+                maybe_prefetch_more_mail(app, tx);
                 maybe_load_selected_preview_debounced(app, tx);
             } else if delta < 0 {
                 app.scroll_preview_up(3);
@@ -867,11 +870,147 @@ fn handle_chat_key(
     }
 }
 
+fn flush_mail_dwell_signal(app: &mut AppState) {
+    if let Some((msg_id, opened_at)) = app.mail_preview_opened_at.take() {
+        let elapsed = opened_at.elapsed();
+        if !app.mail_preview_dwell_recorded && elapsed >= Duration::from_secs(12) {
+            let skipped = collect_skipped_above_ids(app, &msg_id);
+            spawn_mail_implicit_signal(msg_id, "dwell_read", skipped);
+        } else if !app.mail_preview_dwell_recorded
+            && elapsed < Duration::from_secs(2)
+            && matches!(
+                app.mail_filter,
+                MailFilterTab::AwaitReply | MailFilterTab::Core
+            )
+        {
+            spawn_mail_implicit_signal(msg_id, "quick_bounce", Vec::new());
+        }
+    }
+    app.mail_preview_dwell_recorded = false;
+}
+
+fn collect_skipped_above_ids(app: &AppState, engaged_id: &str) -> Vec<String> {
+    let mut skipped = Vec::new();
+    for it in &app.items {
+        if let ResultItem::Message(m) = it {
+            if m.id == engaged_id || m.thread_id == engaged_id {
+                break;
+            }
+            if m.connector == "email" && !m.id.is_empty() {
+                skipped.push(m.id.clone());
+                if skipped.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    skipped
+}
+
+fn record_selected_mail_opened(app: &mut AppState) {
+    flush_mail_dwell_signal(app);
+    if app.scope == ScopeTab::Mail {
+        if let Some(ResultItem::Message(m)) = app.selected_item() {
+            if m.connector == "email" && !m.id.is_empty() {
+                app.mail_preview_opened_at = Some((m.id.clone(), Instant::now()));
+                app.mail_preview_dwell_recorded = false;
+            }
+        }
+    }
+}
+
+fn maybe_prefetch_more_mail(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+    if app.scope != ScopeTab::Mail
+        || app.mail_filter == MailFilterTab::AwaitReply
+        || !app.mail_has_more
+        || app.mail_loading_more
+    {
+        return;
+    }
+    if app.selected.saturating_add(18) >= app.items.len() {
+        if let Some(cursor) = app.mail_next_cursor {
+            app.mail_loading_more = true;
+            spawn_load_more_mail(
+                tx.clone(),
+                app.search_gen,
+                app.query.clone(),
+                app.mail_filter,
+                app.mail_account_filter.clone(),
+                cursor,
+            );
+        }
+    }
+}
+
+fn extract_primary_email_link(preview: &PreviewContent) -> Option<(String, String)> {
+    let PreviewContent::Thread {
+        connector,
+        messages,
+        ..
+    } = preview
+    else {
+        return None;
+    };
+    if connector != "email" {
+        return None;
+    }
+    let latest = messages.last()?;
+    // 1. Prefer `[1] https://...` footnote link extracted by our HTML/plain sanitizer.
+    for line in latest.body_text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[1]") {
+            let u = rest.trim();
+            if u.starts_with("https://") || u.starts_with("http://") {
+                return Some((latest.id.clone(), u.to_string()));
+            }
+        }
+    }
+    // 2. Fall back to first public https:// URL in the latest message body.
+    if let Some(u) = crate::link_preview::extract_public_https_urls(&latest.body_text)
+        .into_iter()
+        .next()
+    {
+        return Some((latest.id.clone(), u));
+    }
+    None
+}
+
 fn handle_search_key(
     app: &mut AppState,
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) -> AppAction {
+    // When the 1-keystroke `/mail` triage bar (`Alt+C`) is active, capture `1..5`, `v`, `m`, `Esc`.
+    if app.scope == ScopeTab::Mail && app.mail_triage_bar_open {
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, _) => {
+                app.mail_triage_bar_open = false;
+                return AppAction::None;
+            }
+            (KeyCode::Char(ch @ ('1' | '2' | '3' | '4' | '5' | 'v' | 'm')), KeyModifiers::NONE) => {
+                app.mail_triage_bar_open = false;
+                if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                    if msg.connector == "email" {
+                        match ch {
+                            '1' => spawn_mail_move_category(tx.clone(), msg.id, "personal", true),
+                            '2' => spawn_mail_move_category(tx.clone(), msg.id, "receipt", true),
+                            '3' => spawn_mail_move_category(tx.clone(), msg.id, "automated", true),
+                            '4' => spawn_mail_move_category(tx.clone(), msg.id, "newsletter", true),
+                            '5' => spawn_mail_move_category(tx.clone(), msg.id, "promo", true),
+                            'v' => spawn_mail_feedback(tx.clone(), msg.sender, true, "personal"),
+                            'm' => spawn_mail_feedback(tx.clone(), msg.sender, false, "promo"),
+                            _ => {}
+                        }
+                    }
+                }
+                return AppAction::None;
+            }
+            _ => {
+                app.mail_triage_bar_open = false;
+            }
+        }
+    }
+
     match (key.code, key.modifiers) {
         (KeyCode::Esc, _) => {
             if app.confirm_prune_promo {
@@ -887,6 +1026,7 @@ fn handle_search_key(
                 schedule_search(app);
                 return AppAction::None;
             }
+            flush_mail_dwell_signal(app);
             leave_subview(app, tx);
             AppAction::None
         }
@@ -905,10 +1045,84 @@ fn handle_search_key(
         (KeyCode::Char('b'), KeyModifiers::CONTROL) | (KeyCode::F(2), _)
             if app.scope == ScopeTab::Mail =>
         {
+            flush_mail_dwell_signal(app);
             app.sources_view = false;
             app.confirm_prune_promo = false;
+            app.mail_triage_bar_open = false;
             app.mail_filter = app.mail_filter.next();
             trigger_search(app, tx);
+            AppAction::None
+        }
+        (KeyCode::Char('a'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            flush_mail_dwell_signal(app);
+            app.cycle_mail_account_filter();
+            let lbl = app.mail_account_filter_label();
+            app.status_banner = Some(format!("Mail account filter: {lbl}"));
+            trigger_search(app, tx);
+            AppAction::None
+        }
+        (KeyCode::Char('c'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email")
+            {
+                app.mail_triage_bar_open = !app.mail_triage_bar_open;
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('z'), KeyModifiers::CONTROL) if app.scope == ScopeTab::Mail => {
+            spawn_mail_undo(tx.clone());
+            AppAction::None
+        }
+        (KeyCode::Char('q'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            app.mail_expand_quotes = !app.mail_expand_quotes;
+            app.preview_seq = app.preview_seq.wrapping_add(1);
+            app.preview_render_cache = None;
+            app.status_banner = Some(if app.mail_expand_quotes {
+                "Expanded quoted history & footers".into()
+            } else {
+                "Folded quoted history & footers".into()
+            });
+            AppAction::None
+        }
+        (KeyCode::Char('o'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some((msg_id, url)) = extract_primary_email_link(&app.preview) {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                app.mail_preview_dwell_recorded = true;
+                let skipped = collect_skipped_above_ids(app, &msg_id);
+                spawn_mail_implicit_signal(msg_id, "copy_or_open_link", skipped);
+                app.status_banner = Some(format!(
+                    "Opened link: {}",
+                    crate::link_preview::clean_display_url(&url)
+                ));
+            } else {
+                app.status_banner = Some("No actionable link found in this email.".into());
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('r'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
+            if let Some(ResultItem::Message(msg)) = app.selected_item().cloned() {
+                if msg.connector == "email" {
+                    app.mail_preview_dwell_recorded = true;
+                    let skipped = collect_skipped_above_ids(app, &msg.id);
+                    spawn_mail_implicit_signal(msg.id.clone(), "reply_or_action", skipped);
+                    let subj = if msg.subject.trim().is_empty() {
+                        "this email".to_string()
+                    } else {
+                        msg.subject.clone()
+                    };
+                    let prompt = format!(
+                        "Draft a concise reply to {} regarding \"{}\"",
+                        msg.sender, subj
+                    );
+                    app.mode = UiMode::Chat;
+                    app.record_input_history(&prompt);
+                    trigger_ai(app, prompt, false, tx);
+                }
+            }
             AppAction::None
         }
         (KeyCode::Char('x'), KeyModifiers::CONTROL)
@@ -983,11 +1197,14 @@ fn handle_search_key(
         }
         (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
             app.move_selection(1);
+            record_selected_mail_opened(app);
+            maybe_prefetch_more_mail(app, tx);
             maybe_load_selected_preview_debounced(app, tx);
             AppAction::None
         }
         (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
             app.move_selection(-1);
+            record_selected_mail_opened(app);
             maybe_load_selected_preview_debounced(app, tx);
             AppAction::None
         }
@@ -1014,15 +1231,7 @@ fn handle_search_key(
                         return AppAction::LaunchApp(m.app);
                     }
                     other => {
-                        if let ResultItem::Message(ref msg) = other {
-                            if msg.connector == "email" && msg.mail_category != "promo" {
-                                spawn_learn_engagement(
-                                    msg.subject.clone(),
-                                    vec![msg.sender.clone()],
-                                    "tui_open",
-                                );
-                            }
-                        }
+                        record_selected_mail_opened(app);
                         app.cancel_preview();
                         app.preview_key = Some(other.key());
                         app.preview = PreviewContent::Loading(other.key());
@@ -1905,6 +2114,9 @@ pub fn trigger_search(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent
     app.cancel_search();
     app.search_dirty_at = None;
     app.search_in_flight = true;
+    app.mail_loading_more = false;
+    app.mail_next_cursor = None;
+    app.mail_has_more = false;
     app.search_gen += 1;
     app.search_task = Some(spawn_search(
         tx.clone(),
@@ -1912,6 +2124,7 @@ pub fn trigger_search(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent
         app.query.clone(),
         app.scope,
         app.mail_filter,
+        app.mail_account_filter.clone(),
     ));
 }
 

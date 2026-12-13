@@ -1206,6 +1206,8 @@ impl IndexDb {
         }
 
         let affinities = super::mail_triage::load_affinity_map_conn(&self.conn);
+        let ftrl = super::preference_model::FtrlModelCache::load(&self.conn);
+        let prototypes = super::preference_model::MailPrototypeCentroids::load(&self.conn);
         let cross_contacts =
             load_cross_channel_contact_map(&self.conn, &replied_addrs, &affinities);
 
@@ -1215,7 +1217,7 @@ impl IndexDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category
+                "SELECT id, thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category, attachments_json, envelope_json, embedding
                  FROM messages
                  WHERE connector = 'email'
                    AND sent_at >= ?1
@@ -1235,6 +1237,9 @@ impl IndexDb {
                     r.get::<_, i64>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
+                    r.get::<_, String>(8).unwrap_or_else(|_| "[]".into()),
+                    r.get::<_, String>(9).unwrap_or_else(|_| "{}".into()),
+                    r.get::<_, Option<Vec<u8>>>(10).unwrap_or(None),
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -1243,12 +1248,17 @@ impl IndexDb {
         let mut seen_sender_subjects: HashSet<(String, String)> = HashSet::new();
         let mut all_candidates: Vec<MmrCandidate<MailAwaitReplyItem>> = Vec::new();
         for row in rows {
-            let (msg_id, thread_id, folder, sender, subject, sent_at, body, cat) =
+            let (msg_id, thread_id, folder, sender, subject, sent_at, body, cat, att_json, env_json, emb_blob) =
                 row.map_err(|e| e.to_string())?;
             if cat != "personal" && !cat.is_empty() {
                 continue;
             }
             if is_sent_folder(&folder) || is_draft_folder(&folder) {
+                continue;
+            }
+            let env = super::envelope::EmailEnvelopeMeta::from_json(&env_json);
+            if env.imap_answered {
+                // Mail server confirms `\Answered` flag — user already replied externally.
                 continue;
             }
             let sender_id = parse_identity(&sender);
@@ -1393,6 +1403,49 @@ impl IndexDb {
             if topic_boost >= 0.5 {
                 score += topic_boost.min(3.5);
                 reasons.push("topic interest");
+            }
+            if env.imap_flagged {
+                score += 2.5;
+                reasons.push("starred");
+            }
+            let ftrl_feats = super::preference_model::extract_email_features(
+                &sender,
+                &subject,
+                &body,
+                &att_json,
+                &folder,
+                &env,
+                super::preference_model::CorrespondentReciprocity {
+                    user_replied: replied_addr,
+                    one_way_bulk: inbound_addr >= 4 && !replied_addr,
+                    wa_contact_match: cross_contacts.contains_key(&sender_id.email_addr),
+                },
+            );
+            let emb_vec: Option<Vec<f32>> = emb_blob.as_deref().and_then(|b| {
+                if b.is_empty() || !b.len().is_multiple_of(4) {
+                    None
+                } else {
+                    Some(
+                        b.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect(),
+                    )
+                }
+            });
+            let ftrl_boost = IndexDb::compute_ftrl_attention_boost(
+                &ftrl,
+                &prototypes,
+                &ftrl_feats,
+                emb_vec.as_deref(),
+                !is_automated_email_address(&sender_id.email_addr),
+            );
+            if ftrl_boost.abs() >= 0.15 {
+                score += ftrl_boost;
+                if ftrl_boost >= 1.2 {
+                    reasons.push("learned priority");
+                }
             }
             if inbound_addr >= 2 && !replied_addr && !is_re_thread {
                 score -= 2.0;

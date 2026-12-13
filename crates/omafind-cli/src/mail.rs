@@ -51,6 +51,13 @@ pub enum MailSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Fast zero-body RFC header + IMAP flag enrichment across enabled email accounts, then re-triage
+    Enrich {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo the most recent triage or category-move feedback action
+    Undo,
     /// Generate an instant zero-LLM cross-channel high-signal digest (Email + WhatsApp)
     Digest {
         #[arg(long, default_value_t = 7)]
@@ -579,6 +586,46 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             } else {
                 println!("No learned preference entry matched '{target}'.");
             }
+            Ok(())
+        }
+        MailSubcommand::Enrich { json } => {
+            match send_ipc_request(&DaemonRequest::MailEnrichHeaders).await? {
+                DaemonResponse::MailEnriched {
+                    enriched_count,
+                    stats,
+                } => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "enrichedCount": enriched_count,
+                                "stats": stats,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "[omafind] Enriched {} email header envelope(s) and re-triaged {} emails: {} core, {} receipts, {} updates, {} newsletters, {} promo.",
+                            enriched_count,
+                            stats.total_emails,
+                            stats.personal,
+                            stats.receipt,
+                            stats.automated,
+                            stats.newsletter,
+                            stats.promo
+                        );
+                    }
+                    Ok(())
+                }
+                DaemonResponse::Error { message } => Err(message),
+                _ => Err("Unexpected response from omafind-d while enriching headers".into()),
+            }
+        }
+        MailSubcommand::Undo => {
+            let res = match send_ipc_request(&DaemonRequest::MailUndoFeedback).await {
+                Ok(DaemonResponse::MailUndone(r)) => r,
+                _ => IndexDb::open(&db_path())?.undo_last_mail_feedback()?,
+            };
+            println!("[omafind] {}", res.summary);
             Ok(())
         }
     }

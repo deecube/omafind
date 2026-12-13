@@ -7,9 +7,11 @@ mod contacts;
 mod documents;
 mod drafts;
 mod entity_index;
+pub mod envelope;
 mod hybrid;
 mod mail_triage;
 mod messages;
+pub mod preference_model;
 mod protocols;
 mod query;
 mod schema;
@@ -21,14 +23,21 @@ pub use audit::{
     RemoteAgySessionRecord, RemoteAuditRecord, RemoteAuditUpdate, REMOTE_AGY_RESET_KV_KEY,
 };
 pub use state::REMOTE_ASK_RESET_KV_KEY;
-pub use contacts::{is_automated_email_address, ContactSummary};
+pub use contacts::{is_automated_email_address, unwrap_privacy_relay_email, ContactSummary};
 pub use documents::DocumentUpsert;
 pub use drafts::DRAFT_TTL_SECS;
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
+pub use envelope::{
+    compute_recipient_role, detect_esp_fingerprint, EmailEnvelopeMeta, RecipientRole,
+};
 pub use mail_triage::{
     classify_email_message, normalize_affinity_key, normalize_email_subject_core,
-    MailAffinityRecord, MailAwaitReplyItem, MailCategory, MailDigest, MailPruneResult,
-    MailSenderStat, MailTriageStats,
+    MailAffinityRecord, MailAwaitReplyItem, MailCategory, MailCursor, MailDigest, MailPageResult,
+    MailPruneResult, MailSenderStat, MailTriageStats,
+};
+pub use preference_model::{
+    classify_email_calibrated, extract_email_features, ClassificationOutcome,
+    CorrespondentReciprocity, FtrlModelCache, MailPrototypeCentroids, MailUndoResult,
 };
 pub use messages::MessageFilter;
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
@@ -118,6 +127,12 @@ pub struct MessageRecord {
     pub attachments: Vec<String>,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub mail_category: String,
+    #[serde(default)]
+    pub category_reason: String,
+    #[serde(default)]
+    pub envelope_json: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

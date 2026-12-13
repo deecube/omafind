@@ -6304,9 +6304,21 @@ fn draw_results_list(
             ])
             .split(area);
         let hit_n = app.non_ask_hits().len();
+        let total_n = app.mail_total_count.max(hit_n);
+        let acct_lbl = app.mail_account_filter_label();
+        let detail = if app.configured_mail_accounts.len() > 1 {
+            format!("{total_n} total · {acct_lbl}")
+        } else {
+            format!("{total_n} {}", if total_n == 1 { "email" } else { "emails" })
+        };
+        let load_suffix = if app.mail_loading_more { " · loading…" } else { "" };
         let right = match (app.items.is_empty(), app.last_search_ms) {
-            (false, Some(ms)) => format!("{} / {} · {ms}ms", sel_idx + 1, app.items.len()),
-            (false, _) => format!("{} / {}", sel_idx + 1, app.items.len()),
+            (false, Some(ms)) => format!(
+                "{} / {}{load_suffix} · {ms}ms",
+                sel_idx + 1,
+                app.items.len()
+            ),
+            (false, _) => format!("{} / {}{load_suffix}", sel_idx + 1, app.items.len()),
             (true, Some(ms)) => format!("{ms}ms"),
             (true, None) => String::new(),
         };
@@ -6314,19 +6326,22 @@ fn draw_results_list(
             frame,
             rows[0],
             "MAIL",
-            &format!("{} {}", hit_n, if hit_n == 1 { "match" } else { "matches" }),
+            &detail,
             &right,
             3,
             2,
             &t,
             bg,
         );
-        let mut f_spans = vec![Span::raw("   ")];
-        let mut cursor_x = rows[1].x + 3;
+        let compact_tabs = rows[1].width < 60;
+        let lead_pad: u16 = if compact_tabs { 2 } else { 3 };
+        let gap: u16 = if compact_tabs { 1 } else { 2 };
+        let mut f_spans = vec![Span::raw(" ".repeat(lead_pad as usize))];
+        let mut cursor_x = rows[1].x + lead_pad;
         for (idx, tab) in MailFilterTab::ALL.iter().copied().enumerate() {
             if idx > 0 {
-                f_spans.push(Span::raw("  "));
-                cursor_x = cursor_x.saturating_add(2);
+                f_spans.push(Span::raw(" ".repeat(gap as usize)));
+                cursor_x = cursor_x.saturating_add(gap);
             }
             let active = tab == app.mail_filter;
             let st = if active {
@@ -6336,7 +6351,11 @@ fn draw_results_list(
             } else {
                 Style::default().fg(t.fg_dim)
             };
-            let label = tab.label();
+            let label = if compact_tabs {
+                tab.short_label()
+            } else {
+                tab.label()
+            };
             let pill_w = Span::raw(label).width() as u16;
             app.mail_filter_hitboxes
                 .push((rows[1].y, cursor_x, cursor_x.saturating_add(pill_w), tab));
@@ -6479,7 +6498,7 @@ fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRo
                     "personal" => ("CORE", t.cyan),
                     "receipt" => ("RCPT", t.yellow),
                     "newsletter" => ("NEWS", t.accent),
-                    "automated" => ("AUTO", t.fg_dim),
+                    "automated" => ("UPDT", t.fg_dim),
                     "promo" => ("PRMO", t.border_muted),
                     _ => ("MAIL", t.cyan),
                 }
@@ -6621,7 +6640,7 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
                     "personal" => ("CORE", t.cyan),
                     "receipt" => ("RCPT", t.yellow),
                     "newsletter" => ("NEWS", t.accent),
-                    "automated" => ("AUTO", t.fg_dim),
+                    "automated" => ("UPDT", t.fg_dim),
                     "promo" => ("PRMO", t.border_muted),
                     _ => ("MAIL", t.cyan),
                 }
@@ -6863,7 +6882,11 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
     }
 
     let pad_top: u16 = if inline_recall { 0 } else { 1 };
-    let fast_sig = preview_fast_sig(&app.preview, app.confirm_send_draft_id.as_deref());
+    let fast_sig = preview_fast_sig(
+        &app.preview,
+        app.confirm_send_draft_id.as_deref(),
+        app.mail_expand_quotes,
+    );
     let cache_hit = app.preview_render_cache.as_ref().is_some_and(|c| {
         c.seq == app.preview_seq
             && c.fast_sig == fast_sig
@@ -6879,6 +6902,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             app.confirm_send_draft_id.as_deref(),
             inner_width,
             inline_recall,
+            app.mail_expand_quotes,
             bg,
             &t,
         );
@@ -6975,10 +6999,15 @@ struct BuiltPreviewLines {
     preview_slots: Vec<crate::state::ChatImageSlot>,
 }
 
-fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str>) -> u64 {
+fn preview_fast_sig(
+    preview: &PreviewContent,
+    confirm_send_draft_id: Option<&str>,
+    mail_expand_quotes: bool,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     confirm_send_draft_id.hash(&mut h);
+    mail_expand_quotes.hash(&mut h);
     match preview {
         PreviewContent::Empty => 0u8.hash(&mut h),
         PreviewContent::Loading(s) => {
@@ -7073,6 +7102,7 @@ fn build_preview_lines(
     confirm_send_draft_id: Option<&str>,
     inner_width: usize,
     inline_recall: bool,
+    mail_expand_quotes: bool,
     bg: ratatui::style::Color,
     t: &ThemePalette,
 ) -> BuiltPreviewLines {
@@ -7178,6 +7208,22 @@ fn build_preview_lines(
                 messages.len(),
                 if messages.len() == 1 { "" } else { "s" }
             );
+
+            if !is_wa {
+                return BuiltPreviewLines {
+                    header_kind,
+                    header_detail,
+                    lines: crate::email_render::render_email_thread_lines(
+                        &clean_title,
+                        messages,
+                        inner_width,
+                        mail_expand_quotes,
+                        t,
+                        |ts| format_compact_date(ts, true),
+                    ),
+                    preview_slots,
+                };
+            }
 
             let mut out: Vec<Line<'static>> = Vec::new();
             if inline_recall {
@@ -7824,6 +7870,16 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Ctrl+Y", "copy"),
                 ("Esc", "chat"),
             ],
+            UiMode::Search if app.scope == ScopeTab::Mail && app.mail_triage_bar_open => vec![
+                ("1", "Core"),
+                ("2", "Receipt"),
+                ("3", "Updates"),
+                ("4", "News"),
+                ("5", "Promo"),
+                ("v", "VIP"),
+                ("m", "Mute"),
+                ("Esc", "cancel"),
+            ],
             UiMode::Search => {
                 let open_lbl = if matches!(app.selected_item(), Some(ResultItem::App(_))) {
                     "launch"
@@ -7832,8 +7888,19 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 };
                 let mut v = vec![("Enter", open_lbl), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
-                    v.push(("←→/Ctrl+B", "filter"));
-                    if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email" || m.connector == "whatsapp") {
+                    v.push(("←→/Ctrl+B", "tab"));
+                    if app.configured_mail_accounts.len() > 1 {
+                        v.push(("Alt+A", "acct"));
+                    }
+                    if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email")
+                    {
+                        v.push(("Alt+C", "move"));
+                        v.push(("Alt+Q", "quotes"));
+                        v.push(("Alt+O", "link"));
+                        v.push(("Alt+R", "reply"));
+                        v.push(("Ctrl+Z", "undo"));
+                    } else if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "whatsapp")
+                    {
                         v.push(("Alt+M/V", "mute/vip"));
                     }
                     if app.mail_filter == MailFilterTab::Promo {
@@ -8628,6 +8695,9 @@ dest = "~/Documents/KIRAN/"
                 body_text: "[Image]".into(),
                 attachments: vec!["/tmp/wa_photo.png".into()],
                 archived: true,
+                mail_category: String::new(),
+                category_reason: String::new(),
+                envelope_json: String::new(),
             }],
             images: Vec::new(),
             link_thumbs: Vec::new(),
@@ -8660,6 +8730,9 @@ dest = "~/Documents/KIRAN/"
                 body_text: "https://youtu.be/Gh_NDW6c7Qc?si=xyz".into(),
                 attachments: vec![],
                 archived: true,
+                mail_category: String::new(),
+                category_reason: String::new(),
+                envelope_json: String::new(),
             }],
             images: Vec::new(),
             link_thumbs: vec![crate::state::ThreadLinkThumb {
@@ -8974,11 +9047,13 @@ dest = "~/Documents/KIRAN/"
             .map(|y| (0..100).map(|x| m_buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(m_dump.contains("Await Reply"));
-        assert!(m_dump.contains("Receipts"));
+        assert!(m_dump.contains("Reply"));
+        assert!(m_dump.contains("Rcpt") || m_dump.contains("Receipts"));
+        assert!(m_dump.contains("Updates"));
+        assert!(m_dump.contains("Promo"));
         assert!(m_dump.contains("CORE"));
         assert!(m_dump.contains("RCPT"));
-        assert_eq!(m_app.mail_filter_hitboxes.len(), 6);
+        assert_eq!(m_app.mail_filter_hitboxes.len(), MailFilterTab::ALL.len());
 
         // 13. Landing renders ATTENTION digest block when awaiting_reply or receipts are present.
         let mut att_app = AppState::new(TuiLaunchOptions::default());
@@ -9062,6 +9137,9 @@ dest = "~/Documents/KIRAN/"
                     body_text: "[Image]".into(),
                     attachments: Vec::new(),
                     archived: false,
+                    mail_category: String::new(),
+                    category_reason: String::new(),
+                    envelope_json: String::new(),
                 },
                 omafind_core::db::MessageRecord {
                     id: "m2".into(),
@@ -9077,6 +9155,9 @@ dest = "~/Documents/KIRAN/"
                         .into(),
                     attachments: Vec::new(),
                     archived: false,
+                    mail_category: String::new(),
+                    category_reason: String::new(),
+                    envelope_json: String::new(),
                 },
             ],
             images: Vec::new(),
