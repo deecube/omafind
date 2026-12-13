@@ -271,9 +271,14 @@ where
             last_anim_tick = now;
         }
 
-        // Flush debounced live search after 120ms of typing quiet.
+        // Flush debounced live search (0ms for in-memory Apps catalog, 120ms for daemon IPC).
         if let Some(dirty_at) = app.search_dirty_at {
-            if dirty_at.elapsed() >= Duration::from_millis(120) {
+            let debounce_ms = if app.mode == UiMode::Search && app.scope == ScopeTab::Apps {
+                0
+            } else {
+                120
+            };
+            if dirty_at.elapsed() >= Duration::from_millis(debounce_ms) {
                 input::trigger_search(&mut app, &tx);
                 if !initial_paint_pending {
                     needs_redraw = true;
@@ -338,6 +343,23 @@ where
                                     let _ = tokio::time::timeout(Duration::from_millis(500), jh).await;
                                 }
                                 return Ok(TuiExitAction::Done);
+                            }
+                            AppAction::LaunchApp(desktop_app) => {
+                                match omafind_core::apps::launch_desktop_app(&desktop_app) {
+                                    Ok(()) => {
+                                        if let Some(jh) = app.save_task.take() {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(500),
+                                                jh,
+                                            )
+                                            .await;
+                                        }
+                                        return Ok(TuiExitAction::Done);
+                                    }
+                                    Err(err) => {
+                                        app.status_banner = Some(format!("Launch failed: {err}"));
+                                    }
+                                }
                             }
                             AppAction::HandoffAgy {
                                 query,

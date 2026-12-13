@@ -166,6 +166,20 @@ enum Commands {
         #[arg(long)]
         floating: bool,
     },
+    /// List or search installed desktop and Omarchy web applications
+    Apps {
+        /// Optional fuzzy filter query
+        query: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch a desktop or Omarchy web application natively (via uwsm-app + gtk-launch)
+    Open {
+        /// App name or desktop ID (omit to open the interactive Apps launcher)
+        query: Vec<String>,
+    },
     /// Launch the interactive omafind TUI HUD
     Hud {
         #[arg(long)]
@@ -897,6 +911,66 @@ async fn main() {
                     ..Default::default()
                 })
                 .await
+            }
+        }
+        Some(Commands::Apps { query, limit, json }) => {
+            let q = query.join(" ");
+            let matches = omafind_core::apps::search_desktop_apps_cached(&q, limit.max(1));
+            if json {
+                match serde_json::to_string_pretty(&matches) {
+                    Ok(s) => {
+                        println!("{s}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                if matches.is_empty() {
+                    if q.trim().is_empty() {
+                        println!("No launchable XDG desktop applications found.");
+                    } else {
+                        println!("No applications matching \"{}\".", q.trim());
+                    }
+                } else {
+                    for m in matches {
+                        let kind = m.app.compact_badge().trim();
+                        let uses = if m.launch_count > 0 {
+                            format!(" ({}×)", m.launch_count)
+                        } else {
+                            String::new()
+                        };
+                        let desc = if !m.app.comment.is_empty() {
+                            format!(" — {}", m.app.comment)
+                        } else if !m.app.generic_name.is_empty()
+                            && m.app.generic_name != m.app.name
+                        {
+                            format!(" — {}", m.app.generic_name)
+                        } else {
+                            String::new()
+                        };
+                        println!("[{kind:<4}] {} [{}]{uses}{desc}", m.app.name, m.app.id);
+                    }
+                }
+                Ok(())
+            }
+        }
+        Some(Commands::Open { query }) => {
+            let q = query.join(" ").trim().to_string();
+            if q.is_empty() {
+                launch_tui_session(LaunchOptions {
+                    initial_scope: ScopeTab::Apps,
+                    ..Default::default()
+                })
+                .await
+            } else {
+                let matches = omafind_core::apps::search_desktop_apps_cached(&q, 5);
+                if let Some(top) = matches.first() {
+                    omafind_core::apps::launch_desktop_app(&top.app).map(|()| {
+                        println!("Launched {} ({})", top.app.name, top.app.id);
+                    })
+                } else {
+                    Err(format!("No application matching \"{q}\"."))
+                }
             }
         }
         Some(Commands::Hud {

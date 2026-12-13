@@ -785,6 +785,28 @@ fn handle_chat_key(
             }
             AppAction::None
         }
+        (KeyCode::Enter, KeyModifiers::ALT) => {
+            if recall_open {
+                if let Some(ResultItem::App(m)) = app.selected_item() {
+                    return AppAction::LaunchApp(m.app.clone());
+                }
+            }
+            if app.is_live_recall_peek() {
+                if let Some(m) = app.top_app_match().cloned() {
+                    return AppAction::LaunchApp(m.app);
+                }
+                let q = app.query.trim();
+                if !q.is_empty() && !q.starts_with('/') && q.split_whitespace().count() <= 4 {
+                    if let Some(top) = omafind_core::apps::search_desktop_apps_cached(q, 1)
+                        .into_iter()
+                        .find(|m| m.score >= 50.0)
+                    {
+                        return AppAction::LaunchApp(top.app);
+                    }
+                }
+            }
+            AppAction::None
+        }
         (KeyCode::Enter, _) => {
             let trimmed = app.query.trim().to_string();
             if trimmed.is_empty() {
@@ -810,17 +832,23 @@ fn handle_chat_key(
                 }
                 return AppAction::None;
             }
-            // If user navigated down onto a live local document/message/draft, open it cleanly
-            // in full Search & Preview view; if on row 0 (`AskAi`), submit to Chat!
+            // If user navigated down onto a live local document/message/draft/app, launch apps
+            // directly or open local items cleanly in Search & Preview view; row 0 (`AskAi`) submits to Chat.
             if recall_open {
                 if let Some(item) = app.selected_item().cloned() {
-                    if !matches!(item, ResultItem::AskAi { .. }) {
-                        app.mode = UiMode::Search;
-                        app.cancel_preview();
-                        app.preview_key = Some(item.key());
-                        app.preview = PreviewContent::Loading(item.key());
-                        app.preview_task = Some(spawn_preview(tx.clone(), item));
-                        return AppAction::None;
+                    match item {
+                        ResultItem::AskAi { .. } => {}
+                        ResultItem::App(m) => {
+                            return AppAction::LaunchApp(m.app);
+                        }
+                        other => {
+                            app.mode = UiMode::Search;
+                            app.cancel_preview();
+                            app.preview_key = Some(other.key());
+                            app.preview = PreviewContent::Loading(other.key());
+                            app.preview_task = Some(spawn_preview(tx.clone(), other));
+                            return AppAction::None;
+                        }
                     }
                 }
             }
@@ -981,6 +1009,9 @@ fn handle_search_key(
                             app.record_input_history(&live_query);
                             trigger_ai(app, live_query, false, tx);
                         }
+                    }
+                    ResultItem::App(m) => {
+                        return AppAction::LaunchApp(m.app);
                     }
                     other => {
                         if let ResultItem::Message(ref msg) = other {
@@ -1627,6 +1658,29 @@ fn execute_slash_command(
             spawn_load_contacts(tx.clone());
             AppAction::None
         }
+        "/apps" | "/app" => {
+            open_search_scope(app, ScopeTab::Apps, rest, tx);
+            AppAction::None
+        }
+        "/open" => {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                open_search_scope(app, ScopeTab::Apps, String::new(), tx);
+                return AppAction::None;
+            }
+            let hits = omafind_core::apps::search_desktop_apps_cached(trimmed, 5);
+            if let Some(top) = hits.first() {
+                if top.score >= 50.0 {
+                    app.record_input_history(&format!("/open {trimmed}"));
+                    app.clear_query();
+                    return AppAction::LaunchApp(top.app.clone());
+                }
+                open_search_scope(app, ScopeTab::Apps, trimmed.to_string(), tx);
+            } else {
+                app.status_banner = Some(format!("No app matching \"{trimmed}\"."));
+            }
+            AppAction::None
+        }
         "/docs" => {
             open_search_scope(app, ScopeTab::Docs, rest, tx);
             AppAction::None
@@ -1761,6 +1815,7 @@ fn execute_slash_command(
                  - `/audit [q]` — live monitor of WhatsApp Command Centre triggers, `/ok` gates, traces & responses\n\
                  - `/history [q]` (`/chats`) — browse, filter, resume, or delete previous chats\n\
                  - `/screen [region|clear|question]` — zero-flash window, exact doc/tmux, or region capture\n\
+                 - `/apps [q]` | `/open <name>` — fuzzy-search & launch desktop and Omarchy web apps (`Alt+Enter` from Live Recall)\n\
                  - `/search [q]`, `/docs`, `/mail [core|reply|receipts|promo]`, `/receipts`, `/wa`, `/drafts` — full-screen index browser (`Ctrl+F`)\n\
                  - `/digest [days]` — zero-LLM cross-channel digest across Email & WhatsApp (awaiting replies, active chats, receipts)\n\
                  - `/contacts [q]` — inspect unified Email + WhatsApp contact graph & aliases\n\
@@ -1957,6 +2012,13 @@ fn load_selected_preview_inner(
     }
     let key = item.key();
     if app.preview_key.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    if let ResultItem::App(m) = item {
+        app.cancel_preview();
+        app.preview_scroll = 0;
+        app.preview_key = Some(key);
+        app.set_preview(PreviewContent::App(m));
         return;
     }
     app.cancel_preview();
@@ -2661,5 +2723,82 @@ dest = "~/Documents/KIRAN/{{date:%Y-%m-%d}}/"
 
         handle_key_event(&mut app, KeyEvent::from(KeyCode::Esc), &tx);
         assert_eq!(app.mode, UiMode::Chat);
+    }
+
+    #[tokio::test]
+    async fn apps_launcher_supports_alt_enter_live_recall_tab_picker_and_slash_apps() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = AppState::new(TuiLaunchOptions::default());
+
+        let discord = omafind_core::apps::DesktopApp {
+            id: "Discord".into(),
+            name: "Discord".into(),
+            generic_name: "Chat".into(),
+            comment: "Voice and text chat".into(),
+            exec: "omarchy-launch-webapp https://discord.com/channels/@me".into(),
+            categories: vec!["Network".into()],
+            keywords: vec!["chat".into()],
+            terminal: false,
+            is_webapp: true,
+            path: "/home/tester/.local/share/applications/Discord.desktop".into(),
+        };
+        let app_hit = omafind_core::apps::AppMatch {
+            app: discord.clone(),
+            score: 120.0,
+            launch_count: 3,
+            last_launched: 1_800_000_000,
+        };
+
+        // 1. Typing "discord" on home keeps Live Recall non-intrusive: Alt+Enter launches immediately.
+        app.set_query_text("discord".into());
+        app.set_items(vec![
+            ResultItem::AskAi {
+                query: "discord".into(),
+            },
+            ResultItem::App(app_hit.clone()),
+        ]);
+        let act = handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &tx,
+        );
+        match act {
+            AppAction::LaunchApp(a) => assert_eq!(a.id, "Discord"),
+            other => panic!("Expected Alt+Enter to launch Discord, got {other:?}"),
+        }
+
+        // 2. Tab expands Live Recall selecting row 1 (Discord) and renders PreviewContent::App synchronously; Enter launches it.
+        handle_key_event(&mut app, KeyEvent::from(KeyCode::Tab), &tx);
+        assert!(app.is_live_recall_open());
+        assert_eq!(app.selected, 1);
+        assert!(matches!(app.preview, PreviewContent::App(ref m) if m.app.id == "Discord"));
+        let act2 = handle_key_event(&mut app, KeyEvent::from(KeyCode::Enter), &tx);
+        match act2 {
+            AppAction::LaunchApp(a) => assert_eq!(a.id, "Discord"),
+            other => panic!("Expected Tab -> Enter to launch Discord, got {other:?}"),
+        }
+
+        // 3. Plain Enter on empty/collapsed Live Recall peek STILL asks AI (never hijacks chat).
+        app.recall_expanded = false;
+        app.selected = 0;
+        let act3 = handle_key_event(&mut app, KeyEvent::from(KeyCode::Enter), &tx);
+        assert!(matches!(act3, AppAction::None));
+        assert_eq!(app.turns.len(), 1);
+        assert_eq!(app.turns[0].query, "discord");
+
+        // 4. `/apps` opens Search mode scoped to Apps with no AskAi row and launches selected app on Enter.
+        app.clear_query();
+        for ch in "/apps".chars() {
+            handle_key_event(&mut app, KeyEvent::from(KeyCode::Char(ch)), &tx);
+        }
+        handle_key_event(&mut app, KeyEvent::from(KeyCode::Enter), &tx);
+        assert_eq!(app.mode, UiMode::Search);
+        assert_eq!(app.scope, ScopeTab::Apps);
+        app.set_items(vec![ResultItem::App(app_hit)]);
+        let act4 = handle_key_event(&mut app, KeyEvent::from(KeyCode::Enter), &tx);
+        match act4 {
+            AppAction::LaunchApp(a) => assert_eq!(a.id, "Discord"),
+            other => panic!("Expected /apps Enter to launch Discord, got {other:?}"),
+        }
     }
 }

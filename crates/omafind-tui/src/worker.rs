@@ -281,7 +281,7 @@ pub fn spawn_search(
     tokio::spawn(async move {
         let start = Instant::now();
         let trimmed = query.trim().to_string();
-        if trimmed.starts_with('/') && scope != ScopeTab::Drafts {
+        if trimmed.starts_with('/') && !matches!(scope, ScopeTab::Drafts | ScopeTab::Apps) {
             let _ = tx.send(WorkerEvent::SearchResults {
                 gen,
                 items: Vec::new(),
@@ -291,13 +291,22 @@ pub fn spawn_search(
         }
 
         let mut items = Vec::new();
-        if !trimmed.is_empty() && scope != ScopeTab::Drafts {
+        if !trimmed.is_empty() && !matches!(scope, ScopeTab::Drafts | ScopeTab::Apps) {
             items.push(ResultItem::AskAi {
                 query: trimmed.clone(),
             });
         }
 
         match scope {
+            ScopeTab::Apps => {
+                let q = trimmed.clone();
+                let matches = tokio::task::spawn_blocking(move || {
+                    omafind_core::apps::search_desktop_apps_cached(&q, 80)
+                })
+                .await
+                .unwrap_or_default();
+                items.extend(matches.into_iter().map(ResultItem::App));
+            }
             ScopeTab::Drafts => {
                 let pending_approvals = match send_ipc_request(&DaemonRequest::ListPendingApprovals).await {
                     Ok(DaemonResponse::PendingApprovals { entries }) => entries,
@@ -481,16 +490,36 @@ pub fn spawn_search(
                     if let Ok(DaemonResponse::MessageResults { hits }) = msg_res {
                         items.extend(hits.into_iter().map(ResultItem::Message));
                     }
-                } else if let Ok(DaemonResponse::UnifiedResults(u)) =
-                    send_ipc_request(&DaemonRequest::UnifiedQuery {
+                } else {
+                    let q_apps = trimmed.clone();
+                    let word_count = trimmed.split_whitespace().count();
+                    let apps_fut = async move {
+                        if word_count <= 4 {
+                            tokio::task::spawn_blocking(move || {
+                                omafind_core::apps::search_desktop_apps_cached(&q_apps, 4)
+                                    .into_iter()
+                                    .filter(|m| m.score >= 50.0)
+                                    .take(3)
+                                    .collect::<Vec<_>>()
+                            })
+                            .await
+                            .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let req = DaemonRequest::UnifiedQuery {
                         query: trimmed.clone(),
                         limit: 12,
-                    })
-                    .await
-                {
-                    items.extend(u.docs.into_iter().map(ResultItem::Document));
-                    items.extend(u.messages.into_iter().map(ResultItem::Message));
-                    items.extend(u.artifacts.into_iter().map(ResultItem::Artifact));
+                    };
+                    let ipc_fut = send_ipc_request(&req);
+                    let (app_hits, unified_res) = tokio::join!(apps_fut, ipc_fut);
+                    items.extend(app_hits.into_iter().map(ResultItem::App));
+                    if let Ok(DaemonResponse::UnifiedResults(u)) = unified_res {
+                        items.extend(u.docs.into_iter().map(ResultItem::Document));
+                        items.extend(u.messages.into_iter().map(ResultItem::Message));
+                        items.extend(u.artifacts.into_iter().map(ResultItem::Artifact));
+                    }
                 }
             }
         }
@@ -635,6 +664,7 @@ fn spawn_preview_after(
         let mut watch_wa_media: Option<(String, String, String)> = None;
         let mut uncached_urls: Vec<String> = Vec::new();
         let content = match item {
+            ResultItem::App(m) => PreviewContent::App(m),
             ResultItem::Draft(entry) => PreviewContent::Draft(entry),
             ResultItem::Artifact(art) => PreviewContent::Artifact(art),
             ResultItem::Document(doc) => {

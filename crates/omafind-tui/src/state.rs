@@ -117,6 +117,7 @@ pub const AUDIT_STATUS_FILTERS: &[Option<&str>] = &[
 pub enum ScopeTab {
     #[default]
     All,
+    Apps,
     Docs,
     Images,
     Mail,
@@ -125,8 +126,9 @@ pub enum ScopeTab {
 }
 
 impl ScopeTab {
-    pub const ALL: [ScopeTab; 6] = [
+    pub const ALL: [ScopeTab; 7] = [
         Self::All,
+        Self::Apps,
         Self::Docs,
         Self::Images,
         Self::Mail,
@@ -137,6 +139,7 @@ impl ScopeTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Apps => "Apps",
             Self::Docs => "Docs",
             Self::Images => "Images",
             Self::Mail => "Mail",
@@ -147,7 +150,8 @@ impl ScopeTab {
 
     pub fn next(self) -> Self {
         match self {
-            Self::All => Self::Docs,
+            Self::All => Self::Apps,
+            Self::Apps => Self::Docs,
             Self::Docs => Self::Images,
             Self::Images => Self::Mail,
             Self::Mail => Self::WhatsApp,
@@ -159,7 +163,8 @@ impl ScopeTab {
     pub fn prev(self) -> Self {
         match self {
             Self::All => Self::Drafts,
-            Self::Docs => Self::All,
+            Self::Apps => Self::All,
+            Self::Docs => Self::Apps,
             Self::Images => Self::Docs,
             Self::Mail => Self::Images,
             Self::WhatsApp => Self::Mail,
@@ -239,6 +244,7 @@ impl MailFilterTab {
 #[derive(Debug, Clone)]
 pub enum ResultItem {
     AskAi { query: String },
+    App(omafind_core::apps::AppMatch),
     Draft(PendingApprovalEntry),
     Document(DocumentHit),
     Message(MessageHit),
@@ -251,6 +257,7 @@ impl ResultItem {
     pub fn key(&self) -> String {
         match self {
             Self::AskAi { query } => format!("ask:{query}"),
+            Self::App(m) => format!("app:{}", m.app.id),
             Self::Draft(e) => format!("draft:{}", e.draft.draft_id),
             Self::Document(d) => format!("doc:{}:{}", d.path, d.start_line),
             Self::Message(m) => format!("msg:{}", m.thread_id),
@@ -270,6 +277,7 @@ impl ResultItem {
     pub fn short_label(&self) -> String {
         match self {
             Self::AskAi { query } => format!("Ask: {query}"),
+            Self::App(m) => m.app.name.clone(),
             Self::Draft(e) => format!("Draft: {}", e.draft.display_title()),
             Self::Document(d) => d.title.clone(),
             Self::Message(m) => {
@@ -286,6 +294,15 @@ impl ResultItem {
     pub fn inline_excerpt(&self) -> String {
         let raw = match self {
             Self::AskAi { .. } => return String::new(),
+            Self::App(m) => {
+                if !m.app.comment.is_empty() {
+                    m.app.comment.as_str()
+                } else if !m.app.generic_name.is_empty() {
+                    m.app.generic_name.as_str()
+                } else {
+                    m.app.exec.as_str()
+                }
+            }
             Self::Draft(e) => e.draft.body.as_str(),
             Self::Document(d) => d.snippet.as_str(),
             Self::Message(m) => m.snippet.as_str(),
@@ -330,6 +347,7 @@ pub enum PreviewContent {
         link_thumbs: Vec<ThreadLinkThumb>,
     },
     Draft(PendingApprovalEntry),
+    App(omafind_core::apps::AppMatch),
     Artifact(ArtifactHit),
     ScreenContext {
         label: String,
@@ -682,6 +700,7 @@ pub enum EditorOutcome {
 pub enum AppAction {
     None,
     Quit,
+    LaunchApp(omafind_core::apps::DesktopApp),
     EditDraftInEditor(Box<DraftRecord>),
     EditProtocolInEditor { name: String, path: PathBuf },
     HandoffAgy {
@@ -692,6 +711,8 @@ pub enum AppAction {
 }
 
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/apps", "Search & launch desktop and Omarchy web apps"),
+    ("/open", "Launch a desktop or web app directly (/open <name>)"),
     ("/audit", "Monitor WhatsApp Command Centre triggers, traces & responses"),
     ("/protocols", "Browse, edit ($EDITOR), or create TOML protocol recipes"),
     ("/p", "Run or edit a protocol (/p <name>, /p edit <name>, /p new <name>)"),
@@ -863,7 +884,9 @@ impl AppState {
     pub fn new(opts: TuiLaunchOptions) -> Self {
         let initial_query = opts.initial_query.unwrap_or_default();
         let cursor_pos = initial_query.chars().count();
-        let mode = if opts.focus_draft_id.is_some() || opts.initial_scope == ScopeTab::Drafts {
+        let mode = if opts.focus_draft_id.is_some()
+            || matches!(opts.initial_scope, ScopeTab::Drafts | ScopeTab::Apps)
+        {
             UiMode::Search
         } else {
             UiMode::Chat
@@ -1734,7 +1757,7 @@ impl AppState {
         let trimmed = self.query.trim().to_string();
         self.selected = 0;
         self.confirm_send_draft_id = None;
-        if self.scope == ScopeTab::Drafts || trimmed.starts_with('/') {
+        if matches!(self.scope, ScopeTab::Drafts | ScopeTab::Apps) || trimmed.starts_with('/') {
             if matches!(self.items.first(), Some(ResultItem::AskAi { .. })) {
                 self.items.remove(0);
             }
@@ -1775,6 +1798,13 @@ impl AppState {
             .iter()
             .filter(|i| !matches!(i, ResultItem::AskAi { .. }))
             .collect()
+    }
+
+    pub fn top_app_match(&self) -> Option<&omafind_core::apps::AppMatch> {
+        self.items.iter().find_map(|i| match i {
+            ResultItem::App(m) => Some(m),
+            _ => None,
+        })
     }
 
     pub fn set_items(&mut self, new_items: Vec<ResultItem>) {
@@ -2162,6 +2192,12 @@ impl AppState {
                     return Some(out.join("\n"));
                 }
             }
+            PreviewContent::App(m) => {
+                return Some(format!(
+                    "{}\n{}\n{}",
+                    m.app.name, m.app.id, m.app.exec
+                ));
+            }
             PreviewContent::Artifact(a) if !a.snippet.trim().is_empty() => {
                 return Some(format!("{}\n\n{}", a.title.trim(), a.snippet.trim()));
             }
@@ -2181,6 +2217,7 @@ impl AppState {
                 };
                 Some(format!("{header}\n{}", m.snippet.trim()))
             }
+            ResultItem::App(m) => Some(format!("{}\n{}", m.app.name, m.app.exec)),
             ResultItem::Draft(entry) => Some(entry.draft.body.clone()),
             ResultItem::Artifact(a) => Some(format!("{}\n{}", a.title.trim(), a.snippet.trim())),
             ResultItem::AskAi { query } => (!query.trim().is_empty()).then(|| query.clone()),
@@ -2206,7 +2243,8 @@ mod tests {
 
     #[test]
     fn scope_tab_cycles_cleanly() {
-        assert_eq!(ScopeTab::All.next(), ScopeTab::Docs);
+        assert_eq!(ScopeTab::All.next(), ScopeTab::Apps);
+        assert_eq!(ScopeTab::Apps.next(), ScopeTab::Docs);
         assert_eq!(ScopeTab::Drafts.next(), ScopeTab::All);
         assert_eq!(ScopeTab::All.prev(), ScopeTab::Drafts);
     }

@@ -17,6 +17,9 @@ Running 'omafind' with no arguments opens the interactive TUI.
 Runtime Commands (native Rust binary):
   hud [--floating] [--with-screen] [--query <q>] [--draft <id>]
                    Launch or toggle the floating interactive omafind TUI HUD.
+  apps [query] [--json]
+                   Search installed desktop & Omarchy web apps ranked by frecency.
+  open [name]      Launch a desktop or web app natively via uwsm-app + gtk-launch.
   search <query> [--docs|--mail|--wa] [--from <sender>] [--since <days>] [--json|--tsv]
                    Hybrid FTS5 + semantic search across docs, emails, WhatsApp, and saved chats.
   ask <query> [--local|--web|--deep|--screen]

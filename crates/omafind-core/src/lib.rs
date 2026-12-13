@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod ai;
+pub mod apps;
 pub mod audit;
 pub mod chunker;
 pub mod config;

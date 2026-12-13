@@ -1265,8 +1265,8 @@ fn build_welcome_lines(
     )]));
 
     let grid = [
-        (("/digest", "Cross-channel digest"), ("/mail", "Mail & reply queue")),
-        (("/images", "Local images & Sixel"), ("/protocols", "Composable TOML recipes")),
+        (("/apps", "Launch desktop & web apps"), ("/mail", "Mail & reply queue")),
+        (("/digest", "Cross-channel digest"), ("/protocols", "Composable TOML recipes")),
         (("/screen", "Capture active window"), ("/audit", "WhatsApp Command Centre")),
         (("/drafts", "Review & send drafts"), ("/agy", "Antigravity handoff (Ctrl+G)")),
     ];
@@ -3356,6 +3356,8 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 left_spans.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
             }
             let (tag, col) = match item {
+                ResultItem::App(m) if m.app.is_webapp => ("WEB", t.cyan),
+                ResultItem::App(_) => ("APP", t.green),
                 ResultItem::Document(_) => ("DOC", t.accent),
                 ResultItem::Message(m) if m.connector == "whatsapp" => ("WA", t.green),
                 ResultItem::Message(_) => ("MAIL", t.cyan),
@@ -3374,7 +3376,11 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         .last_search_ms
         .map(|ms| format!("{ms}ms · "))
         .unwrap_or_default();
-    let right_hint = format!("{ms_tag}Tab inspect   ");
+    let right_hint = if app.top_app_match().is_some() {
+        format!("{ms_tag}Alt+Enter launch · Tab inspect   ")
+    } else {
+        format!("{ms_tag}Tab inspect   ")
+    };
     let right_w = (right_hint.chars().count() as u16).min(area.width / 2);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -3477,6 +3483,7 @@ fn slash_cmd_meta(cmd: &str, t: &ThemePalette) -> (&'static str, ratatui::style:
     match cmd {
         "/plan" | "/deep" | "/screen" => ("AI  ", t.magenta, ""),
         "/agy" => ("AI  ", t.magenta, "Ctrl+G"),
+        "/apps" | "/open" => ("RUN ", t.green, ""),
         "/search" => ("FIND", t.accent, "Ctrl+F"),
         "/docs" | "/images" | "/img" | "/mail" | "/receipts" | "/wa" | "/contacts" => ("FIND", t.accent, ""),
         "/digest" => ("MAIL", t.cyan, ""),
@@ -6359,6 +6366,7 @@ fn draw_results_list(
             ("SOURCES", format!("{hit_n} from this answer · Esc back"))
         } else {
             let hdr = match app.scope {
+                ScopeTab::Apps => "APPS",
                 ScopeTab::Docs => "DOCS",
                 ScopeTab::Images => "IMAGES",
                 ScopeTab::WhatsApp => "WHATSAPP",
@@ -6420,6 +6428,23 @@ fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRo
             title: format!("Ask \"{query}\""),
             right_meta: "Enter".into(),
         },
+        ResultItem::App(m) => {
+            let col = if m.app.is_webapp { t.cyan } else { t.green };
+            let right_meta = if m.launch_count > 0 {
+                format!("{}×", m.launch_count)
+            } else if m.app.is_webapp {
+                "web".into()
+            } else {
+                "Enter".into()
+            };
+            CompactNavRow {
+                rail_color: col,
+                tag: m.app.compact_badge(),
+                tag_color: col,
+                title: m.app.name.clone(),
+                right_meta,
+            }
+        }
         ResultItem::Draft(entry) => {
             let is_wa = entry.draft.connector == "whatsapp";
             let (tag, col) = if is_wa {
@@ -6507,6 +6532,37 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
                 t.fg_dim,
             )],
         },
+        ResultItem::App(m) => {
+            let col = if m.app.is_webapp { t.cyan } else { t.green };
+            let desc = if !m.app.comment.is_empty() {
+                m.app.comment.clone()
+            } else if !m.app.generic_name.is_empty() {
+                m.app.generic_name.clone()
+            } else if !m.app.categories.is_empty() {
+                m.app.categories.iter().take(2).cloned().collect::<Vec<_>>().join(" · ")
+            } else {
+                m.app.id.clone()
+            };
+            let right_meta = if m.launch_count > 0 {
+                format!("{}×", m.launch_count)
+            } else if m.app.is_webapp {
+                "web".into()
+            } else if m.app.terminal {
+                "term".into()
+            } else {
+                "app".into()
+            };
+            NavCard {
+                rail_color: col,
+                status_glyph: None,
+                tag: m.app.compact_badge(),
+                tag_color: col,
+                title: m.app.name.clone(),
+                right_meta,
+                right_color: Some(if m.launch_count > 0 { col } else { t.fg_dim }),
+                subtitle: vec![(desc, t.fg_dim)],
+            }
+        }
         ResultItem::Draft(entry) => {
             let is_wa = entry.draft.connector == "whatsapp";
             let (tag, col) = if is_wa {
@@ -6986,6 +7042,12 @@ fn preview_fast_sig(preview: &PreviewContent, confirm_send_draft_id: Option<&str
             e.draft.attachments.hash(&mut h);
             e.draft.body.hash(&mut h);
             e.challenge.hash(&mut h);
+        }
+        PreviewContent::App(m) => {
+            9u8.hash(&mut h);
+            m.app.id.hash(&mut h);
+            m.launch_count.hash(&mut h);
+            m.last_launched.hash(&mut h);
         }
         PreviewContent::Artifact(a) => {
             6u8.hash(&mut h);
@@ -7474,6 +7536,120 @@ fn build_preview_lines(
             }
             out
         }
+        PreviewContent::App(m) => {
+            let col = if m.app.is_webapp { t.cyan } else { t.green };
+            header_kind = if m.app.is_webapp { "WEB APP" } else { "APPLICATION" };
+            header_detail = m.app.id.clone();
+            let mut out = vec![
+                Line::from(vec![
+                    Span::styled("▎ ", Style::default().fg(col)),
+                    Span::styled(
+                        m.app.name.clone(),
+                        Style::default()
+                            .fg(t.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::raw(""),
+            ];
+            push_meta_kv(
+                &mut out,
+                "Type",
+                m.app.kind_label(),
+                Style::default().fg(col),
+                col,
+                t,
+                inner_width,
+            );
+            if !m.app.generic_name.is_empty() && m.app.generic_name != m.app.name {
+                push_meta_kv(
+                    &mut out,
+                    "Role",
+                    &m.app.generic_name,
+                    Style::default().fg(t.fg),
+                    t.border_muted,
+                    t,
+                    inner_width,
+                );
+            }
+            if !m.app.comment.is_empty() {
+                push_meta_kv(
+                    &mut out,
+                    "About",
+                    &m.app.comment,
+                    Style::default().fg(t.fg),
+                    t.border_muted,
+                    t,
+                    inner_width,
+                );
+            }
+            if !m.app.categories.is_empty() {
+                push_meta_kv(
+                    &mut out,
+                    "Tags",
+                    &m.app.categories.join(" · "),
+                    Style::default().fg(t.fg_dim),
+                    t.border_muted,
+                    t,
+                    inner_width,
+                );
+            }
+            if !m.app.exec.is_empty() {
+                push_meta_kv(
+                    &mut out,
+                    "Exec",
+                    &m.app.exec,
+                    Style::default().fg(t.fg_dim),
+                    t.border_muted,
+                    t,
+                    inner_width,
+                );
+            }
+            push_meta_kv(
+                &mut out,
+                "Desktop",
+                &short_path_display(&m.app.path),
+                Style::default().fg(t.fg_dim),
+                t.border_muted,
+                t,
+                inner_width,
+            );
+            if m.launch_count > 0 {
+                let last_str = format_compact_date(m.last_launched, false);
+                let usage = if last_str.is_empty() {
+                    format!("{} launch{}", m.launch_count, if m.launch_count == 1 { "" } else { "es" })
+                } else {
+                    format!(
+                        "{} launch{} · last {last_str}",
+                        m.launch_count,
+                        if m.launch_count == 1 { "" } else { "es" }
+                    )
+                };
+                push_meta_kv(
+                    &mut out,
+                    "History",
+                    &usage,
+                    Style::default().fg(t.accent),
+                    t.border_muted,
+                    t,
+                    inner_width,
+                );
+            }
+            out.push(Line::raw(""));
+            out.push(Line::styled(
+                "─".repeat(inner_width.min(48)),
+                Style::default().fg(t.border_muted),
+            ));
+            out.push(Line::from(vec![
+                Span::styled("Enter", Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                Span::styled(" launch via uwsm-app  ·  ", Style::default().fg(t.fg_dim)),
+                Span::styled("Ctrl+Y", Style::default().fg(t.accent)),
+                Span::styled(" copy exec  ·  ", Style::default().fg(t.fg_dim)),
+                Span::styled("Esc", Style::default().fg(t.fg)),
+                Span::styled(" back", Style::default().fg(t.fg_dim)),
+            ]));
+            out
+        }
         PreviewContent::Artifact(art) => {
             header_kind = "SAVED CHAT";
             header_detail = format_compact_date(art.updated_at, true);
@@ -7567,17 +7743,28 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Esc", "close"),
             ],
             UiMode::Chat if app.is_live_recall_open() => vec![
-                ("Enter", "open"),
+                (
+                    "Enter",
+                    if matches!(app.selected_item(), Some(ResultItem::App(_))) {
+                        "launch"
+                    } else {
+                        "open"
+                    },
+                ),
                 ("↑↓", "select"),
                 ("Tab", "scope"),
                 ("Ctrl+Y", "copy"),
                 ("Esc", "fold"),
             ],
-            UiMode::Chat if app.is_live_recall_peek() => vec![
-                ("Enter", "ask"),
-                ("Tab", "inspect hits"),
-                ("Esc", "clear"),
-            ],
+            UiMode::Chat if app.is_live_recall_peek() => {
+                let mut v = vec![("Enter", "ask")];
+                if app.top_app_match().is_some() {
+                    v.push(("Alt+Enter", "launch"));
+                }
+                v.push(("Tab", "inspect hits"));
+                v.push(("Esc", "clear"));
+                v
+            }
             UiMode::Chat if app.turns.is_empty() => {
                 let mut v = vec![("Enter", "ask"), ("/", "commands"), ("Ctrl+F", "browse")];
                 if !app.history_threads.is_empty() {
@@ -7638,7 +7825,12 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Esc", "chat"),
             ],
             UiMode::Search => {
-                let mut v = vec![("Enter", "open"), ("↑↓", "nav"), ("Tab", "scope")];
+                let open_lbl = if matches!(app.selected_item(), Some(ResultItem::App(_))) {
+                    "launch"
+                } else {
+                    "open"
+                };
+                let mut v = vec![("Enter", open_lbl), ("↑↓", "nav"), ("Tab", "scope")];
                 if app.scope == ScopeTab::Mail {
                     v.push(("←→/Ctrl+B", "filter"));
                     if matches!(app.selected_item(), Some(ResultItem::Message(m)) if m.connector == "email" || m.connector == "whatsapp") {
@@ -9010,5 +9202,65 @@ dest = "~/Documents/KIRAN/"
         );
         assert_eq!(wrapped.first().map(String::as_str), Some("hi"));
         assert_eq!(wrap_words("abcdef", 3), vec!["abc", "def"]);
+    }
+
+    #[test]
+    fn apps_split_pane_and_live_recall_peek_render_cleanly() {
+        use crate::state::TuiLaunchOptions;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let backend = TestBackend::new(100, 28);
+        let mut term = Terminal::new(backend).unwrap();
+        let discord = omafind_core::apps::AppMatch {
+            app: omafind_core::apps::DesktopApp {
+                id: "Discord".into(),
+                name: "Discord".into(),
+                generic_name: "Chat".into(),
+                comment: "Voice and text chat".into(),
+                exec: "omarchy-launch-webapp https://discord.com/channels/@me".into(),
+                categories: vec!["Network".into()],
+                keywords: vec![],
+                terminal: false,
+                is_webapp: true,
+                path: "/home/tester/.local/share/applications/Discord.desktop".into(),
+            },
+            score: 120.0,
+            launch_count: 4,
+            last_launched: 1_800_000_000,
+        };
+
+        // 1. Live Recall peek shows `[WEB] Discord` and `Alt+Enter launch` hint.
+        let mut chat_app = AppState::new(TuiLaunchOptions::default());
+        chat_app.set_query_text("discord".into());
+        chat_app.set_items(vec![
+            ResultItem::AskAi {
+                query: "discord".into(),
+            },
+            ResultItem::App(discord.clone()),
+        ]);
+        term.draw(|f| draw_ui(f, &mut chat_app)).unwrap();
+        let peek_buf = term.backend().buffer();
+        let peek_dump: String = (0..28)
+            .map(|y| (0..100).map(|x| peek_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(peek_dump.contains("[WEB] Discord"), "got:\n{peek_dump}");
+        assert!(peek_dump.contains("Alt+Enter launch"), "got:\n{peek_dump}");
+
+        // 2. `/apps` split-pane view renders APPS list + WEB APP preview card cleanly.
+        let mut apps_view = AppState::new(TuiLaunchOptions::default());
+        apps_view.mode = UiMode::Search;
+        apps_view.scope = ScopeTab::Apps;
+        apps_view.set_items(vec![ResultItem::App(discord.clone())]);
+        apps_view.set_preview(PreviewContent::App(discord));
+        term.draw(|f| draw_ui(f, &mut apps_view)).unwrap();
+        let apps_buf = term.backend().buffer();
+        let apps_dump: String = (0..28)
+            .map(|y| (0..100).map(|x| apps_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(apps_dump.contains("APPS"), "got:\n{apps_dump}");
+        assert!(apps_dump.contains("WEB APP"), "got:\n{apps_dump}");
+        assert!(apps_dump.contains("launch via uwsm-app"), "got:\n{apps_dump}");
     }
 }
