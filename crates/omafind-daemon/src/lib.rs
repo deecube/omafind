@@ -91,19 +91,27 @@ pub async fn run_daemon(
         let _ = db.reconcile_stale_running_agy_sessions();
     }
 
-    // Pre-warm `IndexStats`, recent chat threads, and `OllamaHealth` caches immediately in
-    // background so the very first client launch returns in <1ms without SQLCipher table scans.
+    // Pre-warm `IndexStats`, recent chat threads, landing `MailDigest(14, 3)`, and `OllamaHealth`
+    // caches immediately in background (dropping `db_reader` between steps so interactive queries
+    // never queue behind warm-up) so the very first client launch returns in <1ms.
     state.spawn_stats_refresh_if_needed();
     state.spawn_ai_cred_flags_refresh();
-    let warm_threads_state = Arc::clone(&state);
+    let warm_state = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
-        let gen_before = warm_threads_state.recent_threads_gen();
-        if let Ok(db) = warm_threads_state.db_reader.lock() {
-            if let Ok(rows) = db.list_chat_threads(10) {
-                warm_threads_state.store_recent_threads(gen_before, &rows);
-            }
-            // Build the in-memory vector indexes and fault in hot pages so the first
-            // interactive search after a restart doesn't pay the cold-cache cost.
+        let gen_before = warm_state.recent_threads_gen();
+        if let Ok(rows) = warm_state
+            .db_reader
+            .lock()
+            .ok()
+            .and_then(|db| db.list_chat_threads(10).ok())
+            .ok_or(())
+        {
+            warm_state.store_recent_threads(gen_before, &rows);
+        }
+        // Pre-warm landing attention digest before vector cache warm-up so Frame 1 ATTENTION
+        // arrives instantaneously without waiting on embedding blobs.
+        let _ = warm_state.refresh_mail_digest_blocking(14, 3);
+        if let Ok(db) = warm_state.db_reader.lock() {
             if let Err(e) = db.warm_read_caches() {
                 eprintln!("[omafind-d] read cache warm-up warning: {e}");
             }
@@ -129,7 +137,12 @@ pub async fn run_daemon(
 
     let make_cb = |st: &Arc<DaemonState>| -> ChangeCallback {
         let notify_state = Arc::clone(st);
-        Arc::new(move |kind| notify_state.notify_update(kind))
+        Arc::new(move |kind| {
+            notify_state.notify_update(kind);
+            if matches!(kind, "email" | "whatsapp") {
+                notify_state.spawn_mail_digest_refresh_if_needed(14, 3);
+            }
+        })
     };
 
     let mut email_listeners: Vec<(oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = Vec::new();

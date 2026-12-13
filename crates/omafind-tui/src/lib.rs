@@ -12,7 +12,10 @@ pub mod state;
 mod theme;
 mod worker;
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -51,6 +54,7 @@ impl TerminalGuard {
             stdout,
             EnterAlternateScreen,
             EnableMouseCapture,
+            EnableFocusChange,
             crossterm::cursor::Hide
         )
         .map_err(|e| format!("Failed entering alternate screen: {e}"))?;
@@ -64,6 +68,7 @@ impl TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             self.terminal.backend_mut(),
+            DisableFocusChange,
             DisableMouseCapture,
             LeaveAlternateScreen
         );
@@ -75,7 +80,8 @@ impl TerminalGuard {
         execute!(
             self.terminal.backend_mut(),
             EnterAlternateScreen,
-            EnableMouseCapture
+            EnableMouseCapture,
+            EnableFocusChange
         )
         .map_err(|e| format!("Failed re-entering alternate screen: {e}"))?;
         self.terminal
@@ -117,10 +123,11 @@ where
     let mut guard = TerminalGuard::enter()?;
     app.image_picker = img_render::init_terminal_picker();
 
-    // Coalesce initial StatusLoaded + ChatHistoryLoaded (bounded at 140ms) so Frame 1 paints
-    // all elements together in one atomic DEC Mode 2026 frame with zero pop-in jump.
+    // Coalesce initial StatusLoaded + ChatHistoryLoaded + pre-warmed AttentionDigest (bounded at
+    // 45ms; normally completes in ~2ms) so Frame 1 paints all landing sections atomically in one
+    // DEC Mode 2026 frame with zero pop-in jump.
     let mut initial_paint_pending = true;
-    let initial_settle_deadline = Instant::now() + Duration::from_millis(140);
+    let initial_settle_deadline = Instant::now() + Duration::from_millis(45);
     let mut needs_redraw = false;
     let mut token_redraw_pending = false;
     let mut last_reveal_at = Instant::now();
@@ -181,8 +188,10 @@ where
         }
 
         if initial_paint_pending {
+            let digest_settled = !app.status.running || app.status.attention_digest.is_some();
             let initial_ready = app.status.loaded
                 && app.history_loaded
+                && digest_settled
                 && (app.mode != UiMode::Search || !app.search_in_flight);
             if initial_ready || Instant::now() >= initial_settle_deadline {
                 initial_paint_pending = false;
@@ -320,6 +329,14 @@ where
         if event::poll(Duration::from_millis(poll_ms)).map_err(|e| e.to_string())? {
             loop {
                 match event::read().map_err(|e| e.to_string())? {
+                    Event::FocusGained => {
+                        // When a stashed HUD window is re-summoned, refresh status, attention
+                        // digest, and recent chats quietly in background (<2ms from daemon cache).
+                        spawn_status_refresh(tx.clone());
+                        if app.turns.is_empty() && app.mode == UiMode::Chat {
+                            worker::spawn_load_recent_chat_history(tx.clone());
+                        }
+                    }
                     Event::Resize(_, _) => {
                         if !initial_paint_pending {
                             needs_redraw = true;
@@ -346,17 +363,36 @@ where
                                 }
                                 return Ok(TuiExitAction::Done);
                             }
+                            AppAction::StashHud => {
+                                app.clear_query();
+                                app.recall_expanded = false;
+                                app.status_banner = None;
+                                if !stash_floating_hud_window() {
+                                    if let Some(jh) = app.save_task.take() {
+                                        let _ = tokio::time::timeout(Duration::from_millis(500), jh)
+                                            .await;
+                                    }
+                                    return Ok(TuiExitAction::Done);
+                                }
+                            }
                             AppAction::LaunchApp(desktop_app) => {
                                 match omafind_core::apps::launch_desktop_app(&desktop_app) {
                                     Ok(()) => {
-                                        if let Some(jh) = app.save_task.take() {
-                                            let _ = tokio::time::timeout(
-                                                Duration::from_millis(500),
-                                                jh,
-                                            )
-                                            .await;
+                                        if app.is_hud_window && stash_floating_hud_window() {
+                                            app.mode = UiMode::Chat;
+                                            app.clear_query();
+                                            app.recall_expanded = false;
+                                            app.status_banner = None;
+                                        } else {
+                                            if let Some(jh) = app.save_task.take() {
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_millis(500),
+                                                    jh,
+                                                )
+                                                .await;
+                                            }
+                                            return Ok(TuiExitAction::Done);
                                         }
-                                        return Ok(TuiExitAction::Done);
                                     }
                                     Err(err) => {
                                         app.status_banner = Some(format!("Launch failed: {err}"));
@@ -468,6 +504,72 @@ where
 
 fn find_turn_mut(app: &mut AppState, gen: u64) -> Option<&mut ChatTurn> {
     app.turns.iter_mut().rev().find(|t| t.gen == gen)
+}
+
+/// Moves the live floating `org.omarchy.omafind` HUD window into Hyprland's `special:omafind_stash`
+/// workspace via a direct UNIX socket round-trip (`<0.5 ms`) so the next `Super+Space` summon is
+/// instantaneous without cold-booting Ghostty/foot again. Returns `false` outside Hyprland.
+fn stash_floating_hud_window() -> bool {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    let (Ok(sig), Ok(rt)) = (
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE"),
+        std::env::var("XDG_RUNTIME_DIR"),
+    ) else {
+        return false;
+    };
+    if sig.is_empty() || rt.is_empty() {
+        return false;
+    }
+    let sock_path = PathBuf::from(rt)
+        .join("hypr")
+        .join(sig)
+        .join(".socket.sock");
+
+    let query = |payload: &[u8]| -> Option<Vec<u8>> {
+        let mut s = UnixStream::connect(&sock_path).ok()?;
+        let t = Some(Duration::from_millis(80));
+        let _ = s.set_read_timeout(t);
+        let _ = s.set_write_timeout(t);
+        s.write_all(payload).ok()?;
+        let mut out = Vec::with_capacity(2048);
+        s.read_to_end(&mut out).ok()?;
+        Some(out)
+    };
+
+    let clients: Vec<serde_json::Value> = query(b"j/clients")
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let Some(addr) = clients.into_iter().find_map(|c| {
+        let cls = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        let icls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("");
+        let addr = c.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        ((cls == "org.omarchy.omafind" || icls == "org.omarchy.omafind") && !addr.is_empty())
+            .then(|| addr.to_string())
+    }) else {
+        return false;
+    };
+    let active_ws_id = query(b"j/activeworkspace")
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("id").and_then(serde_json::Value::as_i64))
+        .filter(|id| *id > 0)
+        .unwrap_or(1);
+
+    let lua_wire = format!(
+        "[[BATCH]]dispatch hl.dsp.window.move({{ workspace = \"special:omafind_stash\", follow = false, window = \"address:{addr}\" }}) ; dispatch hl.dsp.focus({{ workspace = \"{active_ws_id}\" }})"
+    );
+    if let Some(resp) = query(lua_wire.as_bytes()) {
+        let txt = String::from_utf8_lossy(&resp);
+        if txt.matches("ok").count() >= 2 && !txt.contains("Invalid") && !txt.contains("unknown") {
+            return true;
+        }
+    }
+    let legacy_wire = format!(
+        "[[BATCH]]dispatch movetoworkspacesilent special:omafind_stash,address:{addr} ; dispatch workspace {active_ws_id}"
+    );
+    query(legacy_wire.as_bytes()).is_some()
 }
 
 fn apply_worker_event(

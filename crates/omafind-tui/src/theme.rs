@@ -5,8 +5,10 @@
 use omafind_core::paths::home_dir;
 use ratatui::style::Color;
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
@@ -213,22 +215,37 @@ impl ThemePalette {
     }
 }
 
-/// Queries Hyprland's live `decoration:rounding` option when running inside a Hyprland session.
+/// Queries Hyprland's live `decoration:rounding` directly over Hyprland's UNIX socket
+/// (`~0.2 ms`, avoiding a `~15 ms` `hyprctl` subprocess fork on every TUI cold start).
 /// Returns `false` (sharp corners, Omarchy's default) when rounding is 0 or Hyprland is absent.
 pub fn detect_hyprland_rounding() -> bool {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return false;
-    }
-    let Ok(out) = Command::new("hyprctl")
-        .args(["getoption", "decoration:rounding", "-j"])
-        .output()
-    else {
+    let (Ok(sig), Ok(xdg_rt)) = (
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE"),
+        std::env::var("XDG_RUNTIME_DIR"),
+    ) else {
         return false;
     };
-    if !out.status.success() {
+    if sig.is_empty() || xdg_rt.is_empty() {
         return false;
     }
-    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+    let sock_path = PathBuf::from(xdg_rt)
+        .join("hypr")
+        .join(sig)
+        .join(".socket.sock");
+    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+        return false;
+    };
+    let timeout = Some(Duration::from_millis(60));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    if stream.write_all(b"j/getoption decoration:rounding").is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(128);
+    if stream.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&buf)
         .ok()
         .and_then(|v| v.get("int").and_then(serde_json::Value::as_i64))
         .is_some_and(|n| n > 0)

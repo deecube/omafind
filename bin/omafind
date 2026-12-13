@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Zero-fork fast path for all runtime commands (eliminates readlink/dirname/cd subshells on Super+Space).
+case "${1:-}" in
+  install|update|uninstall|-h|--help) ;;
+  *)
+    if [[ -x "$HOME/.local/bin/omafind-cli" ]]; then
+      exec "$HOME/.local/bin/omafind-cli" "$@"
+    fi
+    ;;
+esac
+
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 INT_DIR="$ROOT_DIR/integration"

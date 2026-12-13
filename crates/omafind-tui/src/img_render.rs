@@ -55,10 +55,51 @@ pub fn default_headless_picker() -> Picker {
     p
 }
 
-/// Queries the active terminal (`foot`, `kitty`, `ghostty`, etc.) right after entering alternate
-/// screen + raw mode and BEFORE reading terminal input events. Falls back cleanly to half-blocks.
+/// Zero-blocking terminal graphics & font-cell detector (`~0.02 ms`):
+/// Reads exact cell pixel dimensions via `ioctl(STDOUT_FILENO, TIOCGWINSZ)` and infers native
+/// Kitty / Sixel / iTerm2 capability from standard terminal environment variables without
+/// running `Picker::from_query_stdio()`'s 30–1000 ms blocking stdin escape probe before Frame 1.
 pub fn init_terminal_picker() -> Picker {
-    Picker::from_query_stdio().unwrap_or_else(|_| default_headless_picker())
+    let font_size = query_terminal_cell_pixels().unwrap_or((10, 20));
+    let mut picker = Picker::from_fontsize(font_size);
+    picker.set_protocol_type(detect_terminal_graphics_protocol());
+    picker
+}
+
+fn query_terminal_cell_pixels() -> Option<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+        let cw = (ws.ws_xpixel / ws.ws_col).clamp(4, 64);
+        let ch = (ws.ws_ypixel / ws.ws_row).clamp(8, 128);
+        return Some((cw, ch));
+    }
+    None
+}
+
+fn detect_terminal_graphics_protocol() -> ProtocolType {
+    let term = std::env::var("TERM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let term_prog = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || term_prog == "ghostty"
+        || term == "xterm-ghostty"
+        || std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || term.contains("kitty")
+    {
+        return ProtocolType::Kitty;
+    }
+    if term.starts_with("foot") || term.contains("sixel") || term_prog == "wezterm" {
+        return ProtocolType::Sixel;
+    }
+    if term_prog.contains("iterm") {
+        return ProtocolType::Iterm2;
+    }
+    ProtocolType::Halfblocks
 }
 
 pub fn format_human_bytes(bytes: u64) -> String {

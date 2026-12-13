@@ -1077,15 +1077,15 @@ pub(crate) fn backfill_unclassified_emails(conn: &Connection) -> Result<(), Stri
 impl IndexDb {
     pub fn mail_triage_stats(&self) -> Result<MailTriageStats, String> {
         let mut stats = MailTriageStats::default();
+        // Single 100% covering-index scan over `idx_messages_cat_embedded(connector, mail_category,
+        // (embedding IS NOT NULL))` — never touches table pages carrying `body_text` or `embedding`.
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT CASE WHEN mail_category = '' THEN 'personal' ELSE mail_category END AS cat,
-                        COUNT(*),
-                        SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END)
+                "SELECT mail_category, COUNT(*), SUM(embedding IS NOT NULL)
                  FROM messages
                  WHERE connector = 'email'
-                 GROUP BY cat",
+                 GROUP BY mail_category",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -1099,10 +1099,10 @@ impl IndexDb {
             .map_err(|e| e.to_string())?;
 
         for row in rows {
-            let (cat, cnt, emb) = row.map_err(|e| e.to_string())?;
+            let (raw_cat, cnt, emb) = row.map_err(|e| e.to_string())?;
             stats.total_emails += cnt;
             stats.embedded_emails += emb;
-            match cat.as_str() {
+            match raw_cat.as_str() {
                 "receipt" => {
                     stats.receipt += cnt;
                     stats.embed_eligible_remaining += cnt.saturating_sub(emb);
@@ -2883,5 +2883,46 @@ mod tests {
         let dig_after = db.mail_digest("me@acme.org", 7, 5).expect("digest2");
         assert!(dig_after.notable_newsletters.is_empty());
         assert!(!dig_after.format_markdown().contains("High-Signal Reads"));
+    }
+
+    #[test]
+    fn mail_stats_graph_and_sender_rollup_use_covering_indexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = IndexDb::open_with_key(&dir.path().join("cov.db"), None).expect("db");
+        let explain = |sql: &str| -> String {
+            let mut stmt = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .expect("query")
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let p_stats = explain(
+            "SELECT mail_category, COUNT(*), SUM(embedding IS NOT NULL) FROM messages WHERE connector = 'email' GROUP BY mail_category",
+        );
+        assert!(
+            p_stats.contains("COVERING INDEX"),
+            "mail_triage_stats must use covering index, got: {p_stats}"
+        );
+
+        let p_graph = explain(
+            "SELECT id, thread_id, chat_or_folder, sender, recipients_json, subject, sent_at FROM messages WHERE connector = 'email'",
+        );
+        assert!(
+            p_graph.contains("COVERING INDEX"),
+            "unified_awaiting_reply graph scan must use covering index, got: {p_graph}"
+        );
+
+        let p_rollup = explain(
+            "SELECT sender, CASE WHEN mail_category = '' THEN 'personal' ELSE mail_category END AS cat, sent_at FROM messages WHERE connector = 'email'",
+        );
+        assert!(
+            p_rollup.contains("COVERING INDEX"),
+            "mail_sender_rollup must use covering index, got: {p_rollup}"
+        );
     }
 }

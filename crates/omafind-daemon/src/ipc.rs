@@ -1080,13 +1080,15 @@ async fn dispatch_request(
             Ok(DaemonResponse::MailAwaitReply { items })
         }
         DaemonRequest::MailDigest { since_days, limit } => {
+            if let Some((cached, fresh)) = state.cached_mail_digest(since_days, limit) {
+                if !fresh {
+                    state.spawn_mail_digest_refresh_if_needed(since_days, limit);
+                }
+                return Ok(DaemonResponse::MailDigest(cached));
+            }
             let st = Arc::clone(&state);
-            let user_email = state.config.connectors.own_emails_csv();
             let digest = tokio::task::spawn_blocking(move || {
-                st.db_reader
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .mail_digest(&user_email, since_days, limit)
+                st.refresh_mail_digest_blocking(since_days, limit)
             })
             .await
             .map_err(|e| e.to_string())??;

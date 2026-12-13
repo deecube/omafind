@@ -281,6 +281,9 @@ pub fn handle_key_event(
             (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
                 copy_current_context(app, None);
             }
+            (KeyCode::Char('q'), KeyModifiers::CONTROL) => {
+                return AppAction::Quit;
+            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 if app.selection.is_some_and(|s| s.has_span) {
                     copy_current_context(app, None);
@@ -316,6 +319,9 @@ pub fn handle_key_event(
         {
             copy_current_context(app, None);
             return AppAction::None;
+        }
+        (KeyCode::Char('q'), KeyModifiers::CONTROL) => {
+            return AppAction::Quit;
         }
         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
             if app.selection.is_some_and(|s| s.has_span) {
@@ -605,7 +611,11 @@ fn handle_chat_key(
                 return AppAction::None;
             }
             if app.turns.is_empty() {
-                return AppAction::Quit;
+                return if app.is_hud_window {
+                    AppAction::StashHud
+                } else {
+                    AppAction::Quit
+                };
             }
             app.status_banner = Some(
                 "Type /clear (Ctrl+L) for home, /history for chats, or Ctrl+C to quit.".into(),

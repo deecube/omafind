@@ -2265,6 +2265,7 @@ version = "0.6.0"
 dependencies = [
  "crossterm",
  "image",
+ "libc",
  "notify",
  "omafind-core",
  "ratatui",

@@ -206,11 +206,10 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
             None => (false, String::new()),
         };
 
+        // Fetch Status and pre-warmed MailDigest concurrently at t=0ms (cached <1ms in omafind-d)
+        // so Frame 1 paints INDEX + ATTENTION + RECENT together with zero pop-in jump.
         let tx_digest = tx.clone();
         tokio::spawn(async move {
-            // Defer background digest slightly so instant startup searches (/wa, /mail, Ctrl+F)
-            // never contend for the daemon's DB lock on the first interactive keystroke.
-            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
             if let Ok(DaemonResponse::MailDigest(d)) = send_ipc_request(&DaemonRequest::MailDigest {
                 since_days: 14,
                 limit: 3,
@@ -1388,7 +1387,7 @@ pub fn spawn_load_chat_history(tx: mpsc::UnboundedSender<WorkerEvent>) {
 /// Fast startup loader fetching only the top recent sessions for the Landing screen
 /// (`RECENT` displays 4 entries + `Alt+1..4`), avoiding a 100-thread JSON parse on cold launch.
 pub fn spawn_load_recent_chat_history(tx: mpsc::UnboundedSender<WorkerEvent>) {
-    spawn_load_chat_history_limit(tx, 6);
+    spawn_load_chat_history_limit(tx, 4);
 }
 
 fn spawn_load_chat_history_limit(tx: mpsc::UnboundedSender<WorkerEvent>, limit: usize) {

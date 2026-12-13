@@ -5,7 +5,7 @@ use crate::command_centre::CommandCentre;
 use omafind_connectors::whatsapp::WaSender;
 use omafind_connectors::ConnectorHealthSlot;
 use omafind_core::config::OmafindConfig;
-use omafind_core::db::{EntityIndex, IndexDb, IndexStats};
+use omafind_core::db::{EntityIndex, IndexDb, IndexStats, MailDigest};
 use omafind_core::ipc::SendOutcomePayload;
 use omafind_core::ollama::{OllamaClient, OllamaHealth};
 use omafind_core::policy::PolicyMatcher;
@@ -19,8 +19,12 @@ use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
 const OLLAMA_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const STATS_CACHE_TTL: Duration = Duration::from_secs(20);
+const MAIL_DIGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const AI_CRED_FLAGS_TTL: Duration = Duration::from_secs(60);
 const QUERY_EMBED_CACHE_CAP: usize = 64;
+
+type MailDigestCacheKey = (u32, usize);
+type MailDigestCacheEntry = (u64, Instant, MailDigest);
 
 pub(crate) struct PendingApprovalState {
     pub(crate) waiter: Option<oneshot::Sender<SendOutcomePayload>>,
@@ -54,6 +58,8 @@ pub struct DaemonState {
     health_refresh_in_flight: Arc<AtomicBool>,
     stats_cache: Mutex<Option<(u64, Instant, IndexStats)>>,
     stats_refresh_in_flight: Arc<AtomicBool>,
+    mail_digest_cache: Mutex<HashMap<MailDigestCacheKey, MailDigestCacheEntry>>,
+    mail_digest_refresh_in_flight: Arc<AtomicBool>,
     recent_threads_cache: Mutex<Option<Vec<String>>>,
     recent_threads_gen: AtomicU64,
     ai_cred_flags_cache: Mutex<Option<(Instant, bool, bool)>>,
@@ -124,6 +130,8 @@ impl DaemonState {
             health_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             stats_cache: Mutex::new(None),
             stats_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            mail_digest_cache: Mutex::new(HashMap::new()),
+            mail_digest_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             recent_threads_cache: Mutex::new(None),
             recent_threads_gen: AtomicU64::new(1),
             ai_cred_flags_cache: Mutex::new(None),
@@ -310,6 +318,64 @@ impl DaemonState {
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _ = st.refresh_stats_blocking();
+        });
+    }
+
+    /// Returns a cached `MailDigest` for `(since_days, limit)` when `update_seq` still matches.
+    /// `fresh == false` means the entry exceeded `MAIL_DIGEST_CACHE_TTL` (stale-while-revalidate),
+    /// whereas a DB write (`seq != cur_seq`) misses so explicit mutations reflect immediately.
+    pub(crate) fn cached_mail_digest(&self, since_days: u32, limit: usize) -> Option<(MailDigest, bool)> {
+        let cur_seq = self.update_seq.load(Ordering::Acquire);
+        let guard = self.mail_digest_cache.lock().ok()?;
+        let (seq, at, digest) = guard.get(&(since_days, limit))?;
+        if *seq != cur_seq {
+            return None;
+        }
+        Some((digest.clone(), at.elapsed() < MAIL_DIGEST_CACHE_TTL))
+    }
+
+    pub(crate) fn refresh_mail_digest_blocking(
+        &self,
+        since_days: u32,
+        limit: usize,
+    ) -> Result<MailDigest, String> {
+        let seq_before = self.update_seq.load(Ordering::Acquire);
+        let user_email = self.config.connectors.own_emails_csv();
+        let digest = {
+            let db = self.db_reader.lock().map_err(|e| e.to_string())?;
+            db.mail_digest(&user_email, since_days, limit)?
+        };
+        if let Ok(mut guard) = self.mail_digest_cache.lock() {
+            let replace = guard
+                .get(&(since_days, limit))
+                .is_none_or(|(prev_seq, _, _)| seq_before >= *prev_seq);
+            if replace {
+                if guard.len() >= 8 && !guard.contains_key(&(since_days, limit)) {
+                    guard.clear();
+                }
+                guard.insert((since_days, limit), (seq_before, Instant::now(), digest.clone()));
+            }
+        }
+        Ok(digest)
+    }
+
+    pub(crate) fn spawn_mail_digest_refresh_if_needed(
+        self: &Arc<Self>,
+        since_days: u32,
+        limit: usize,
+    ) {
+        if self
+            .mail_digest_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = ArcBusyFlagGuard(Arc::clone(&self.mail_digest_refresh_in_flight));
+        let st = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let _ = st.refresh_mail_digest_blocking(since_days, limit);
         });
     }
 

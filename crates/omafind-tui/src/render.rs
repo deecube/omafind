@@ -7929,7 +7929,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 } else {
                     v.push(("Ctrl+O", "health"));
                 }
-                v.push(("Esc", "quit"));
+                v.push(("Esc", if app.is_hud_window { "hide" } else { "quit" }));
                 v
             }
             UiMode::Chat => {

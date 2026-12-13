@@ -383,6 +383,13 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          -- bilateral detection): index-only GROUP BY thread_id without reading message bodies.
          CREATE INDEX IF NOT EXISTS idx_messages_thread_cover
              ON messages(connector, thread_id, archived, sender, chat_or_folder);
+         -- Covering expression & metadata indexes for email triage stats, sender rollups, and the
+         -- attention reciprocity graph: keeps all digest & stats scans 100% index-only without
+         -- decrypting multi-hundred-MB `body_text` / `embedding` table pages under SQLCipher.
+         CREATE INDEX IF NOT EXISTS idx_messages_cat_embedded
+             ON messages(connector, mail_category, (embedding IS NOT NULL));
+         CREATE INDEX IF NOT EXISTS idx_messages_email_graph
+             ON messages(connector, chat_or_folder, sender, thread_id, sent_at, mail_category, recipients_json, subject, id);
          CREATE TABLE IF NOT EXISTS mail_affinity (
              target_key TEXT PRIMARY KEY,
              affinity_score REAL NOT NULL DEFAULT 0.0,

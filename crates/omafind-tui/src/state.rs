@@ -723,6 +723,9 @@ pub enum EditorOutcome {
 pub enum AppAction {
     None,
     Quit,
+    /// Hides the floating HUD window into `special:omafind_stash` (falling back to Quit if
+    /// outside Hyprland) so the next `Super+Space` summons in <2ms without cold-booting the terminal.
+    StashHud,
     LaunchApp(omafind_core::apps::DesktopApp),
     EditDraftInEditor(Box<DraftRecord>),
     EditProtocolInEditor { name: String, path: PathBuf },
@@ -766,6 +769,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
 
 pub struct AppState {
     pub theme: ThemePalette,
+    /// True when launched inside the dedicated floating Hyprland HUD (`OMAFIND_HUD_WINDOW=1`).
+    pub is_hud_window: bool,
     pub mode: UiMode,
     pub query: String,
     pub cursor_pos: usize,
@@ -950,6 +955,7 @@ impl AppState {
         let (sixel_tx, sixel_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             theme: ThemePalette::load_live(),
+            is_hud_window: std::env::var_os("OMAFIND_HUD_WINDOW").is_some(),
             mode,
             query: initial_query,
             cursor_pos,

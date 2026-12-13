@@ -806,16 +806,144 @@ fn load_and_consume_screen_snapshot() -> (Option<String>, Option<String>) {
     ((!body.is_empty()).then_some(body), label)
 }
 
-#[tokio::main]
-async fn main() {
+fn run_async<F>(fut: F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    // Lean 2-worker Tokio runtime for CLI & TUI (avoids spawning 16–32 idle threads on every launch).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed initializing async runtime: {e}"))?;
+    rt.block_on(fut)
+}
+
+fn main() {
     // Restore standard UNIX SIGPIPE termination so `omafind search ... | head` exits quietly.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
-    let res = match cli.command {
-        None => launch_tui_session(LaunchOptions::default()).await,
+
+    // Pure synchronous fast-path for latency-critical commands (HUD toggle/launch, Apps, Context,
+    // Handoff, Daemon exec) — avoids initializing a Tokio runtime altogether.
+    let res: Result<(), String> = match cli.command {
         Some(Commands::Daemon) => delegate_to_daemon_bin(&["daemon".to_string()]),
+        Some(Commands::Context {
+            behind,
+            no_ocr,
+            region,
+            json,
+        }) => cmd_context(behind, no_ocr, region, json),
+        Some(Commands::McpSetup { dry_run }) => cmd_mcp_setup(dry_run),
+        Some(Commands::Handoff {
+            cwd,
+            query,
+            context_file,
+            print_only,
+            new_window,
+        }) => cmd_handoff(HandoffOptions {
+            cwd,
+            query,
+            context_file,
+            inline_context: None,
+            print_only,
+            new_window,
+        }),
+        Some(Commands::Hud {
+            floating,
+            with_screen,
+            query,
+            draft,
+        }) if floating || !std::io::stdout().is_terminal() => {
+            let mut owned_args = vec!["hud".to_string()];
+            if with_screen {
+                owned_args.push("--with-screen".to_string());
+            }
+            if let Some(ref q) = query {
+                owned_args.push("--query".to_string());
+                owned_args.push(q.clone());
+            }
+            if let Some(ref d) = draft {
+                owned_args.push("--draft".to_string());
+                owned_args.push(d.clone());
+            }
+            let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let force_respawn = with_screen || query.is_some() || draft.is_some();
+            launch_floating_tui("omafind", &refs, force_respawn)
+        }
+        Some(Commands::AskScreen { floating }) if floating || !std::io::stdout().is_terminal() => {
+            let snap = capture_screen_context(false, true);
+            match write_screen_snapshot(&snap) {
+                Err(e) => Err(e),
+                Ok(()) => launch_floating_tui("omafind — Ask Screen", &["hud", "--with-screen"], true),
+            }
+        }
+        Some(Commands::Apps { query, limit, json }) => {
+            let q = query.join(" ");
+            let matches = omafind_core::apps::search_desktop_apps_cached(&q, limit.max(1));
+            if json {
+                match serde_json::to_string_pretty(&matches) {
+                    Ok(s) => {
+                        println!("{s}");
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                if matches.is_empty() {
+                    if q.trim().is_empty() {
+                        println!("No launchable XDG desktop applications found.");
+                    } else {
+                        println!("No applications matching \"{}\".", q.trim());
+                    }
+                } else {
+                    for m in matches {
+                        let kind = m.app.compact_badge().trim();
+                        let uses = if m.launch_count > 0 {
+                            format!(" ({}×)", m.launch_count)
+                        } else {
+                            String::new()
+                        };
+                        let desc = if !m.app.comment.is_empty() {
+                            format!(" — {}", m.app.comment)
+                        } else if !m.app.generic_name.is_empty()
+                            && m.app.generic_name != m.app.name
+                        {
+                            format!(" — {}", m.app.generic_name)
+                        } else {
+                            String::new()
+                        };
+                        println!("[{kind:<4}] {} [{}]{uses}{desc}", m.app.name, m.app.id);
+                    }
+                }
+                Ok(())
+            }
+        }
+        Some(Commands::Open { query }) if !query.join(" ").trim().is_empty() => {
+            let q = query.join(" ").trim().to_string();
+            let matches = omafind_core::apps::search_desktop_apps_cached(&q, 5);
+            if let Some(top) = matches.first() {
+                omafind_core::apps::launch_desktop_app(&top.app).map(|()| {
+                    println!("Launched {} ({})", top.app.name, top.app.id);
+                })
+            } else {
+                Err(format!("No application matching \"{q}\"."))
+            }
+        }
+        other => run_async(dispatch_async_command(other)),
+    };
+
+    if let Err(err) = res {
+        eprintln!("[omafind] error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn dispatch_async_command(command: Option<Commands>) -> Result<(), String> {
+    match command {
+        None => launch_tui_session(LaunchOptions::default()).await,
         Some(Commands::Status { json }) => cmd_status(json).await,
         Some(Commands::Doctor) => cmd_doctor().await,
         Some(Commands::Eval { queries }) => cmd_eval(queries).await,
@@ -890,136 +1018,53 @@ async fn main() {
             limit,
             json,
         }) => cmd_thread(thread_id, limit, json).await,
-        Some(Commands::Context {
-            behind,
-            no_ocr,
-            region,
-            json,
-        }) => cmd_context(behind, no_ocr, region, json),
-        Some(Commands::AskScreen { floating }) => {
+        Some(Commands::AskScreen { .. }) => {
             let snap = capture_screen_context(false, true);
-            if let Err(e) = write_screen_snapshot(&snap) {
-                Err(e)
-            } else if floating || !std::io::stdout().is_terminal() {
-                launch_floating_tui("omafind — Ask Screen", &["hud", "--with-screen"], true)
-            } else {
-                let (screen_context_text, screen_window_label) = load_and_consume_screen_snapshot();
-                launch_tui_session(LaunchOptions {
-                    screen_context_text,
-                    screen_window_label,
-                    ..Default::default()
-                })
-                .await
-            }
+            write_screen_snapshot(&snap)?;
+            let (screen_context_text, screen_window_label) = load_and_consume_screen_snapshot();
+            launch_tui_session(LaunchOptions {
+                screen_context_text,
+                screen_window_label,
+                ..Default::default()
+            })
+            .await
         }
-        Some(Commands::Apps { query, limit, json }) => {
-            let q = query.join(" ");
-            let matches = omafind_core::apps::search_desktop_apps_cached(&q, limit.max(1));
-            if json {
-                match serde_json::to_string_pretty(&matches) {
-                    Ok(s) => {
-                        println!("{s}");
-                        Ok(())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            } else {
-                if matches.is_empty() {
-                    if q.trim().is_empty() {
-                        println!("No launchable XDG desktop applications found.");
-                    } else {
-                        println!("No applications matching \"{}\".", q.trim());
-                    }
-                } else {
-                    for m in matches {
-                        let kind = m.app.compact_badge().trim();
-                        let uses = if m.launch_count > 0 {
-                            format!(" ({}×)", m.launch_count)
-                        } else {
-                            String::new()
-                        };
-                        let desc = if !m.app.comment.is_empty() {
-                            format!(" — {}", m.app.comment)
-                        } else if !m.app.generic_name.is_empty()
-                            && m.app.generic_name != m.app.name
-                        {
-                            format!(" — {}", m.app.generic_name)
-                        } else {
-                            String::new()
-                        };
-                        println!("[{kind:<4}] {} [{}]{uses}{desc}", m.app.name, m.app.id);
-                    }
-                }
-                Ok(())
-            }
-        }
-        Some(Commands::Open { query }) => {
-            let q = query.join(" ").trim().to_string();
-            if q.is_empty() {
-                launch_tui_session(LaunchOptions {
-                    initial_scope: ScopeTab::Apps,
-                    ..Default::default()
-                })
-                .await
-            } else {
-                let matches = omafind_core::apps::search_desktop_apps_cached(&q, 5);
-                if let Some(top) = matches.first() {
-                    omafind_core::apps::launch_desktop_app(&top.app).map(|()| {
-                        println!("Launched {} ({})", top.app.name, top.app.id);
-                    })
-                } else {
-                    Err(format!("No application matching \"{q}\"."))
-                }
-            }
+        Some(Commands::Open { .. }) => {
+            launch_tui_session(LaunchOptions {
+                initial_scope: ScopeTab::Apps,
+                ..Default::default()
+            })
+            .await
         }
         Some(Commands::Hud {
-            floating,
             with_screen,
             query,
             draft,
+            ..
         }) => {
-            if floating || !std::io::stdout().is_terminal() {
-                let mut owned_args = vec!["hud".to_string()];
-                if with_screen {
-                    owned_args.push("--with-screen".to_string());
-                }
-                if let Some(ref q) = query {
-                    owned_args.push("--query".to_string());
-                    owned_args.push(q.clone());
-                }
-                if let Some(ref d) = draft {
-                    owned_args.push("--draft".to_string());
-                    owned_args.push(d.clone());
-                }
-                let refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-                let force_respawn = with_screen || query.is_some() || draft.is_some();
-                launch_floating_tui("omafind", &refs, force_respawn)
+            let (screen_context_text, screen_window_label) = if with_screen {
+                load_and_consume_screen_snapshot()
             } else {
-                let (screen_context_text, screen_window_label) = if with_screen {
-                    load_and_consume_screen_snapshot()
-                } else {
-                    (None, None)
-                };
-                let initial_scope = if draft.is_some() {
-                    ScopeTab::Drafts
-                } else {
-                    ScopeTab::All
-                };
-                launch_tui_session(LaunchOptions {
-                    initial_query: query,
-                    screen_context_text,
-                    screen_window_label,
-                    initial_scope,
-                    focus_draft_id: draft,
-                })
-                .await
-            }
+                (None, None)
+            };
+            let initial_scope = if draft.is_some() {
+                ScopeTab::Drafts
+            } else {
+                ScopeTab::All
+            };
+            launch_tui_session(LaunchOptions {
+                initial_query: query,
+                screen_context_text,
+                screen_window_label,
+                initial_scope,
+                focus_draft_id: draft,
+            })
+            .await
         }
         Some(Commands::Auth { sub }) => run_auth_command(sub).await,
         Some(Commands::Setup { non_interactive }) => setup::cmd_setup(non_interactive).await,
         Some(Commands::Drafts { sub }) => cmd_drafts(sub).await,
         Some(Commands::Mcp) => run_mcp_server().await,
-        Some(Commands::McpSetup { dry_run }) => cmd_mcp_setup(dry_run),
         Some(Commands::Roots { sub }) => cmd_roots(sub).await,
         Some(Commands::Protocol { sub }) => cmd_protocol(sub).await,
         Some(Commands::Mail { sub }) => mail::cmd_mail(sub).await,
@@ -1032,25 +1077,13 @@ async fn main() {
             follow,
             json,
         }) => cmd_audit(limit, status, follow, json).await,
-        Some(Commands::Handoff {
-            cwd,
-            query,
-            context_file,
-            print_only,
-            new_window,
-        }) => cmd_handoff(HandoffOptions {
-            cwd,
-            query,
-            context_file,
-            inline_context: None,
-            print_only,
-            new_window,
-        }),
-    };
-
-    if let Err(err) = res {
-        eprintln!("[omafind] error: {err}");
-        std::process::exit(1);
+        Some(
+            Commands::Daemon
+            | Commands::Context { .. }
+            | Commands::McpSetup { .. }
+            | Commands::Handoff { .. }
+            | Commands::Apps { .. },
+        ) => Ok(()),
     }
 }
 

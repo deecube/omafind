@@ -5,12 +5,13 @@ use omafind_core::redact::redact_secrets;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn shell_escape(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -274,8 +275,31 @@ struct HyprMonitor {
     scale: f64,
 }
 
+fn hypr_socket_path() -> Option<PathBuf> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    if sig.is_empty() || rt.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(rt).join("hypr").join(sig).join(".socket.sock"))
+}
+
+/// Sends a raw IPC request directly to Hyprland's UNIX socket (`~0.2–0.4 ms` vs `~15 ms` per
+/// `hyprctl` subprocess fork).
+fn hypr_socket_request(payload: &str) -> Option<Vec<u8>> {
+    let path = hypr_socket_path()?;
+    let mut stream = UnixStream::connect(&path).ok()?;
+    let timeout = Some(Duration::from_millis(120));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(payload.as_bytes()).ok()?;
+    let mut out = Vec::with_capacity(4096);
+    stream.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 fn focused_monitor_scale() -> f64 {
-    hyprctl_json::<Vec<HyprMonitor>>(&["monitors", "-j"])
+    hyprctl_json::<Vec<HyprMonitor>>("monitors")
         .and_then(|ms| {
             ms.into_iter()
                 .find(|m| m.focused)
@@ -285,52 +309,131 @@ fn focused_monitor_scale() -> f64 {
         .unwrap_or(1.0)
 }
 
-fn default_terminal_is_foot() -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalKind {
+    Ghostty,
+    Foot,
+    Alacritty,
+    Kitty,
+    FallbackXdg,
+}
+
+fn detect_default_terminal_kind() -> TerminalKind {
     let list_path = home_dir().join(".config/xdg-terminals.list");
     if let Ok(raw) = fs::read_to_string(list_path) {
         if let Some(first) = raw
             .lines()
             .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('-'))
         {
-            return first.to_ascii_lowercase().contains("foot");
+            let low = first.to_ascii_lowercase();
+            if low.contains("ghostty") && Path::new("/usr/bin/ghostty").is_file() {
+                return TerminalKind::Ghostty;
+            }
+            if low.contains("foot") && Path::new("/usr/bin/foot").is_file() {
+                return TerminalKind::Foot;
+            }
+            if low.contains("alacritty") && Path::new("/usr/bin/alacritty").is_file() {
+                return TerminalKind::Alacritty;
+            }
+            if low.contains("kitty") && Path::new("/usr/bin/kitty").is_file() {
+                return TerminalKind::Kitty;
+            }
+            return TerminalKind::FallbackXdg;
         }
     }
-    Path::new("/usr/bin/foot").is_file()
+    if Path::new("/usr/bin/ghostty").is_file() {
+        TerminalKind::Ghostty
+    } else if Path::new("/usr/bin/foot").is_file() {
+        TerminalKind::Foot
+    } else {
+        TerminalKind::FallbackXdg
+    }
 }
 
-fn hyprctl_json<T: for<'de> Deserialize<'de>>(args: &[&str]) -> Option<T> {
-    let out = Command::new("hyprctl").args(args).output().ok()?;
+fn find_foot_server_socket() -> Option<PathBuf> {
+    let rt = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let entries = fs::read_dir(&rt).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("foot-") && s.ends_with(".sock") {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+fn hyprctl_json<T: for<'de> Deserialize<'de>>(query: &str) -> Option<T> {
+    let wire = format!("j/{query}");
+    if let Some(raw) = hypr_socket_request(&wire) {
+        if let Ok(parsed) = serde_json::from_slice(&raw) {
+            return Some(parsed);
+        }
+    }
+    let out = Command::new("hyprctl").args([query, "-j"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     serde_json::from_slice(&out.stdout).ok()
 }
 
-/// Dispatches an Omarchy Hyprlua `hl.dsp.*` expression first (checking for `"ok"`),
-/// falling back to a standard Hyprland dispatcher when running without Hyprlua.
-fn hypr_dispatch(lua_expr: &str, legacy_dispatcher: &str, legacy_param: Option<&str>) {
-    if let Ok(out) = Command::new("hyprctl")
-        .args(["dispatch", lua_expr])
-        .output()
-    {
-        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
+/// Dispatches a list of Hyprland commands in ONE direct `[[BATCH]]` UNIX-socket round-trip
+/// (`<0.4 ms` total), trying Omarchy Hyprlua `hl.dsp.*` first and falling back cleanly to
+/// standard Hyprland dispatchers when Hyprlua is unavailable.
+fn hypr_dispatch_batch(ops: &[(&str, &str, Option<&str>)]) {
+    if ops.is_empty() {
+        return;
+    }
+    let lua_batch = ops
+        .iter()
+        .map(|(lua, _, _)| format!("dispatch {lua}"))
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let lua_wire = if ops.len() > 1 {
+        format!("[[BATCH]]{lua_batch}")
+    } else {
+        lua_batch
+    };
+    if let Some(resp) = hypr_socket_request(&lua_wire) {
+        let txt = String::from_utf8_lossy(&resp);
+        let ok_count = txt.matches("ok").count();
+        if ok_count >= ops.len() && !txt.contains("Invalid") && !txt.contains("unknown") {
             return;
         }
     }
 
-    let mut cmd = Command::new("hyprctl");
-    cmd.arg("dispatch").arg(legacy_dispatcher);
-    if let Some(p) = legacy_param {
-        cmd.arg(p);
+    let legacy_batch = ops
+        .iter()
+        .map(|(_, disp, param)| match param {
+            Some(p) => format!("dispatch {disp} {p}"),
+            None => format!("dispatch {disp}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    let legacy_wire = if ops.len() > 1 {
+        format!("[[BATCH]]{legacy_batch}")
+    } else {
+        legacy_batch
+    };
+    if hypr_socket_request(&legacy_wire).is_some() {
+        return;
     }
-    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+
+    for &(_, disp, param) in ops {
+        let mut cmd = Command::new("hyprctl");
+        cmd.arg("dispatch").arg(disp);
+        if let Some(p) = param {
+            cmd.arg(p);
+        }
+        let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 fn hypr_close_window(addr: &str) {
     let lua = format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})");
     let legacy = format!("address:{addr}");
-    hypr_dispatch(&lua, "closewindow", Some(&legacy));
+    hypr_dispatch_batch(&[(&lua, "closewindow", Some(&legacy))]);
 }
 
 fn now_epoch_ms() -> u128 {
@@ -378,7 +481,7 @@ pub fn launch_floating_tui(
     args: &[&str],
     force_respawn: bool,
 ) -> Result<(), String> {
-    if let Some(clients) = hyprctl_json::<Vec<HyprClient>>(&["clients", "-j"]) {
+    if let Some(clients) = hyprctl_json::<Vec<HyprClient>>("clients") {
         let mut matches: Vec<HyprClient> =
             clients.into_iter().filter(is_omafind_hud_client).collect();
 
@@ -395,18 +498,18 @@ pub fn launch_floating_tui(
                 hypr_close_window(addr);
                 for _ in 0..10 {
                     std::thread::sleep(std::time::Duration::from_millis(20));
-                    let still_open = hyprctl_json::<Vec<HyprClient>>(&["clients", "-j"])
+                    let still_open = hyprctl_json::<Vec<HyprClient>>("clients")
                         .is_some_and(|cs| cs.iter().any(|c| c.address == *addr));
                     if !still_open {
                         break;
                     }
                 }
             } else {
-                let active_ws_id = hyprctl_json::<HyprWorkspaceRef>(&["activeworkspace", "-j"])
+                let active_ws_id = hyprctl_json::<HyprWorkspaceRef>("activeworkspace")
                     .map(|ws| ws.id)
                     .filter(|id| *id > 0)
                     .unwrap_or(1);
-                let active_win = hyprctl_json::<HyprActiveWindow>(&["activewindow", "-j"]);
+                let active_win = hyprctl_json::<HyprActiveWindow>("activewindow");
 
                 match decide_hud_toggle_action(
                     addr,
@@ -415,65 +518,53 @@ pub fn launch_floating_tui(
                     active_win.as_ref(),
                 ) {
                     HudToggleAction::Hide => {
-                        hypr_dispatch(
-                            &format!(
-                                "hl.dsp.window.move({{ workspace = \"{OMAFIND_STASH_WORKSPACE}\", follow = false, window = \"address:{addr}\" }})"
-                            ),
-                            "movetoworkspacesilent",
-                            Some(&format!("{OMAFIND_STASH_WORKSPACE},address:{addr}")),
+                        let lua_move = format!(
+                            "hl.dsp.window.move({{ workspace = \"{OMAFIND_STASH_WORKSPACE}\", follow = false, window = \"address:{addr}\" }})"
                         );
-                        // Return focus to the active workspace so focus doesn't remain attached
-                        // to the hidden window on the special stash workspace.
-                        hypr_dispatch(
-                            &format!("hl.dsp.focus({{ workspace = \"{active_ws_id}\" }})"),
-                            "workspace",
-                            Some(&active_ws_id.to_string()),
-                        );
+                        let leg_move = format!("{OMAFIND_STASH_WORKSPACE},address:{addr}");
+                        let lua_focus = format!("hl.dsp.focus({{ workspace = \"{active_ws_id}\" }})");
+                        let leg_focus = active_ws_id.to_string();
+                        hypr_dispatch_batch(&[
+                            (&lua_move, "movetoworkspacesilent", Some(&leg_move)),
+                            (&lua_focus, "workspace", Some(&leg_focus)),
+                        ]);
                         return Ok(());
                     }
                     HudToggleAction::Summon => {
-                        hypr_dispatch(
-                            &format!(
-                                "hl.dsp.window.move({{ workspace = \"{active_ws_id}\", follow = false, window = \"address:{addr}\" }})"
-                            ),
+                        let lua_move = format!(
+                            "hl.dsp.window.move({{ workspace = \"{active_ws_id}\", follow = false, window = \"address:{addr}\" }})"
+                        );
+                        let leg_move = format!("{active_ws_id},address:{addr}");
+                        let lua_float = format!(
+                            "hl.dsp.window.float({{ action = \"on\", window = \"address:{addr}\" }})"
+                        );
+                        let lua_resize = format!(
+                            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1060, y = 680 }})"
+                        );
+                        let leg_resize = format!("exact 1060 680,address:{addr}");
+                        let lua_focus = format!("hl.dsp.focus({{ window = \"address:{addr}\" }})");
+                        let lua_center =
+                            format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})");
+                        let lua_z = format!(
+                            "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
+                        );
+                        let leg_addr = format!("address:{addr}");
+                        let leg_z = format!("top,address:{addr}");
+
+                        let mut ops: Vec<(&str, &str, Option<&str>)> = vec![(
+                            &lua_move,
                             "movetoworkspacesilent",
-                            Some(&format!("{active_ws_id},address:{addr}")),
-                        );
+                            Some(&leg_move),
+                        )];
                         if !existing.floating {
-                            hypr_dispatch(
-                                &format!(
-                                    "hl.dsp.window.float({{ action = \"on\", window = \"address:{addr}\" }})"
-                                ),
-                                "setfloating",
-                                Some(&format!("address:{addr}")),
-                            );
-                            hypr_dispatch(
-                                &format!(
-                                    "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1060, y = 680 }})"
-                                ),
-                                "resizewindowpixel",
-                                Some(&format!("exact 1060 680,address:{addr}")),
-                            );
+                            ops.push((&lua_float, "setfloating", Some(&leg_addr)));
+                            ops.push((&lua_resize, "resizewindowpixel", Some(&leg_resize)));
                         }
-                        // Focus before `centerwindow` so legacy Hyprland (where `centerwindow`
-                        // centers the active window) centers `omafind` rather than the prior window.
-                        hypr_dispatch(
-                            &format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"),
-                            "focuswindow",
-                            Some(&format!("address:{addr}")),
-                        );
-                        hypr_dispatch(
-                            &format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})"),
-                            "centerwindow",
-                            None,
-                        );
-                        hypr_dispatch(
-                            &format!(
-                                "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
-                            ),
-                            "alterzorder",
-                            Some(&format!("top,address:{addr}")),
-                        );
+                        // Focus before `centerwindow` so legacy Hyprland centers `omafind`.
+                        ops.push((&lua_focus, "focuswindow", Some(&leg_addr)));
+                        ops.push((&lua_center, "centerwindow", None));
+                        ops.push((&lua_z, "alterzorder", Some(&leg_z)));
+                        hypr_dispatch_batch(&ops);
                         return Ok(());
                     }
                 }
@@ -490,40 +581,108 @@ pub fn launch_floating_tui(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "omafind-cli".to_string());
 
-    // When launching in `foot`, pass `--window-size-pixels` scaled to the active monitor so
-    // `foot`'s very first Wayland frame matches the `1060x680` Hyprland floating rule 1:1
-    // (preventing the brief zoomed-in stretch of foot's default 700x500 initial buffer).
-    let mut cmd_args = vec!["uwsm-app".to_string(), "--".to_string()];
-    if default_terminal_is_foot() {
-        let scale = focused_monitor_scale();
-        let w_px = (1060.0 * scale).round() as u32;
-        let h_px = (680.0 * scale).round() as u32;
-        cmd_args.extend([
-            "foot".to_string(),
-            format!("--app-id={OMAFIND_APP_ID}"),
-            format!("--title={title}"),
-            format!("--window-size-pixels={w_px}x{h_px}"),
-            "-e".to_string(),
-            exe,
-        ]);
-    } else {
-        cmd_args.extend([
-            "xdg-terminal-exec".to_string(),
-            format!("--app-id={OMAFIND_APP_ID}"),
-            format!("--title={title}"),
-            "-e".to_string(),
-            exe,
-        ]);
-    }
-    cmd_args.extend(args.iter().map(|s| (*s).to_string()));
+    // Direct terminal launch bypassing `setsid` + `uwsm-app` (~56ms) + `xdg-terminal-exec` (~26ms):
+    // resolves ~/.config/xdg-terminals.list natively in <0.1ms and detaches via `libc::setsid()`.
+    let (program, mut term_args): (&str, Vec<String>) = match detect_default_terminal_kind() {
+        TerminalKind::Ghostty => (
+            "/usr/bin/ghostty",
+            vec![
+                // Dedicated HUD app-id cannot share the main GTK single-instance process; disabling
+                // GTK single-instance skips D-Bus name probing/registration on cold start.
+                "--gtk-single-instance=false".to_string(),
+                format!("--class={OMAFIND_APP_ID}"),
+                format!("--title={title}"),
+                "-e".to_string(),
+                exe,
+            ],
+        ),
+        TerminalKind::Foot => {
+            let scale = focused_monitor_scale();
+            let w_px = (1060.0 * scale).round() as u32;
+            let h_px = (680.0 * scale).round() as u32;
+            if let Some(sock) = find_foot_server_socket() {
+                if Path::new("/usr/bin/footclient").is_file() {
+                    (
+                        "/usr/bin/footclient",
+                        vec![
+                            format!("--server-socket={}", sock.display()),
+                            format!("--app-id={OMAFIND_APP_ID}"),
+                            format!("--title={title}"),
+                            format!("--window-size-pixels={w_px}x{h_px}"),
+                            exe,
+                        ],
+                    )
+                } else {
+                    (
+                        "/usr/bin/foot",
+                        vec![
+                            format!("--app-id={OMAFIND_APP_ID}"),
+                            format!("--title={title}"),
+                            format!("--window-size-pixels={w_px}x{h_px}"),
+                            "-e".to_string(),
+                            exe,
+                        ],
+                    )
+                }
+            } else {
+                (
+                    "/usr/bin/foot",
+                    vec![
+                        format!("--app-id={OMAFIND_APP_ID}"),
+                        format!("--title={title}"),
+                        format!("--window-size-pixels={w_px}x{h_px}"),
+                        "-e".to_string(),
+                        exe,
+                    ],
+                )
+            }
+        }
+        TerminalKind::Alacritty => (
+            "/usr/bin/alacritty",
+            vec![
+                "--class".to_string(),
+                OMAFIND_APP_ID.to_string(),
+                "--title".to_string(),
+                title.to_string(),
+                "-e".to_string(),
+                exe,
+            ],
+        ),
+        TerminalKind::Kitty => (
+            "/usr/bin/kitty",
+            vec![
+                format!("--class={OMAFIND_APP_ID}"),
+                format!("--title={title}"),
+                exe,
+            ],
+        ),
+        TerminalKind::FallbackXdg => (
+            "xdg-terminal-exec",
+            vec![
+                format!("--app-id={OMAFIND_APP_ID}"),
+                format!("--title={title}"),
+                "-e".to_string(),
+                exe,
+            ],
+        ),
+    };
+    term_args.extend(args.iter().map(|s| (*s).to_string()));
 
-    Command::new("setsid")
-        .args(&cmd_args)
+    let mut cmd = Command::new(program);
+    cmd.args(&term_args)
+        .env("OMAFIND_HUD_WINDOW", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Failed launching floating terminal HUD: {e}"))?;
+        .stderr(Stdio::null());
+    // Detach cleanly into its own session without spawning an external `setsid` binary.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching floating terminal HUD ({program}): {e}"))?;
 
     Ok(())
 }
