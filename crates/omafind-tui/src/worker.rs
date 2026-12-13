@@ -31,6 +31,7 @@ async fn cached_ai_credentials() -> AiCredentials {
 
 #[derive(Debug)]
 pub enum WorkerEvent {
+    ThemeUpdated(crate::theme::ThemePalette),
     StatusLoaded(DaemonStatusSnapshot),
     SearchResults {
         gen: u64,
@@ -1896,5 +1897,110 @@ pub fn spawn_mail_implicit_signal(
             skipped_above_ids,
         })
         .await;
+    });
+}
+
+/// Event-driven Omarchy theme + Hyprland rounding watcher (zero idle polling):
+/// - Watches Omarchy's theme state directories via OS inotify (`notify`) so `omarchy theme set`
+///   and symlink swaps repaint immediately, including while stashed in `special:omafind_stash`.
+/// - Listens to Hyprland's `.socket2.sock` for `configreloaded>>` so `decoration:rounding`
+///   and theme reloads take effect live without restarting `omafind`.
+pub fn spawn_omarchy_theme_watcher(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    initial: crate::theme::ThemePalette,
+) {
+    let (poke_tx, mut poke_rx) = mpsc::unbounded_channel::<()>();
+
+    // 1. Hyprland event socket (`configreloaded>>`).
+    if let (Ok(sig), Ok(xdg_rt)) = (
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE"),
+        std::env::var("XDG_RUNTIME_DIR"),
+    ) {
+        if !sig.is_empty() && !xdg_rt.is_empty() {
+            let sock_path = std::path::PathBuf::from(xdg_rt)
+                .join("hypr")
+                .join(sig)
+                .join(".socket2.sock");
+            let hypr_poke = poke_tx.clone();
+            let hypr_tx_check = tx.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                loop {
+                    if hypr_tx_check.is_closed() {
+                        break;
+                    }
+                    match tokio::net::UnixStream::connect(&sock_path).await {
+                        Ok(stream) => {
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            while !hypr_tx_check.is_closed() {
+                                line.clear();
+                                match reader.read_line(&mut line).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if line.starts_with("configreloaded>>") {
+                                            let _ = hypr_poke.send(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Hyprland socket temporarily unavailable or non-Hyprland session;
+                            // exit silently rather than spinning.
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            });
+        }
+    }
+
+    // 2. Filesystem event watcher (`notify`) over Omarchy theme directories + debounced reloader.
+    tokio::spawn(async move {
+        use notify::{RecursiveMode, Watcher};
+
+        let fs_poke = poke_tx.clone();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if res.is_ok() {
+                let _ = fs_poke.send(());
+            }
+        })
+        .ok();
+
+        let mut watched: std::collections::HashSet<std::path::PathBuf> =
+            std::collections::HashSet::new();
+        let sync_watches = |watcher: &mut Option<notify::RecommendedWatcher>,
+                            watched: &mut std::collections::HashSet<std::path::PathBuf>| {
+            if let Some(ref mut w) = watcher {
+                for dir in crate::theme::ThemePalette::watch_directories() {
+                    if watched.insert(dir.clone()) {
+                        let _ = w.watch(&dir, RecursiveMode::NonRecursive);
+                    }
+                }
+            }
+        };
+        sync_watches(&mut watcher, &mut watched);
+
+        let mut current = initial;
+        while poke_rx.recv().await.is_some() {
+            if tx.is_closed() {
+                break;
+            }
+            // Coalesce rapid symlink + file-write bursts from `omarchy theme set`.
+            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+            while poke_rx.try_recv().is_ok() {}
+            sync_watches(&mut watcher, &mut watched);
+            if let Ok(next) = tokio::task::spawn_blocking(crate::theme::ThemePalette::load_live).await
+            {
+                if next != current {
+                    current = next;
+                    if tx.send(WorkerEvent::ThemeUpdated(next)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
     });
 }

@@ -446,7 +446,7 @@ pub fn render_email_thread_lines(
 ) -> Vec<Line<'static>> {
     let reading_width = inner_width.clamp(24, MAX_READING_MEASURE);
     let mut out: Vec<Line<'static>> = Vec::new();
-    let accent = t.cyan;
+    let accent = t.accent;
 
     // Top Subject + Category + Account Envelope Banner
     if let Some(latest) = messages.last() {

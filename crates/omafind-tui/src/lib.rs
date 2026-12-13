@@ -105,10 +105,11 @@ where
     let mut app = AppState::new(opts);
     let (tx, mut rx) = mpsc::unbounded_channel::<WorkerEvent>();
 
-    // Kick off daemon status + top recent chats + optional search BEFORE entering raw mode and
-    // probing terminal graphics capabilities so IPC & keyring work overlap with startup.
+    // Kick off daemon status + top recent chats + live Omarchy theme watcher BEFORE entering raw
+    // mode and probing terminal graphics capabilities so IPC & keyring work overlap with startup.
     spawn_status_refresh(tx.clone());
     worker::spawn_load_recent_chat_history(tx.clone());
+    worker::spawn_omarchy_theme_watcher(tx.clone(), app.theme);
     if app.mode == UiMode::Search || !app.query.trim().is_empty() {
         input::trigger_search(&mut app, &tx);
     }
@@ -475,6 +476,13 @@ fn apply_worker_event(
     tx: &mpsc::UnboundedSender<WorkerEvent>,
 ) {
     match ev {
+        WorkerEvent::ThemeUpdated(new_theme) => {
+            app.theme = new_theme;
+            for turn in &mut app.turns {
+                turn.invalidate_cache();
+            }
+            app.preview_render_cache = None;
+        }
         WorkerEvent::StatusLoaded(mut snap) => {
             snap.attention_digest = snap
                 .attention_digest

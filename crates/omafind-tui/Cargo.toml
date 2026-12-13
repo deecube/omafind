@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 crossterm.workspace = true
 image.workspace = true
+notify.workspace = true
 omafind-core = { path = "../omafind-core" }
 ratatui.workspace = true
 ratatui-image.workspace = true

@@ -20,6 +20,12 @@ use ratatui::Frame;
 
 pub fn draw_ui(frame: &mut Frame<'_>, app: &mut AppState) {
     let area = frame.area();
+    // Paint the entire canvas with the active Omarchy background so dark/light live theme swaps
+    // and non-matching terminal defaults render with zero surface seams.
+    frame.render_widget(
+        Block::default().style(Style::default().bg(app.theme.bg).fg(app.theme.fg)),
+        area,
+    );
     app.last_layout = LayoutRegions {
         full_screen: area,
         ..LayoutRegions::default()
@@ -65,7 +71,7 @@ fn apply_selection_highlight(
             if is_cell_selected(x, y, sel.anchor, sel.cursor, sel.bounds) {
                 let cell = &mut buf[(x, y)];
                 cell.set_bg(t.accent);
-                cell.set_fg(t.bg);
+                cell.set_fg(t.accent_fg);
             }
         }
     }
@@ -224,7 +230,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
                 left_spans.push(Span::styled(
                     format!("ctx: {contact}"),
-                    Style::default().fg(t.cyan),
+                    Style::default().fg(t.fg),
                 ));
             } else if let Some(doc) = app.memory.active_docs.first() {
                 let name = std::path::Path::new(doc)
@@ -234,7 +240,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
                 left_spans.push(Span::styled(
                     format!("ctx: {name}"),
-                    Style::default().fg(t.accent),
+                    Style::default().fg(t.fg),
                 ));
             }
             if let Some(ref s) = app.status.stats {
@@ -262,7 +268,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                     left_spans.push(Span::styled(
                         tab.label(),
                         Style::default()
-                            .fg(t.fg_bright)
+                            .fg(t.accent)
                             .add_modifier(Modifier::BOLD),
                     ));
                 } else {
@@ -309,7 +315,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 let active = app.audit_status_filter_idx == idx;
                 let style = if active {
                     Style::default()
-                        .fg(t.fg_bright)
+                        .fg(t.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(t.fg_dim)
@@ -333,7 +339,7 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 let active = app.contacts_filter_idx == idx;
                 let style = if active {
                     Style::default()
-                        .fg(t.fg_bright)
+                        .fg(t.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(t.fg_dim)
@@ -360,9 +366,14 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
     if app.screen_context_text.is_some() {
         left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
-        left_spans.push(Span::styled("screen", Style::default().fg(t.magenta)));
+        left_spans.push(Span::styled(
+            "screen",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ));
     }
 
+    // UNIX Rule of Silence: healthy runtime metadata stays whisper-quiet muted text;
+    // reserve colored status indicators strictly for offline/degraded states.
     let mut right_spans: Vec<Span<'_>> = Vec::new();
     let compact_pill = app.mode != UiMode::Chat || area.width < 92;
     if !app.status.loaded {
@@ -374,7 +385,6 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ));
     } else if let Some(ref o) = app.status.ollama {
         if app.status.has_cloud_key {
-            right_spans.push(Span::styled("● ", Style::default().fg(t.green)));
             if compact_pill {
                 right_spans.push(Span::styled("hybrid", Style::default().fg(t.fg_dim)));
             } else {
@@ -385,7 +395,6 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ));
             }
         } else if o.reachable {
-            right_spans.push(Span::styled("● ", Style::default().fg(t.green)));
             if compact_pill {
                 right_spans.push(Span::styled("local", Style::default().fg(t.fg_dim)));
             } else {
@@ -401,10 +410,9 @@ fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         }
         if app.status.has_tavily_key {
             right_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
-            right_spans.push(Span::styled("web", Style::default().fg(t.cyan)));
+            right_spans.push(Span::styled("web", Style::default().fg(t.fg_dim)));
         }
     } else {
-        right_spans.push(Span::styled("● ", Style::default().fg(t.green)));
         right_spans.push(Span::styled("online", Style::default().fg(t.fg_dim)));
     }
     right_spans.push(Span::raw("   "));
@@ -850,7 +858,7 @@ fn build_welcome_lines(
     let mut hits: Vec<(usize, LandingJumpAction)> = Vec::new();
     let usable_w = width.clamp(36, 104);
 
-    // 1. Live Workspace Pulse (real index state — zero marketing slogans).
+    // 1. Live Workspace Pulse (real index state — zero marketing slogans or decorative rails).
     if let Some(ref s) = app.status.stats {
         out.push(Line::raw(""));
         out.push(Line::from(vec![Span::styled(
@@ -861,7 +869,6 @@ fn build_welcome_lines(
         )]));
 
         let mut pulse = vec![
-            Span::styled("▎ ", Style::default().fg(t.accent)),
             Span::styled(
                 format_comma_usize(s.document_count),
                 Style::default()
@@ -898,14 +905,11 @@ fn build_welcome_lines(
             pulse.push(Span::styled("   ·   ", Style::default().fg(t.border_muted)));
             pulse.push(Span::styled(
                 format!(
-                    " {} pending draft{} (/drafts) ",
+                    "{} pending draft{} (/drafts)",
                     s.pending_drafts_count,
                     if s.pending_drafts_count == 1 { "" } else { "s" }
                 ),
-                Style::default()
-                    .fg(t.yellow)
-                    .bg(t.bg_surface)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
             ));
         }
         out.push(Line::from(pulse));
@@ -923,28 +927,25 @@ fn build_welcome_lines(
             }
             root_spans.push(Span::styled(path.clone(), Style::default().fg(t.fg_dim)));
             if let Some(b) = badge {
-                let col = if *b == "private" { t.yellow } else { t.cyan };
                 root_spans.push(Span::styled(
                     format!(" [{b}]"),
-                    Style::default().fg(col),
+                    Style::default().fg(t.border_muted),
                 ));
             }
         }
         let roots_w: usize = root_spans.iter().map(Span::width).sum();
 
-        let max_row_w = usable_w.saturating_sub(2);
+        let max_row_w = usable_w;
         if roots_w > 0 {
-            let mut rline = vec![Span::styled("▎ ", Style::default().fg(t.border_muted))];
             if roots_w <= max_row_w {
-                rline.extend(root_spans);
+                out.push(Line::from(root_spans));
             } else {
                 let flat: String = root_spans.iter().map(|s| s.content.as_ref()).collect();
-                rline.push(Span::styled(
+                out.push(Line::styled(
                     truncate_line(&flat, max_row_w),
                     Style::default().fg(t.fg_dim),
                 ));
             }
-            out.push(Line::from(rline));
         }
 
         // Unix Rule of Silence: working connectors make zero UI noise; only surface
@@ -960,7 +961,7 @@ fn build_welcome_lines(
             .then_some(app.status.whatsapp_error.as_deref())
             .flatten();
         if email_err.is_some() || wa_err.is_some() {
-            let mut cline = vec![Span::styled("▎ ", Style::default().fg(t.red))];
+            let mut cline = Vec::new();
             match (email_err, wa_err) {
                 (Some(e), None) => {
                     cline.push(Span::styled("● ", Style::default().fg(t.red)));
@@ -1004,14 +1005,14 @@ fn build_welcome_lines(
                 .fg(t.fg_dim)
                 .add_modifier(Modifier::BOLD),
         )]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.border_muted)),
-            Span::styled("connecting to workspace index…", Style::default().fg(t.fg_dim)),
-        ]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.border_muted)),
-            Span::styled("loading local sources & connectors", Style::default().fg(t.border_muted)),
-        ]));
+        out.push(Line::styled(
+            "connecting to workspace index…",
+            Style::default().fg(t.fg_dim),
+        ));
+        out.push(Line::styled(
+            "loading local sources & connectors",
+            Style::default().fg(t.border_muted),
+        ));
     } else {
         out.push(Line::raw(""));
         out.push(Line::from(vec![Span::styled(
@@ -1021,17 +1022,17 @@ fn build_welcome_lines(
                 .add_modifier(Modifier::BOLD),
         )]));
         out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.red)),
+            Span::styled("○ ", Style::default().fg(t.red)),
             Span::styled(
                 "omafind-d is offline — local index unavailable",
                 Style::default().fg(t.fg_dim),
             ),
         ]));
         if app.show_inline_hints {
-            out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled("press Ctrl+O for diagnostics", Style::default().fg(t.border_muted)),
-            ]));
+            out.push(Line::styled(
+                "press Ctrl+O for diagnostics",
+                Style::default().fg(t.border_muted),
+            ));
         }
     }
 
@@ -1089,14 +1090,13 @@ fn build_welcome_lines(
                 );
                 hits.push((out.len(), LandingJumpAction::MailAwaitReply));
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.yellow)),
                     Span::styled(
-                        "REPLY ",
-                        Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                        "REPLY  ",
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        truncate_line(&summary, usable_w.saturating_sub(9)),
-                        Style::default().fg(t.fg),
+                        truncate_line(&summary, usable_w.saturating_sub(7)),
+                        Style::default().fg(t.fg_bright),
                     ),
                 ]));
             }
@@ -1118,14 +1118,13 @@ fn build_welcome_lines(
                 );
                 hits.push((out.len(), LandingJumpAction::Digest));
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.green)),
                     Span::styled(
-                        "WAPP  ",
-                        Style::default().fg(t.green).add_modifier(Modifier::BOLD),
+                        "WAPP   ",
+                        Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        truncate_line(&summary, usable_w.saturating_sub(9)),
-                        Style::default().fg(t.fg_dim),
+                        truncate_line(&summary, usable_w.saturating_sub(7)),
+                        Style::default().fg(t.fg),
                     ),
                 ]));
             }
@@ -1140,13 +1139,12 @@ fn build_welcome_lines(
                 );
                 hits.push((out.len(), LandingJumpAction::MailReceipts));
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.cyan)),
                     Span::styled(
-                        "RCPTS ",
-                        Style::default().fg(t.cyan).add_modifier(Modifier::BOLD),
+                        "RCPTS  ",
+                        Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        truncate_line(&summary, usable_w.saturating_sub(9)),
+                        truncate_line(&summary, usable_w.saturating_sub(7)),
                         Style::default().fg(t.fg_dim),
                     ),
                 ]));
@@ -1154,17 +1152,16 @@ fn build_welcome_lines(
             if pending_drafts > 0 {
                 hits.push((out.len(), LandingJumpAction::Drafts));
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.accent)),
                     Span::styled(
-                        "DRAFT ",
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                        "DRAFT  ",
+                        Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         format!(
                             "{pending_drafts} pending draft{} — review & send via /drafts",
                             if pending_drafts == 1 { "" } else { "s" }
                         ),
-                        Style::default().fg(t.fg_dim),
+                        Style::default().fg(t.fg),
                     ),
                 ]));
             }
@@ -1190,7 +1187,8 @@ fn build_welcome_lines(
         out.push(Line::from(rec_hdr));
 
         for (idx, th) in app.history_threads.iter().take(4).enumerate() {
-            let (badge, badge_col, clean_title) = session_channel_and_title(th, t);
+            let (badge, _, clean_title) = session_channel_and_title(th, t);
+            let is_wa = badge.trim() == "WA";
             let turn_n = th.turns.len();
             let ts = format_compact_date(th.updated_at / 1000, false);
             let meta = format!(
@@ -1198,26 +1196,27 @@ fn build_welcome_lines(
                 if turn_n == 1 { "" } else { "s" }
             );
             let meta_w = meta.chars().count();
-            // Prefix: `▎ ` (2) + `1 ` (2) + `ASK  ` (5) = 9 cols.
-            let title_budget = usable_w.saturating_sub(9 + meta_w + 3).max(16);
+            // Prefix: `1  ` (3) + optional `WA  ` (4).
+            let prefix_w = if is_wa { 7 } else { 3 };
+            let title_budget = usable_w.saturating_sub(prefix_w + meta_w + 3).max(16);
             let title_trunc = truncate_line(&clean_title, title_budget);
             let title_w = Span::raw(&title_trunc).width();
-            let gap = usable_w.saturating_sub(9 + title_w + meta_w).max(2);
+            let gap = usable_w.saturating_sub(prefix_w + title_w + meta_w).max(2);
 
-            out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
-                Span::styled(
-                    format!("{} ", idx + 1),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{badge} "),
-                    Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(title_trunc, Style::default().fg(t.fg)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(meta, Style::default().fg(t.fg_dim)),
-            ]));
+            let mut row = vec![Span::styled(
+                format!("{}  ", idx + 1),
+                Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
+            )];
+            if is_wa {
+                row.push(Span::styled(
+                    "WA  ",
+                    Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
+                ));
+            }
+            row.push(Span::styled(title_trunc, Style::default().fg(t.fg)));
+            row.push(Span::raw(" ".repeat(gap)));
+            row.push(Span::styled(meta, Style::default().fg(t.fg_dim)));
+            out.push(Line::from(row));
         }
     } else if app.status.loaded {
         let ollama_ready = app
@@ -1242,14 +1241,14 @@ fn build_welcome_lines(
             )]));
 
             let ai_badge = if ollama_ready {
-                ("ok  ", t.green, "Local Ollama chat + embed models ready")
+                ("ok  ", t.fg_dim, "Local Ollama chat + embed models ready")
             } else {
                 ("todo", t.yellow, "Local AI: run `omafind setup` (Ollama + embed model)")
             };
             let conn_badge = if any_connector {
-                ("ok  ", t.green, "Email / WhatsApp connector active")
+                ("ok  ", t.fg_dim, "Email / WhatsApp connector active")
             } else {
-                ("opt ", t.cyan, "Connect Mail / WhatsApp: `omafind auth add-email` or `add-whatsapp`")
+                ("opt ", t.fg_dim, "Connect Mail / WhatsApp: `omafind auth add-email` or `add-whatsapp`")
             };
             for (tag, col, label) in [
                 ai_badge,
@@ -1257,18 +1256,20 @@ fn build_welcome_lines(
                 ("tip ", t.accent, "Run `omafind setup` in a terminal for the full guided wizard"),
             ] {
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", Style::default().fg(t.border_muted)),
                     Span::styled(
-                        format!("{tag:<4} "),
+                        format!("{tag:<4}  "),
                         Style::default().fg(col).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(truncate_line(label, usable_w.saturating_sub(7)), Style::default().fg(t.fg_dim)),
+                    Span::styled(
+                        truncate_line(label, usable_w.saturating_sub(6)),
+                        Style::default().fg(t.fg_dim),
+                    ),
                 ]));
             }
         }
     }
 
-    // 3. Compact 2-Column Quick Jump Grid (high-signal entry points, zero prose walls).
+    // 4. Clean Borderless 2-Column Quick Jump Grid (high-signal entry points, zero vertical bar noise).
     out.push(Line::raw(""));
     out.push(Line::raw(""));
     out.push(Line::from(vec![Span::styled(
@@ -1297,46 +1298,42 @@ fn build_welcome_lines(
         .unwrap_or(10)
         + 3;
     let two_col = usable_w >= 68;
-    let col_w = (usable_w.saturating_sub(5) / 2).max(cmd_col_w + 14);
+    let col_w = (usable_w.saturating_sub(4) / 2).max(cmd_col_w + 14);
     for ((l_cmd, l_desc), (r_cmd, r_desc)) in grid {
         if two_col {
             let l_desc_trunc =
-                truncate_line(l_desc, col_w.saturating_sub(cmd_col_w + 3).max(10));
+                truncate_line(l_desc, col_w.saturating_sub(cmd_col_w + 2).max(10));
             let l_used = cmd_col_w + Span::raw(&l_desc_trunc).width();
-            let l_pad = col_w.saturating_sub(l_used).max(3);
+            let l_pad = col_w.saturating_sub(l_used).max(4);
             let r_budget = usable_w
-                .saturating_sub(2 + col_w + 3 + cmd_col_w)
+                .saturating_sub(col_w + 4 + cmd_col_w)
                 .max(10);
             let r_desc_trunc = truncate_line(r_desc, r_budget);
             out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
                 Span::styled(
                     format!("{l_cmd:<cmd_col_w$}"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.fg_bright).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(l_desc_trunc, Style::default().fg(t.fg_dim)),
                 Span::raw(" ".repeat(l_pad)),
-                Span::styled("│  ", Style::default().fg(t.border_muted)),
                 Span::styled(
                     format!("{r_cmd:<cmd_col_w$}"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.fg_bright).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(r_desc_trunc, Style::default().fg(t.fg_dim)),
             ]));
         } else {
             out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
                 Span::styled(
                     format!("{l_cmd:<cmd_col_w$}"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.fg_bright).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(l_desc, Style::default().fg(t.fg_dim)),
             ]));
             out.push(Line::from(vec![
-                Span::styled("▎ ", Style::default().fg(t.border_muted)),
                 Span::styled(
                     format!("{r_cmd:<cmd_col_w$}"),
-                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.fg_bright).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(r_desc, Style::default().fg(t.fg_dim)),
             ]));
@@ -1875,11 +1872,10 @@ fn append_turn_lines(
         }
     }
 
-    // Quiet single-line metadata footer below the answer: step count, elapsed time, and the
-    // collapsed `▸ N sources` pill. (Route/model labels live in the top-right chips & Plan card.)
+    // Quiet single-line metadata footer below the answer: route, step count, elapsed time, and
+    // collapsed `▸ N sources` toggle (no clichéd sparkle glyphs or rainbow tag noise).
     if !turn.streaming || !vis_answer.trim().is_empty() {
-        let mut meta = vec![Span::styled("✦", Style::default().fg(t.border_muted))];
-        // Privacy route tag only (`local` / `hybrid` / `cloud` / `web`), without engine details.
+        let mut meta: Vec<Span<'static>> = Vec::new();
         let route_tag = turn
             .route_label
             .split(" · ")
@@ -1888,17 +1884,12 @@ fn append_turn_lines(
             .trim()
             .to_string();
         if !route_tag.is_empty() {
-            let col = match route_tag.as_str() {
-                "local" => t.green,
-                "hybrid" => t.cyan,
-                _ => t.yellow,
-            };
-            meta.push(Span::raw(" "));
-            meta.push(Span::styled(route_tag, Style::default().fg(col)));
+            meta.push(Span::styled(route_tag, Style::default().fg(t.fg_dim)));
         }
         let sep = |meta: &mut Vec<Span<'_>>| {
-            let s = if meta.len() == 1 { " " } else { " · " };
-            meta.push(Span::styled(s, Style::default().fg(t.border_muted)));
+            if !meta.is_empty() {
+                meta.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+            }
         };
         if turn.plan.is_none() && !turn.tool_steps.is_empty() && !turn.streaming {
             let n = turn.tool_steps.len();
@@ -2927,7 +2918,7 @@ fn parse_inline_markdown(
                 if let Some(end) = after.find(delim) {
                     spans.push(Span::styled(
                         after[..end].trim().to_string(),
-                        Style::default().fg(t.accent).bg(t.bg_dark),
+                        Style::default().fg(t.accent).bg(t.bg_surface),
                     ));
                     rest = &after[end + tick_len..];
                 } else if provisional_unclosed {
@@ -2935,7 +2926,7 @@ fn parse_inline_markdown(
                     if !body.is_empty() {
                         spans.push(Span::styled(
                             body.to_string(),
-                            Style::default().fg(t.accent).bg(t.bg_dark),
+                            Style::default().fg(t.accent).bg(t.bg_surface),
                         ));
                     }
                     break;
@@ -3123,7 +3114,7 @@ fn push_meta_kv(
             if is_first {
                 is_first = false;
                 out.push(Line::from(vec![
-                    Span::styled("▎ ", rail_first),
+                    Span::styled("│ ", rail_first),
                     Span::styled(label.clone(), key_style),
                     Span::styled(chunk, val_style),
                 ]));
@@ -3485,7 +3476,7 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
         let active = tab == app.scope;
         let st = if active {
             Style::default()
-                .fg(t.fg_bright)
+                .fg(t.accent)
                 .bg(t.bg_selection)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -3513,13 +3504,13 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
         .split(rows[1]);
 
     frame.render_widget(
-        Paragraph::new(Line::from(h_spans)).style(Style::default().bg(t.bg_dark)),
+        Paragraph::new(Line::from(h_spans)).style(Style::default().bg(t.bg)),
         h_cols[0],
     );
     frame.render_widget(
         Paragraph::new(Line::styled(meta, Style::default().fg(t.fg_dim)))
             .right_aligned()
-            .style(Style::default().bg(t.bg_dark)),
+            .style(Style::default().bg(t.bg)),
         h_cols[1],
     );
 
@@ -3539,7 +3530,7 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
         app.last_layout.recall_list = panes[0];
         app.last_layout.recall_preview = panes[2];
         draw_results_list(frame, app, panes[0], true);
-        draw_floating_vdivider(frame, panes[1], t.border_muted, t.bg_dark);
+        draw_floating_vdivider(frame, panes[1], t.border_muted, t.bg);
         draw_preview_pane(frame, app, panes[2], true);
     } else {
         app.last_layout.recall_list = rows[2];
@@ -3547,19 +3538,19 @@ fn draw_live_recall_drawer(frame: &mut Frame<'_>, app: &mut AppState, area: Rect
     }
 }
 
-fn slash_cmd_meta(cmd: &str, t: &ThemePalette) -> (&'static str, ratatui::style::Color, &'static str) {
+fn slash_cmd_meta(cmd: &str) -> (&'static str, &'static str) {
     match cmd {
-        "/plan" | "/deep" | "/screen" => ("AI  ", t.magenta, ""),
-        "/agy" => ("AI  ", t.magenta, "Ctrl+G"),
-        "/apps" | "/open" => ("RUN ", t.green, ""),
-        "/search" => ("FIND", t.accent, "Ctrl+F"),
-        "/docs" | "/images" | "/img" | "/mail" | "/receipts" | "/wa" | "/contacts" => ("FIND", t.accent, ""),
-        "/digest" => ("MAIL", t.cyan, ""),
-        "/copy" => ("ACT ", t.yellow, "Ctrl+Y"),
-        "/p" | "/protocols" | "/drafts" | "/roots" | "/reindex" => ("ACT ", t.yellow, ""),
-        "/clear" | "/new" => ("SYS ", t.cyan, "Ctrl+L"),
-        "/stats" => ("SYS ", t.cyan, "Ctrl+O"),
-        _ => ("SYS ", t.cyan, ""),
+        "/plan" | "/deep" | "/screen" => ("AI  ", ""),
+        "/agy" => ("AI  ", "Ctrl+G"),
+        "/apps" | "/open" => ("RUN ", ""),
+        "/search" => ("FIND", "Ctrl+F"),
+        "/docs" | "/images" | "/img" | "/mail" | "/receipts" | "/wa" | "/contacts" => ("FIND", ""),
+        "/digest" => ("MAIL", ""),
+        "/copy" => ("ACT ", "Ctrl+Y"),
+        "/p" | "/protocols" | "/drafts" | "/roots" | "/reindex" => ("ACT ", ""),
+        "/clear" | "/new" => ("SYS ", "Ctrl+L"),
+        "/stats" => ("SYS ", "Ctrl+O"),
+        _ => ("SYS ", ""),
     }
 }
 
@@ -3632,24 +3623,24 @@ fn draw_slash_drawer(
         ));
     }
     frame.render_widget(
-        Paragraph::new(Line::from(cmd_hdr)).style(Style::default().bg(t.bg_dark)),
+        Paragraph::new(Line::from(cmd_hdr)).style(Style::default().bg(t.bg_surface)),
         hdr_cols[0],
     );
     frame.render_widget(
         Paragraph::new(Line::styled(counter_label, Style::default().fg(t.fg_dim)))
             .right_aligned()
-            .style(Style::default().bg(t.bg_dark)),
+            .style(Style::default().bg(t.bg_surface)),
         hdr_cols[1],
     );
 
-    // 3. Windowed architectural rows with left rail, semantic category tag, and right shortcut chip.
+    // 3. Windowed architectural rows with accent selection rail, quiet category label, and shortcut.
     let row_w = inset_list.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(end_idx - start_idx);
     for (rel_i, &(cmd, desc)) in matches[start_idx..end_idx].iter().enumerate() {
         let abs_i = start_idx + rel_i;
         let is_sel = abs_i == selected;
-        let row_bg = if is_sel { t.bg_selection } else { t.bg_dark };
-        let (cat, cat_col, shortcut) = slash_cmd_meta(cmd, t);
+        let row_bg = if is_sel { t.bg_selection } else { t.bg_surface };
+        let (cat, shortcut) = slash_cmd_meta(cmd);
 
         let rail = if is_sel {
             Span::styled("▎ ", Style::default().fg(t.accent).bg(row_bg))
@@ -3659,15 +3650,19 @@ fn draw_slash_drawer(
         let cat_span = Span::styled(
             format!("{cat} "),
             Style::default()
-                .fg(if is_sel { cat_col } else { lerp_color(t.bg_dark, cat_col, 0.78) })
+                .fg(if is_sel { t.accent } else { t.fg_dim })
                 .bg(row_bg)
-                .add_modifier(Modifier::BOLD),
+                .add_modifier(if is_sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         );
         let cmd_text = format!("{cmd:<11}");
         let cmd_span = Span::styled(
             cmd_text,
             Style::default()
-                .fg(if is_sel { t.fg_bright } else { t.accent })
+                .fg(if is_sel { t.accent } else { t.fg_bright })
                 .bg(row_bg)
                 .add_modifier(Modifier::BOLD),
         );
@@ -3715,7 +3710,7 @@ fn draw_slash_drawer(
     }
 
     frame.render_widget(
-        Paragraph::new(lines).style(Style::default().bg(t.bg_dark)),
+        Paragraph::new(lines).style(Style::default().bg(t.bg_surface)),
         inset_list,
     );
 }
@@ -3735,13 +3730,10 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         height: area.height,
     };
 
-    let is_slash = app.query.trim_start().starts_with('/');
     let is_streaming = app.turns.iter().any(|turn| turn.streaming);
-    let rail_color = if app.screen_context_text.is_some() {
-        t.magenta
-    } else if is_slash {
-        t.cyan
-    } else if !app.query.is_empty() || is_streaming {
+    // Consistent Omarchy focus rail: accent when actively typing, streaming, or screen-capturing,
+    // and a calm muted accent tint while idle (no mode-switching rainbow colors).
+    let rail_color = if !app.query.is_empty() || is_streaming || app.screen_context_text.is_some() {
         t.accent
     } else {
         ThemePalette::lerp(t.border_muted, t.accent, 0.35)
@@ -3828,7 +3820,7 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         }
         UiMode::Audit => {
             let n = app.filtered_audit_entries().len();
-            (Some(t.green), format!("live · {n} event{}  ", if n == 1 { "" } else { "s" }))
+            (None, format!("{n} event{}  ", if n == 1 { "" } else { "s" }))
         }
         UiMode::Contacts => {
             let n = app.filtered_contacts().len();
@@ -4129,14 +4121,12 @@ fn format_scroll_badge(scroll: u16, max_scroll: u16) -> String {
     format!("↑↓ {pct}%")
 }
 
-/// Structured 2-line architectural navigation card shared across `/search`, `/history`, and `/audit`
-/// left panes: full-height `▎` accent rail, uniform rectangular `bg_selection` highlight,
-/// exact display-width alignment, and 1-row breathing rhythm between cards.
+/// Structured 2-line architectural navigation card shared across `/search`, `/history`, `/audit`,
+/// `/contacts`, and `/protocols` left panes: uniform `▎` Omarchy accent rail on focus, quiet
+/// `bg_selection` wash, exact display-width alignment, and 1-row breathing rhythm between cards.
 struct NavCard {
-    rail_color: ratatui::style::Color,
     status_glyph: Option<(&'static str, ratatui::style::Color)>,
     tag: &'static str,
-    tag_color: ratatui::style::Color,
     title: String,
     right_meta: String,
     right_color: Option<ratatui::style::Color>,
@@ -4145,9 +4135,7 @@ struct NavCard {
 
 /// Compact 1-line navigation row used inside the inline `Live Recall` drawer.
 struct CompactNavRow {
-    rail_color: ratatui::style::Color,
     tag: &'static str,
-    tag_color: ratatui::style::Color,
     title: String,
     right_meta: String,
 }
@@ -4531,7 +4519,7 @@ fn draw_nav_card_list(
                 Span::styled(
                     "▎ ",
                     Style::default()
-                        .fg(card.rail_color)
+                        .fg(t.accent)
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 )
@@ -4562,9 +4550,9 @@ fn draw_nav_card_list(
                 let trimmed_tag = card.tag.trim_end();
                 let ts = format!("{trimmed_tag:<tag_col_w$} ");
                 prefix_w += Span::raw(ts.as_str()).width();
-                let tag_style = if is_sel || trimmed_tag == "✦ AI" {
+                let tag_style = if is_sel || trimmed_tag == "ASK" {
                     Style::default()
-                        .fg(card.tag_color)
+                        .fg(t.accent)
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD)
                 } else {
@@ -4779,7 +4767,7 @@ fn draw_compact_nav_list(
             spans.push(Span::styled(
                 "▎ ",
                 Style::default()
-                    .fg(row.rail_color)
+                    .fg(t.accent)
                     .bg(row_bg)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -4789,9 +4777,9 @@ fn draw_compact_nav_list(
 
         let tag_s = format!("{} ", row.tag);
         let tag_w = Span::raw(tag_s.as_str()).width();
-        let tag_st = if is_sel || row.tag.trim_end() == "✦ AI" {
+        let tag_st = if is_sel || row.tag.trim_end() == "ASK" {
             Style::default()
-                .fg(row.tag_color)
+                .fg(t.accent)
                 .bg(row_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
@@ -5014,7 +5002,7 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         let cards: Vec<NavCard> = filtered
             .iter()
             .map(|th| {
-                let (tag, tag_col, clean_title) = session_channel_and_title(th, &t);
+                let (tag, _tag_col, clean_title) = session_channel_and_title(th, &t);
                 let date_short = format_compact_date(th.updated_secs(), false);
                 let is_current = th.id == app.chat_id;
                 let turn_lbl = format!(
@@ -5039,10 +5027,8 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 }
 
                 NavCard {
-                    rail_color: if is_current { t.green } else { tag_col },
                     status_glyph: None,
                     tag,
-                    tag_color: tag_col,
                     title: clean_title,
                     right_meta: date_short,
                     right_color: None,
@@ -5178,8 +5164,8 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             preview_lines.push(Line::raw(""));
             render_markdown_lines(&mut preview_lines, &turn.answer, &t, inner_w);
 
-            // Quiet per-turn metadata strip
-            let mut meta = vec![Span::styled("✦ ", Style::default().fg(t.border_muted))];
+            // Quiet per-turn metadata strip (no decorative sparkle glyph)
+            let mut meta: Vec<Span<'static>> = Vec::new();
             let route = if turn.route_label.is_empty() {
                 "saved"
             } else {
@@ -5367,7 +5353,7 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             .iter()
             .map(|rec| {
                 let (icon, _, st_col) = audit_status_badge(&rec.status, &t);
-                let (verb_tag, verb_col, clean_cmd) = audit_verb_and_clean_cmd(rec, &t);
+                let (verb_tag, _verb_col, clean_cmd) = audit_verb_and_clean_cmd(rec, &t);
                 let time_short = format_compact_date(rec.created_at, true);
 
                 let mut sub: Vec<(String, ratatui::style::Color)> = vec![(
@@ -5416,10 +5402,8 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 }
 
                 NavCard {
-                    rail_color: st_col,
                     status_glyph: Some((icon, st_col)),
                     tag: verb_tag,
-                    tag_color: verb_col,
                     title: clean_cmd,
                     right_meta: time_short,
                     right_color: None,
@@ -5755,7 +5739,7 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
         let cards: Vec<NavCard> = filtered
             .iter()
             .map(|c| {
-                let (tag, _, tag_col) = contact_channel_badge(c, &t);
+                let (tag, _, _tag_col) = contact_channel_badge(c, &t);
                 let time_short = if c.last_seen > 0 {
                     format_compact_date(c.last_seen, false)
                 } else {
@@ -5786,10 +5770,8 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 }
 
                 NavCard {
-                    rail_color: tag_col,
                     status_glyph: None,
                     tag,
-                    tag_color: tag_col,
                     title: c.display_name.clone(),
                     right_meta: time_short,
                     right_color: None,
@@ -6123,10 +6105,8 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 }
 
                 NavCard {
-                    rail_color: t.yellow,
                     status_glyph: None,
                     tag: "TOML",
-                    tag_color: t.yellow,
                     title: p.name.clone(),
                     right_meta,
                     right_color: None,
@@ -6403,7 +6383,7 @@ fn draw_results_list(
     inline_recall: bool,
 ) {
     let t = app.theme;
-    let bg = if inline_recall { t.bg_dark } else { t.bg };
+    let bg = t.bg;
     let sel_idx = if app.items.is_empty() {
         0
     } else {
@@ -6465,7 +6445,7 @@ fn draw_results_list(
             let active = tab == app.mail_filter;
             let st = if active {
                 Style::default()
-                    .fg(t.fg_bright)
+                    .fg(t.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(t.fg_dim)
@@ -6577,14 +6557,11 @@ fn build_compact_result_row(
 ) -> CompactNavRow {
     match item {
         ResultItem::AskAi { query } => CompactNavRow {
-            rail_color: t.magenta,
-            tag: "✦ AI",
-            tag_color: t.magenta,
+            tag: "ASK ",
             title: format!("Ask \"{query}\""),
             right_meta: if show_hints { "Enter".into() } else { String::new() },
         },
         ResultItem::App(m) => {
-            let col = if m.app.is_webapp { t.cyan } else { t.green };
             let right_meta = if m.launch_count > 0 {
                 format!("{}×", m.launch_count)
             } else if m.app.is_webapp {
@@ -6595,50 +6572,43 @@ fn build_compact_result_row(
                 String::new()
             };
             CompactNavRow {
-                rail_color: col,
                 tag: m.app.compact_badge(),
-                tag_color: col,
                 title: m.app.name.clone(),
                 right_meta,
             }
         }
         ResultItem::Draft(entry) => {
-            let is_wa = entry.draft.connector == "whatsapp";
-            let (tag, col) = if is_wa {
-                ("WADR", t.green)
+            let tag = if entry.draft.connector == "whatsapp" {
+                "WADR"
             } else {
-                ("DRFT", t.yellow)
+                "DRFT"
             };
             let to = truncate_line(&entry.draft.to.join(", "), 18);
             CompactNavRow {
-                rail_color: col,
                 tag,
-                tag_color: col,
                 title: entry.draft.display_title(),
                 right_meta: to,
             }
         }
         ResultItem::Document(doc) => {
-            let (tag, col) = doc_format_badge(doc, t);
+            let (tag, _) = doc_format_badge(doc, t);
             CompactNavRow {
-                rail_color: col,
                 tag,
-                tag_color: col,
                 title: doc.title.clone(),
                 right_meta: format!("L{}", doc.start_line),
             }
         }
         ResultItem::Message(msg) => {
-            let (tag, col) = if msg.connector == "whatsapp" {
-                ("WA  ", t.green)
+            let tag = if msg.connector == "whatsapp" {
+                "WA  "
             } else {
                 match msg.mail_category.as_str() {
-                    "personal" => ("CORE", t.cyan),
-                    "receipt" => ("RCPT", t.yellow),
-                    "newsletter" => ("NEWS", t.accent),
-                    "automated" => ("UPDT", t.fg_dim),
-                    "promo" => ("PRMO", t.border_muted),
-                    _ => ("MAIL", t.cyan),
+                    "personal" => "CORE",
+                    "receipt" => "RCPT",
+                    "newsletter" => "NEWS",
+                    "automated" => "UPDT",
+                    "promo" => "PRMO",
+                    _ => "MAIL",
                 }
             };
             let raw_title = if msg.subject.trim().is_empty() {
@@ -6648,9 +6618,7 @@ fn build_compact_result_row(
             };
             let (clean_t, _) = clean_sender_parts(raw_title);
             CompactNavRow {
-                rail_color: col,
                 tag,
-                tag_color: col,
                 title: clean_t,
                 right_meta: format_compact_date(msg.sent_at, false),
             }
@@ -6664,9 +6632,7 @@ fn build_compact_result_row(
                 .unwrap_or(art.title.trim())
                 .to_string();
             CompactNavRow {
-                rail_color: t.magenta,
                 tag: "CHAT",
-                tag_color: t.magenta,
                 title: clean_t,
                 right_meta: format_compact_date(art.updated_at, false),
             }
@@ -6681,20 +6647,17 @@ fn build_detailed_result_card(
 ) -> NavCard {
     match item {
         ResultItem::AskAi { query } => NavCard {
-            rail_color: t.magenta,
             status_glyph: None,
-            tag: "✦ AI",
-            tag_color: t.magenta,
+            tag: "ASK ",
             title: format!("Ask \"{query}\""),
             right_meta: if show_hints { "Enter".into() } else { String::new() },
-            right_color: Some(t.magenta),
+            right_color: Some(t.accent),
             subtitle: vec![(
                 "Synthesize answer across local index & web".into(),
                 t.fg_dim,
             )],
         },
         ResultItem::App(m) => {
-            let col = if m.app.is_webapp { t.cyan } else { t.green };
             let desc = if !m.app.comment.is_empty() {
                 m.app.comment.clone()
             } else if !m.app.generic_name.is_empty() {
@@ -6714,13 +6677,11 @@ fn build_detailed_result_card(
                 "app".into()
             };
             NavCard {
-                rail_color: col,
                 status_glyph: None,
                 tag: m.app.compact_badge(),
-                tag_color: col,
                 title: m.app.name.clone(),
                 right_meta,
-                right_color: Some(if m.launch_count > 0 { col } else { t.fg_dim }),
+                right_color: Some(if m.launch_count > 0 { t.accent } else { t.fg_dim }),
                 subtitle: vec![(desc, t.fg_dim)],
             }
         }
@@ -6739,10 +6700,8 @@ fn build_detailed_result_card(
                 sub.push((excerpt, t.fg_dim));
             }
             NavCard {
-                rail_color: col,
                 status_glyph: None,
                 tag,
-                tag_color: col,
                 title: entry.draft.display_title(),
                 right_meta: entry.draft.status.clone(),
                 right_color: Some(col),
@@ -6750,7 +6709,7 @@ fn build_detailed_result_card(
             }
         }
         ResultItem::Document(doc) => {
-            let (tag, col) = doc_format_badge(doc, t);
+            let (tag, _) = doc_format_badge(doc, t);
             let dir = short_parent_dir(&doc.path);
             let excerpt = clean_preview_excerpt(&doc.snippet);
             let mut sub = Vec::new();
@@ -6764,10 +6723,8 @@ fn build_detailed_result_card(
                 sub.push((excerpt, t.fg_dim));
             }
             NavCard {
-                rail_color: col,
                 status_glyph: None,
                 tag,
-                tag_color: col,
                 title: doc.title.clone(),
                 right_meta: format!("L{}", doc.start_line),
                 right_color: None,
@@ -6775,16 +6732,16 @@ fn build_detailed_result_card(
             }
         }
         ResultItem::Message(msg) => {
-            let (tag, col) = if msg.connector == "whatsapp" {
-                ("WA  ", t.green)
+            let tag = if msg.connector == "whatsapp" {
+                "WA  "
             } else {
                 match msg.mail_category.as_str() {
-                    "personal" => ("CORE", t.cyan),
-                    "receipt" => ("RCPT", t.yellow),
-                    "newsletter" => ("NEWS", t.accent),
-                    "automated" => ("UPDT", t.fg_dim),
-                    "promo" => ("PRMO", t.border_muted),
-                    _ => ("MAIL", t.cyan),
+                    "personal" => "CORE",
+                    "receipt" => "RCPT",
+                    "newsletter" => "NEWS",
+                    "automated" => "UPDT",
+                    "promo" => "PRMO",
+                    _ => "MAIL",
                 }
             };
             let raw_title = if msg.subject.trim().is_empty() {
@@ -6833,10 +6790,8 @@ fn build_detailed_result_card(
                 sub.push((excerpt, t.fg_dim));
             }
             NavCard {
-                rail_color: col,
                 status_glyph: None,
                 tag,
-                tag_color: col,
                 title: clean_title,
                 right_meta: format_compact_date(msg.sent_at, false),
                 right_color: None,
@@ -6845,11 +6800,7 @@ fn build_detailed_result_card(
         }
         ResultItem::Artifact(art) => {
             let is_wa = art.id.contains("wa-") || art.title.trim().starts_with("[WA]");
-            let (tag, col) = if is_wa {
-                ("WA  ", t.green)
-            } else {
-                ("CHAT", t.magenta)
-            };
+            let tag = if is_wa { "WA  " } else { "CHAT" };
             let clean_t = art
                 .title
                 .trim()
@@ -6864,10 +6815,8 @@ fn build_detailed_result_card(
                 vec![(excerpt, t.fg_dim)]
             };
             NavCard {
-                rail_color: col,
                 status_glyph: None,
                 tag,
-                tag_color: col,
                 title: clean_t,
                 right_meta: format_compact_date(art.updated_at, false),
                 right_color: None,
@@ -6879,7 +6828,7 @@ fn build_detailed_result_card(
 
 fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inline_recall: bool) {
     let t = app.theme;
-    let bg = if inline_recall { t.bg_dark } else { t.bg };
+    let bg = t.bg;
     let pad_x: u16 = 3;
 
     let (header_area, body_area) = if inline_recall {
@@ -8134,21 +8083,58 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             frame.render_widget(Paragraph::new(confirm), area);
             return;
         }
-        if !(app.mode == UiMode::Search
+        let show_hints_toggle = !(app.mode == UiMode::Search
             && app.scope == ScopeTab::Mail
-            && app.mail_triage_bar_open)
-        {
-            pairs.push((
+            && app.mail_triage_bar_open);
+        let right_toggle = if show_hints_toggle {
+            Some((
                 "Alt+H",
                 if app.show_inline_hints {
                     "hide hints"
                 } else {
                     "hints"
                 },
-            ));
+            ))
+        } else {
+            None
+        };
+        let right_w = right_toggle
+            .map(|(k, d)| (k.chars().count() + 1 + d.chars().count() + 3) as u16)
+            .unwrap_or(0)
+            .min(area.width / 2);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(12), Constraint::Length(right_w)])
+            .split(area);
+
+        // Dynamically fit left-hand shortcut pairs so wide modes (like `/mail`) never clip
+        // `Esc back` or the right-aligned `Alt+H hints` toggle on 80–120 col terminals.
+        let left_budget = cols[0].width.saturating_sub(4) as usize;
+        let pair_w = |(k, d): (&str, &str)| -> usize { k.chars().count() + 1 + d.chars().count() };
+        let mut chosen: Vec<(&str, &str)> = Vec::with_capacity(pairs.len());
+        let reserve_last = if pairs.len() > 1 && pairs.last().is_some_and(|(k, _)| *k == "Esc") {
+            pairs.pop()
+        } else {
+            None
+        };
+        let last_reserve_w = reserve_last.map(|p| 3 + pair_w(p)).unwrap_or(0);
+        let mut used = 0usize;
+        for pair in pairs {
+            let need = if chosen.is_empty() { 0 } else { 3 } + pair_w(pair);
+            if used + need + last_reserve_w <= left_budget || chosen.is_empty() {
+                used += need;
+                chosen.push(pair);
+            }
         }
+        if let Some(last) = reserve_last {
+            let need = if chosen.is_empty() { 0 } else { 3 } + pair_w(last);
+            if used + need <= left_budget {
+                chosen.push(last);
+            }
+        }
+
         let mut spans = vec![Span::raw("   ")];
-        for (i, (k, desc)) in pairs.iter().enumerate() {
+        for (i, (k, desc)) in chosen.iter().enumerate() {
             if i > 0 {
                 spans.push(Span::raw("   "));
             }
@@ -8158,7 +8144,16 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Style::default().fg(t.fg_dim),
             ));
         }
-        Line::from(spans)
+        frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
+        if let Some((k, desc)) = right_toggle {
+            let r_line = Line::from(vec![
+                Span::styled(k, Style::default().fg(t.fg)),
+                Span::styled(format!(" {desc}"), Style::default().fg(t.fg_dim)),
+                Span::raw("   "),
+            ]);
+            frame.render_widget(Paragraph::new(r_line).right_aligned(), cols[1]);
+        }
+        return;
     };
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -8171,15 +8166,12 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
 
     let inner_w = popup.width.saturating_sub(6) as usize;
     let label_w = 13usize;
-    let val_w = inner_w.saturating_sub(label_w + 3).max(16);
+    let val_w = inner_w.saturating_sub(label_w + 1).max(16);
     let kv_row = |label: &str, spans: Vec<Span<'static>>| -> Line<'static> {
-        let mut row = vec![
-            Span::styled("▎ ", Style::default().fg(t.border_muted)),
-            Span::styled(
-                format!("{label:<label_w$}"),
-                Style::default().fg(t.fg_dim),
-            ),
-        ];
+        let mut row = vec![Span::styled(
+            format!("{label:<label_w$}"),
+            Style::default().fg(t.fg_dim),
+        )];
         row.extend(spans);
         Line::from(row)
     };
@@ -8187,7 +8179,7 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                "✦ omafind",
+                "omafind",
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ·  ", Style::default().fg(t.border_muted)),
@@ -8208,13 +8200,10 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
     if app.status.running {
         lines.push(kv_row(
             "Daemon",
-            vec![
-                Span::styled("● ", Style::default().fg(t.green)),
-                Span::styled(
-                    format!("running (pid {})", app.status.pid.unwrap_or(0)),
-                    Style::default().fg(t.fg_bright),
-                ),
-            ],
+            vec![Span::styled(
+                format!("running (pid {})", app.status.pid.unwrap_or(0)),
+                Style::default().fg(t.fg_bright),
+            )],
         ));
     } else {
         lines.push(kv_row(
@@ -8238,22 +8227,20 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
         let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
         lines.push(kv_row(
             "Index",
-            vec![
-                Span::styled(
-                    format!(
-                        "{} docs · {} chunks · {} drafts",
-                        format_comma_usize(s.document_count),
-                        format_comma_usize(s.chunk_count),
-                        s.pending_drafts_count
-                    ),
-                    Style::default().fg(t.fg),
+            vec![Span::styled(
+                format!(
+                    "{} docs · {} chunks · {} drafts",
+                    format_comma_usize(s.document_count),
+                    format_comma_usize(s.chunk_count),
+                    s.pending_drafts_count
                 ),
-            ],
+                Style::default().fg(t.fg),
+            )],
         ));
         lines.push(kv_row(
             "Vectors",
             vec![
-                Span::styled(bar, Style::default().fg(t.cyan)),
+                Span::styled(bar, Style::default().fg(t.accent)),
                 Span::styled(
                     format!(
                         "  {pct}% ({}/{})",
@@ -8302,33 +8289,29 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
     }
 
     if let Some(ref o) = app.status.ollama {
-        let dot_col = if o.reachable && o.has_chat_model && o.has_embed_model {
-            t.green
-        } else if o.reachable {
-            t.yellow
-        } else {
-            t.red
-        };
+        let healthy = o.reachable && o.has_chat_model && o.has_embed_model;
         let chat_lbl = if o.has_chat_model { "ready" } else { "missing" };
         let emb_lbl = if o.has_embed_model { "ready" } else { "missing" };
-        lines.push(kv_row(
-            "Ollama",
-            vec![
-                Span::styled("● ", Style::default().fg(dot_col)),
-                Span::styled(
-                    truncate_line(
-                        &format!(
-                            "{} · chat {} ({chat_lbl}) · embed {} ({emb_lbl})",
-                            if o.reachable { "online" } else { "offline" },
-                            o.chat_model,
-                            o.embed_model
-                        ),
-                        val_w,
-                    ),
-                    Style::default().fg(t.fg),
+        let mut o_spans = Vec::new();
+        if !healthy {
+            o_spans.push(Span::styled(
+                "● ",
+                Style::default().fg(if o.reachable { t.yellow } else { t.red }),
+            ));
+        }
+        o_spans.push(Span::styled(
+            truncate_line(
+                &format!(
+                    "{} · chat {} ({chat_lbl}) · embed {} ({emb_lbl})",
+                    if o.reachable { "online" } else { "offline" },
+                    o.chat_model,
+                    o.embed_model
                 ),
-            ],
+                val_w,
+            ),
+            Style::default().fg(t.fg),
         ));
+        lines.push(kv_row("Ollama", o_spans));
     }
 
     let cloud_lbl = if app.status.ai_provider_label.is_empty() {
@@ -8340,26 +8323,17 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
     };
     lines.push(kv_row(
         "Cloud AI",
-        vec![
-            Span::styled(
-                if app.status.has_cloud_key { "● " } else { "· " },
-                Style::default().fg(if app.status.has_cloud_key { t.green } else { t.fg_dim }),
-            ),
-            Span::styled(truncate_line(&cloud_lbl, val_w), Style::default().fg(t.fg)),
-        ],
+        vec![Span::styled(
+            truncate_line(&cloud_lbl, val_w),
+            Style::default().fg(if app.status.has_cloud_key { t.fg } else { t.fg_dim }),
+        )],
     ));
     lines.push(kv_row(
         "Tavily Web",
-        vec![
-            Span::styled(
-                if app.status.has_tavily_key { "● " } else { "· " },
-                Style::default().fg(if app.status.has_tavily_key { t.cyan } else { t.fg_dim }),
-            ),
-            Span::styled(
-                if app.status.has_tavily_key { "enabled" } else { "disabled" },
-                Style::default().fg(t.fg),
-            ),
-        ],
+        vec![Span::styled(
+            if app.status.has_tavily_key { "enabled" } else { "disabled" },
+            Style::default().fg(if app.status.has_tavily_key { t.fg } else { t.fg_dim }),
+        )],
     ));
     let email_diag = if !app.status.email_enabled {
         "off".to_string()
@@ -8413,7 +8387,7 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
             "Last Query",
             vec![Span::styled(
                 format!("{ms} ms"),
-                Style::default().fg(t.accent),
+                Style::default().fg(t.fg_bright),
             )],
         ));
     }
@@ -8428,11 +8402,17 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
         ]));
     }
 
+    // Match Hyprland's live `decoration:rounding` (`0` = sharp Plain corners, Omarchy default).
+    let border_type = if t.rounded_corners {
+        BorderType::Rounded
+    } else {
+        BorderType::Plain
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type)
         .border_style(Style::default().fg(t.accent))
-        .style(Style::default().bg(t.bg_surface).fg(t.fg))
+        .style(Style::default().bg(t.bg).fg(t.fg))
         .padding(Padding::new(2, 2, 1, 1));
 
     frame.render_widget(
@@ -9195,7 +9175,7 @@ dest = "~/Documents/KIRAN/"
         let py = p_app.last_layout.prompt.y;
         for row_y in py..py + 3 {
             assert_eq!(p_buf[(3, row_y)].symbol(), "▎");
-            assert_eq!(p_buf[(3, row_y)].fg, p_app.theme.cyan);
+            assert_eq!(p_buf[(3, row_y)].fg, p_app.theme.accent);
         }
         assert_eq!(p_buf[(6, py + 1)].symbol(), "❯");
         assert_eq!(p_buf[(8, py + 1)].symbol(), "/");
@@ -9581,5 +9561,133 @@ dest = "~/Documents/KIRAN/"
         assert!(app.show_inline_hints);
         handle_key_event(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
         assert!(!app.show_inline_hints);
+    }
+
+    #[test]
+    fn omarchy_design_principles_invariants_hold_across_light_and_dark_themes() {
+        use crate::state::TuiLaunchOptions;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let latte = ThemePalette::parse_colors_toml(
+            r##"
+mode = "light"
+accent = "#1e66f5"
+selection = "#ccd0da"
+muted = "#acb0be"
+background = "#eff1f5"
+dark_background = "#e3e4e8"
+lighter_background = "#dce0e8"
+foreground = "#4c4f69"
+dark_foreground = "#9ca0b0"
+light_foreground = "#5c5f77"
+bright_foreground = "#4c4f69"
+red = "#d20f39"
+"##,
+        );
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app = AppState::new(TuiLaunchOptions::default());
+        app.theme = latte;
+        app.status.loaded = true;
+        app.status.running = true;
+        app.status.has_cloud_key = true;
+        app.status.has_tavily_key = true;
+        app.status.ai_provider_label = "groq".into();
+        app.status.ollama = Some(omafind_core::ollama::OllamaHealth {
+            enabled: true,
+            url: "http://127.0.0.1:11434".into(),
+            reachable: true,
+            chat_model: "qwen3.5:2b".into(),
+            embed_model: "nomic-embed-text".into(),
+            has_chat_model: true,
+            has_embed_model: true,
+            available_models: Vec::new(),
+        });
+        app.status.stats = Some(omafind_core::db::IndexStats {
+            document_count: 100,
+            chunk_count: 200,
+            embedded_chunks_count: 200,
+            email_count: 40,
+            whatsapp_count: 12,
+            ..Default::default()
+        });
+
+        // 1. Landing canvas fills light theme background uniformly, omits `✦` sparkles,
+        // omits decorative `▎` rails on static Home rows, and stays silent (no green LED dot).
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 0)].bg, latte.bg);
+        assert_eq!(buf[(79, 23)].bg, latte.bg);
+        let top_row: String = (0..80).map(|x| buf[(x, 1)].symbol()).collect();
+        assert!(top_row.contains("hybrid"));
+        assert!(!top_row.contains('●'), "healthy top bar must not show LED dot:\n{top_row}");
+        let body_dump: String = (3..app.last_layout.prompt.y)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!body_dump.contains('✦'), "must not render AI sparkle glyphs:\n{body_dump}");
+        assert!(
+            !body_dump.contains('▎'),
+            "static landing rows must not carry decorative ▎ rails:\n{body_dump}"
+        );
+
+        // 2. Observability modal matches Hyprland rounding (`false` -> sharp `┌`, `true` -> `╭`)
+        // and carries no `✦` or `▎` row spam.
+        app.show_observability = true;
+        app.theme.rounded_corners = false;
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let m_sharp = term.backend().buffer();
+        let modal_rect = app.last_layout.modal;
+        let sharp_dump: String = (modal_rect.y..modal_rect.y + modal_rect.height)
+            .map(|y| {
+                (modal_rect.x..modal_rect.x + modal_rect.width)
+                    .map(|x| m_sharp[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sharp_dump.contains('┌') && sharp_dump.contains('┐'), "expected sharp modal border:\n{sharp_dump}");
+        assert!(!sharp_dump.contains('╭'), "must not force rounded corners when rounding=0:\n{sharp_dump}");
+        assert!(!sharp_dump.contains('✦') && !sharp_dump.contains('▎'), "modal must not contain ✦ or ▎:\n{sharp_dump}");
+
+        app.theme.rounded_corners = true;
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let m_round = term.backend().buffer();
+        let round_dump: String = (0..24)
+            .map(|y| (0..80).map(|x| m_round[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(round_dump.contains('╭') && round_dump.contains('╮'), "expected rounded modal border when rounding>0:\n{round_dump}");
+
+        // 3. Narrow 80-col `/mail` footer never clips `Esc back` or right-aligned `Alt+H hints`.
+        app.show_observability = false;
+        app.mode = UiMode::Search;
+        app.scope = ScopeTab::Mail;
+        app.configured_mail_accounts = vec![
+            ("primary".into(), "iCloud".into()),
+            ("gmail".into(), "Gmail".into()),
+        ];
+        app.items = vec![ResultItem::Message(omafind_core::db::MessageHit {
+            id: "em-1".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t-1".into(),
+            sender: "Alice <alice@example.org>".into(),
+            subject: "Quick question".into(),
+            sent_at: 1_796_900_000,
+            sensitivity: "private_local".into(),
+            snippet: "Can we sync tomorrow?".into(),
+            attachments: Vec::new(),
+            score: 10.0,
+            archived: false,
+            mail_category: "personal".into(),
+        })];
+        term.draw(|f| draw_ui(f, &mut app)).unwrap();
+        let mail_buf = term.backend().buffer();
+        let footer_row: String = (0..80).map(|x| mail_buf[(x, 22)].symbol()).collect();
+        assert!(
+            footer_row.contains("Esc back") && footer_row.contains("Alt+H hints"),
+            "narrow /mail footer must keep Esc back and right-aligned Alt+H hints visible:\n{footer_row}"
+        );
     }
 }
