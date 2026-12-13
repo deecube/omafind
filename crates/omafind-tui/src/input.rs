@@ -274,6 +274,10 @@ pub fn handle_key_event(
 
     if app.show_observability {
         match (key.code, key.modifiers) {
+            (KeyCode::Char('h'), KeyModifiers::ALT) | (KeyCode::F(1), _) => {
+                app.show_inline_hints = !app.show_inline_hints;
+                app.preview_render_cache = None;
+            }
             (KeyCode::Char('y'), KeyModifiers::CONTROL) => {
                 copy_current_context(app, None);
             }
@@ -333,6 +337,11 @@ pub fn handle_key_event(
     app.clear_selection();
 
     match (key.code, key.modifiers) {
+        (KeyCode::Char('h'), KeyModifiers::ALT) | (KeyCode::F(1), _) => {
+            app.show_inline_hints = !app.show_inline_hints;
+            app.preview_render_cache = None;
+            return AppAction::None;
+        }
         (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
             app.show_observability = true;
             return AppAction::None;
@@ -2042,7 +2051,7 @@ fn execute_slash_command(
                  Shortcuts:\n\
                  - `Ctrl+L` clear to home   ·   `Alt+←` back   ·   `Esc` fold/back/quit (on home)\n\
                  - `Drag` / `Double-click` select & copy   ·   `Ctrl+Y` copy view   ·   `Ctrl+S` sources\n\
-                 - `Ctrl+T` trace/plan   ·   `Ctrl+F` browse   ·   `↑`/`↓` scroll/history   ·   `Ctrl+W` del word",
+                 - `Ctrl+T` trace/plan   ·   `Ctrl+F` browse   ·   `Alt+H` / `F1` inline hints   ·   `↑`/`↓` scroll/history   ·   `Ctrl+W` del word",
             ));
             app.chat_auto_scroll = true;
             AppAction::None

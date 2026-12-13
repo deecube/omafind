@@ -440,6 +440,7 @@ pub fn render_email_thread_lines(
     messages: &[MessageRecord],
     inner_width: usize,
     expand_quotes: bool,
+    show_inline_hints: bool,
     t: &ThemePalette,
     format_date: impl Fn(i64) -> String,
 ) -> Vec<Line<'static>> {
@@ -741,7 +742,7 @@ pub fn render_email_thread_lines(
                     Span::styled(format!("[{num}] "), Style::default().fg(accent)),
                     Span::styled(clean, dim_style),
                 ];
-                if is_latest && fidx == 0 {
+                if show_inline_hints && is_latest && fidx == 0 {
                     fspans.push(Span::styled(
                         "   Alt+O open",
                         Style::default().fg(t.border_muted),
@@ -754,16 +755,22 @@ pub fn render_email_thread_lines(
         // Quiet 1-line fold indicator when quoted history or legal disclaimers are collapsed
         if !expand_quotes && seg.folded_line_count > 0 {
             out.push(Line::raw(""));
+            let fold_msg = if show_inline_hints {
+                format!(
+                    "⋯ {} line{} of quoted history & footer folded  (Alt+Q to expand)",
+                    seg.folded_line_count,
+                    if seg.folded_line_count == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "⋯ {} line{} of quoted history & footer folded",
+                    seg.folded_line_count,
+                    if seg.folded_line_count == 1 { "" } else { "s" }
+                )
+            };
             out.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled(
-                    format!(
-                        "⋯ {} line{} of quoted history & footer folded  (Alt+Q to expand)",
-                        seg.folded_line_count,
-                        if seg.folded_line_count == 1 { "" } else { "s" }
-                    ),
-                    Style::default().fg(t.border_muted),
-                ),
+                Span::styled(fold_msg, Style::default().fg(t.border_muted)),
             ]));
         }
 
@@ -847,11 +854,30 @@ Links:
             envelope_json: r#"{"account":"gmail","to_addrs":["debdeep2007@gmail.com"]}"#.into(),
         };
 
+        let folded_quiet = render_email_thread_lines(
+            &rec.subject,
+            std::slice::from_ref(&rec),
+            90,
+            false,
+            false,
+            &t,
+            |_| "Today".into(),
+        );
+        let quiet_txt: String = folded_quiet
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(quiet_txt.contains("folded"));
+        assert!(!quiet_txt.contains("Alt+Q to expand"));
+        assert!(!quiet_txt.contains("Alt+O open"));
+
         let folded = render_email_thread_lines(
             &rec.subject,
             std::slice::from_ref(&rec),
             90,
             false,
+            true,
             &t,
             |_| "Today".into(),
         );
@@ -866,6 +892,7 @@ Links:
             &rec.subject,
             std::slice::from_ref(&rec),
             90,
+            true,
             true,
             &t,
             |_| "Today".into(),

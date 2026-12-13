@@ -446,6 +446,7 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     } else {
         let show_tools = app.show_tool_details;
         let show_sources = app.show_sources;
+        let show_hints = app.show_inline_hints;
         let source_focus = app.source_focus;
         for (idx, turn) in app.turns.iter().enumerate() {
             if idx > 0 {
@@ -464,6 +465,7 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     if c.width == inner_width
                         && c.show_tools == show_tools
                         && c.show_sources == show_sources
+                        && c.show_hints == show_hints
                         && c.use_sixel == use_sixel
                         && c.focused_src == focused_src
                     {
@@ -491,6 +493,7 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     inner_width,
                     show_tools,
                     show_sources,
+                    show_hints,
                     use_sixel,
                     font_size,
                     focused_src,
@@ -509,6 +512,7 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     width: inner_width,
                     show_tools,
                     show_sources,
+                    show_hints,
                     use_sixel,
                     focused_src,
                     lines: turn_lines,
@@ -526,6 +530,7 @@ fn draw_chat_transcript(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     inner_width,
                     show_tools,
                     show_sources,
+                    show_hints,
                     use_sixel,
                     font_size,
                     focused_src,
@@ -976,8 +981,13 @@ fn build_welcome_lines(
                     cline.push(Span::styled("IMAP failed", Style::default().fg(t.fg_dim)));
                     cline.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
                     cline.push(Span::styled("● ", Style::default().fg(t.red)));
+                    let wa_lbl = if app.show_inline_hints {
+                        "WA failed (Ctrl+O)"
+                    } else {
+                        "WA failed"
+                    };
                     cline.push(Span::styled(
-                        truncate_line("WA failed (Ctrl+O)", max_row_w.saturating_sub(19)),
+                        truncate_line(wa_lbl, max_row_w.saturating_sub(19)),
                         Style::default().fg(t.fg_dim),
                     ));
                 }
@@ -1017,10 +1027,12 @@ fn build_welcome_lines(
                 Style::default().fg(t.fg_dim),
             ),
         ]));
-        out.push(Line::from(vec![
-            Span::styled("▎ ", Style::default().fg(t.border_muted)),
-            Span::styled("press Ctrl+O for diagnostics", Style::default().fg(t.border_muted)),
-        ]));
+        if app.show_inline_hints {
+            out.push(Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(t.border_muted)),
+                Span::styled("press Ctrl+O for diagnostics", Style::default().fg(t.border_muted)),
+            ]));
+        }
     }
 
     // 2. Attention Now (high-signal digest highlights: pending replies, recent receipts, drafts).
@@ -1038,19 +1050,20 @@ fn build_welcome_lines(
         {
             out.push(Line::raw(""));
             out.push(Line::raw(""));
-            let hdr_right = "Alt+D digest  ·  /mail reply";
-            let hdr_gap = usable_w.saturating_sub(9 + hdr_right.chars().count()).max(2);
             hits.push((out.len(), LandingJumpAction::Digest));
-            out.push(Line::from(vec![
-                Span::styled(
-                    "ATTENTION",
-                    Style::default()
-                        .fg(t.fg_dim)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" ".repeat(hdr_gap)),
-                Span::styled(hdr_right, Style::default().fg(t.border_muted)),
-            ]));
+            let mut attn_hdr = vec![Span::styled(
+                "ATTENTION",
+                Style::default()
+                    .fg(t.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if app.show_inline_hints {
+                let hdr_right = "Alt+D digest  ·  /mail reply";
+                let hdr_gap = usable_w.saturating_sub(9 + hdr_right.chars().count()).max(2);
+                attn_hdr.push(Span::raw(" ".repeat(hdr_gap)));
+                attn_hdr.push(Span::styled(hdr_right, Style::default().fg(t.border_muted)));
+            }
+            out.push(Line::from(attn_hdr));
 
             if let Some(first) = dig.awaiting_reply.first() {
                 let n = dig.awaiting_reply.len();
@@ -1162,18 +1175,19 @@ fn build_welcome_lines(
     if !app.history_threads.is_empty() {
         out.push(Line::raw(""));
         out.push(Line::raw(""));
-        let hdr_right = "Alt+1–4 resume  ·  /history";
-        let hdr_gap = usable_w.saturating_sub(6 + hdr_right.chars().count()).max(2);
-        out.push(Line::from(vec![
-            Span::styled(
-                "RECENT",
-                Style::default()
-                    .fg(t.fg_dim)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" ".repeat(hdr_gap)),
-            Span::styled(hdr_right, Style::default().fg(t.border_muted)),
-        ]));
+        let mut rec_hdr = vec![Span::styled(
+            "RECENT",
+            Style::default()
+                .fg(t.fg_dim)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if app.show_inline_hints {
+            let hdr_right = "Alt+1–4 resume  ·  /history";
+            let hdr_gap = usable_w.saturating_sub(6 + hdr_right.chars().count()).max(2);
+            rec_hdr.push(Span::raw(" ".repeat(hdr_gap)));
+            rec_hdr.push(Span::styled(hdr_right, Style::default().fg(t.border_muted)));
+        }
+        out.push(Line::from(rec_hdr));
 
         for (idx, th) in app.history_threads.iter().take(4).enumerate() {
             let (badge, badge_col, clean_title) = session_channel_and_title(th, t);
@@ -1264,11 +1278,16 @@ fn build_welcome_lines(
             .add_modifier(Modifier::BOLD),
     )]));
 
+    let agy_desc = if app.show_inline_hints {
+        "Antigravity handoff (Ctrl+G)"
+    } else {
+        "Antigravity handoff"
+    };
     let grid = [
         (("/apps", "Launch desktop & web apps"), ("/mail", "Mail & reply queue")),
         (("/digest", "Cross-channel digest"), ("/protocols", "Composable TOML recipes")),
         (("/screen", "Capture active window"), ("/audit", "WhatsApp Command Centre")),
-        (("/drafts", "Review & send drafts"), ("/agy", "Antigravity handoff (Ctrl+G)")),
+        (("/drafts", "Review & send drafts"), ("/agy", agy_desc)),
     ];
     // Reserve max command width + 3 spaces so long commands like `/protocols` never crowd descriptions.
     let cmd_col_w = grid
@@ -1489,6 +1508,7 @@ fn append_turn_lines(
     width: usize,
     show_tool_details: bool,
     show_sources: bool,
+    show_hints: bool,
     use_sixel: bool,
     font_size: (u16, u16),
     focused_src: Option<usize>,
@@ -1594,7 +1614,16 @@ fn append_turn_lines(
     // Live architectural DAG Execution Plan visualizer (expanded while running or on Ctrl+T;
     // collapses cleanly to a single crisp summary bar once completed).
     if let Some(ref plan) = turn.plan {
-        render_plan_progress_card(out, plan, turn.streaming, show_tool_details, turn.started_at, t, width);
+        render_plan_progress_card(
+            out,
+            plan,
+            turn.streaming,
+            show_tool_details,
+            show_hints,
+            turn.started_at,
+            t,
+            width,
+        );
     }
 
     out.push(Line::raw(""));
@@ -1624,10 +1653,12 @@ fn append_turn_lines(
             spans.extend(flat_braille_lattice_spans(turn.started_at, 3, t));
             spans.push(Span::raw("  "));
             spans.extend(shimmer_text_spans(&label, turn.started_at, t));
-            spans.push(Span::styled(
-                format!("  {}  ·  Esc cancel", format_elapsed_live(turn.started_at)),
-                Style::default().fg(t.fg_dim),
-            ));
+            let elapsed_lbl = if show_hints {
+                format!("  {}  ·  Esc cancel", format_elapsed_live(turn.started_at))
+            } else {
+                format!("  {}", format_elapsed_live(turn.started_at))
+            };
+            spans.push(Span::styled(elapsed_lbl, Style::default().fg(t.fg_dim)));
             out.push(Line::from(spans));
         }
     } else if !vis_answer.trim().is_empty() {
@@ -1740,7 +1771,7 @@ fn append_turn_lines(
                 Span::styled(line.to_string(), Style::default().fg(t.fg)),
             ]));
         }
-        if is_editable {
+        if is_editable && show_hints {
             out.push(Line::from(vec![Span::styled(
                 "▎ ",
                 Style::default().fg(t.border_muted),
@@ -1771,16 +1802,19 @@ fn append_turn_lines(
             hdr_parts.push(format!("{web_n} web"));
         }
         out.push(Line::raw(""));
-        let hint = if focused_src.is_some() {
-            "   ↑↓ select · Enter open · o external · y copy · Esc done"
-        } else {
-            "   Ctrl+S select"
-        };
-        out.push(Line::from(vec![
+        let mut src_hdr = vec![
             Span::styled("SOURCES  ", Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD)),
             Span::styled(hdr_parts.join(" · "), Style::default().fg(t.border_muted)),
-            Span::styled(hint, Style::default().fg(t.border_muted)),
-        ]));
+        ];
+        if show_hints {
+            let hint = if focused_src.is_some() {
+                "   ↑↓ select · Enter open · o external · y copy · Esc done"
+            } else {
+                "   Ctrl+S select"
+            };
+            src_hdr.push(Span::styled(hint, Style::default().fg(t.border_muted)));
+        }
+        out.push(Line::from(src_hdr));
         for (idx, src) in entries.iter().enumerate() {
             let focused = focused_src == Some(idx);
             let cited = turn.answer_cites(&src.cite);
@@ -1793,7 +1827,8 @@ fn append_turn_lines(
                 }
             };
             let action = source_action_hint(src);
-            let action_w = if focused { action.chars().count() + 3 } else { 0 };
+            let show_action = focused && show_hints;
+            let action_w = if show_action { action.chars().count() + 3 } else { 0 };
             let sub_w = if src.subtitle.is_empty() {
                 0
             } else {
@@ -1827,7 +1862,9 @@ fn append_turn_lines(
                 ));
             }
             if focused {
-                spans.push(Span::styled(format!("   {action}"), style(t.accent)));
+                if show_action {
+                    spans.push(Span::styled(format!("   {action}"), style(t.accent)));
+                }
                 let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
                 if used < width {
                     spans.push(Span::styled(" ".repeat(width - used), style(t.fg_dim)));
@@ -1890,10 +1927,17 @@ fn append_turn_lines(
         if !turn.streaming && total_sources > 0 {
             meta.push(Span::raw("  "));
             let arrow = if show_sources { "▾" } else { "▸" };
-            let src_label = format!(
-                " {arrow} {total_sources} source{} · Ctrl+S ",
-                if total_sources == 1 { "" } else { "s" }
-            );
+            let src_label = if show_hints {
+                format!(
+                    " {arrow} {total_sources} source{} · Ctrl+S ",
+                    if total_sources == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    " {arrow} {total_sources} source{} ",
+                    if total_sources == 1 { "" } else { "s" }
+                )
+            };
             meta.push(Span::styled(
                 src_label,
                 Style::default()
@@ -1901,7 +1945,7 @@ fn append_turn_lines(
                     .bg(t.bg_surface),
             ));
         }
-        if !turn.streaming && turn.plan.is_none() && !turn.tool_steps.is_empty() {
+        if show_hints && !turn.streaming && turn.plan.is_none() && !turn.tool_steps.is_empty() {
             let hint = if show_tool_details {
                 "  ·  Ctrl+T hide trace"
             } else {
@@ -1931,11 +1975,13 @@ fn push_plan_fallback_chip(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_plan_progress_card(
     out: &mut Vec<Line<'_>>,
     plan: &omafind_core::agent::PlanSnapshot,
     streaming: bool,
     expanded: bool,
+    show_hints: bool,
     started_at: Option<std::time::Instant>,
     t: &ThemePalette,
     width: usize,
@@ -1979,10 +2025,12 @@ fn render_plan_progress_card(
             started_at,
             t,
         ));
-        row.push(Span::styled(
-            format!("  {}  ·  Esc cancel", format_elapsed_live(started_at)),
-            Style::default().fg(t.border_muted),
-        ));
+        let comp_lbl = if show_hints {
+            format!("  {}  ·  Esc cancel", format_elapsed_live(started_at))
+        } else {
+            format!("  {}", format_elapsed_live(started_at))
+        };
+        row.push(Span::styled(comp_lbl, Style::default().fg(t.border_muted)));
         out.push(Line::from(row));
         return;
     }
@@ -2039,10 +2087,12 @@ fn render_plan_progress_card(
             format!("  ·  ✓ {done_total}/{total} steps{compile_tag}"),
             Style::default().fg(t.fg_dim),
         ));
-        spans.push(Span::styled(
-            "  ·  Ctrl+T inspect",
-            Style::default().fg(t.border_muted),
-        ));
+        if show_hints {
+            spans.push(Span::styled(
+                "  ·  Ctrl+T inspect",
+                Style::default().fg(t.border_muted),
+            ));
+        }
         out.push(Line::from(spans));
         return;
     }
@@ -2086,7 +2136,7 @@ fn render_plan_progress_card(
         format!("  {done_total}/{total}{compile_tag}"),
         Style::default().fg(t.fg_dim),
     ));
-    if !streaming && expanded {
+    if show_hints && !streaming && expanded {
         header.push(Span::styled(
             "  ·  Ctrl+T fold",
             Style::default().fg(t.border_muted),
@@ -2208,10 +2258,12 @@ fn render_plan_progress_card(
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             ));
             srow.extend(shimmer_text_spans(&synth_label, started_at, t));
-            srow.push(Span::styled(
-                format!("  {}  ·  Esc cancel", format_elapsed_live(started_at)),
-                Style::default().fg(t.border_muted),
-            ));
+            let run_lbl = if show_hints {
+                format!("  {}  ·  Esc cancel", format_elapsed_live(started_at))
+            } else {
+                format!("  {}", format_elapsed_live(started_at))
+            };
+            srow.push(Span::styled(run_lbl, Style::default().fg(t.border_muted)));
         }
         PlanStepStatus::Completed => {
             srow.push(Span::styled("✓  ", Style::default().fg(t.green)));
@@ -3340,8 +3392,10 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         left_spans.push(Span::styled(
             if is_searching {
                 "searching local index…"
-            } else {
+            } else if app.show_inline_hints {
                 "0 local matches  ·  Enter ask AI"
+            } else {
+                "0 local matches"
             },
             Style::default().fg(t.fg_dim),
         ));
@@ -3372,14 +3426,20 @@ fn draw_live_recall_peek(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         }
     }
 
-    let ms_tag = app
-        .last_search_ms
-        .map(|ms| format!("{ms}ms · "))
-        .unwrap_or_default();
-    let right_hint = if app.top_app_match().is_some() {
-        format!("{ms_tag}Alt+Enter launch · Tab inspect   ")
+    let right_hint = if app.show_inline_hints {
+        let ms_tag = app
+            .last_search_ms
+            .map(|ms| format!("{ms}ms · "))
+            .unwrap_or_default();
+        if app.top_app_match().is_some() {
+            format!("{ms_tag}Alt+Enter launch · Tab inspect   ")
+        } else {
+            format!("{ms_tag}Tab inspect   ")
+        }
     } else {
-        format!("{ms_tag}Tab inspect   ")
+        app.last_search_ms
+            .map(|ms| format!("{ms}ms   "))
+            .unwrap_or_default()
     };
     let right_w = (right_hint.chars().count() as u16).min(area.width / 2);
     let cols = Layout::default()
@@ -3551,20 +3611,20 @@ fn draw_slash_drawer(
             Constraint::Length(counter_label.chars().count() as u16 + 1),
         ])
         .split(inset_hdr);
+    let mut cmd_hdr = vec![Span::styled(
+        "  COMMANDS",
+        Style::default()
+            .fg(t.fg_dim)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.show_inline_hints {
+        cmd_hdr.push(Span::styled(
+            "   ↑↓ select  ·  Tab complete  ·  Enter run",
+            Style::default().fg(t.border_muted),
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "  COMMANDS",
-                Style::default()
-                    .fg(t.fg_dim)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "   ↑↓ select  ·  Tab complete  ·  Enter run",
-                Style::default().fg(t.border_muted),
-            ),
-        ]))
-        .style(Style::default().bg(t.bg_dark)),
+        Paragraph::new(Line::from(cmd_hdr)).style(Style::default().bg(t.bg_dark)),
         hdr_cols[0],
     );
     frame.render_widget(
@@ -3604,7 +3664,7 @@ fn draw_slash_drawer(
                 .add_modifier(Modifier::BOLD),
         );
 
-        let right_chip = if shortcut.is_empty() {
+        let right_chip = if !app.show_inline_hints || shortcut.is_empty() {
             String::new()
         } else {
             format!("  {shortcut} ")
@@ -3707,11 +3767,29 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     };
 
     let (hint_dot, right_hint) = match app.mode {
-        UiMode::Chat if app.is_live_recall_open() => (None, "↑↓ browse · Esc fold  ".to_string()),
-        UiMode::Chat if app.is_live_recall_peek() => (None, "Enter ask  ".to_string()),
+        UiMode::Chat if app.is_live_recall_open() => (
+            None,
+            if app.show_inline_hints {
+                "↑↓ browse · Esc fold  ".to_string()
+            } else {
+                String::new()
+            },
+        ),
+        UiMode::Chat if app.is_live_recall_peek() => (
+            None,
+            if app.show_inline_hints {
+                "Enter ask  ".to_string()
+            } else {
+                String::new()
+            },
+        ),
         UiMode::Chat if !app.chat_auto_scroll && app.chat_max_scroll > 0 => (
             None,
-            format!("↑ {}/{} · PgDn bottom  ", app.chat_scroll, app.chat_max_scroll),
+            if app.show_inline_hints {
+                format!("↑ {}/{} · PgDn bottom  ", app.chat_scroll, app.chat_max_scroll)
+            } else {
+                format!("↑ {}/{}  ", app.chat_scroll, app.chat_max_scroll)
+            },
         ),
         UiMode::Chat if !app.turns.is_empty() => (
             None,
@@ -3804,7 +3882,13 @@ fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         UiMode::History => "Filter saved chats by title, prompt, or answer…",
         UiMode::Audit => "Filter triggers by verb, command, /ok code, or trace…",
         UiMode::Contacts => "Filter contacts by name, email, handle, or alias…",
-        UiMode::Protocols => "Filter recipes — or type a name + Ctrl+N to create…",
+        UiMode::Protocols => {
+            if app.show_inline_hints {
+                "Filter recipes — or type a name + Ctrl+N to create…"
+            } else {
+                "Filter or name a recipe…"
+            }
+        }
     };
 
     let lead_glyph = if scroll_byte > 0 { "‹" } else { "❯" };
@@ -4910,8 +4994,10 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             },
             if app.query.trim().is_empty() {
                 "Ask a question in Chat to start your history."
-            } else {
+            } else if app.show_inline_hints {
                 "Press Esc to clear filter."
+            } else {
+                ""
             },
             &t,
             t.bg,
@@ -4992,22 +5078,22 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 inner_w,
             );
         }
-        let mut sub = vec![
-            Span::styled(
-                format!(
-                    "{} turn{}",
-                    th.turns.len(),
-                    if th.turns.len() == 1 { "" } else { "s" }
-                ),
-                Style::default().fg(t.fg_dim),
+        let mut sub = vec![Span::styled(
+            format!(
+                "{} turn{}",
+                th.turns.len(),
+                if th.turns.len() == 1 { "" } else { "s" }
             ),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
-            Span::styled("Enter", Style::default().fg(t.accent)),
-            Span::styled(" resume", Style::default().fg(t.fg_dim)),
-            Span::styled("  ·  ", Style::default().fg(t.border_muted)),
-            Span::styled("Ctrl+X", Style::default().fg(t.fg)),
-            Span::styled(" delete", Style::default().fg(t.fg_dim)),
-        ];
+            Style::default().fg(t.fg_dim),
+        )];
+        if app.show_inline_hints {
+            sub.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            sub.push(Span::styled("Enter", Style::default().fg(t.accent)));
+            sub.push(Span::styled(" resume", Style::default().fg(t.fg_dim)));
+            sub.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            sub.push(Span::styled("Ctrl+X", Style::default().fg(t.fg)));
+            sub.push(Span::styled(" delete", Style::default().fg(t.fg_dim)));
+        }
         if th.id == app.chat_id {
             sub.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
             sub.push(Span::styled("● active", Style::default().fg(t.green)));
@@ -5047,6 +5133,7 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     plan,
                     false,
                     app.show_tool_details,
+                    app.show_inline_hints,
                     None,
                     &t,
                     inner_w,
@@ -5120,7 +5207,7 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                     Style::default().fg(t.fg_dim),
                 ));
             }
-            if turn.plan.is_none() && !turn.tool_steps.is_empty() {
+            if app.show_inline_hints && turn.plan.is_none() && !turn.tool_steps.is_empty() {
                 let hint = if app.show_tool_details {
                     "  ·  Ctrl+T hide trace"
                 } else {
@@ -5133,7 +5220,11 @@ fn draw_history_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     } else {
         preview_lines.push(Line::raw(""));
         preview_lines.push(Line::styled(
-            "Select a saved conversation to inspect or press Enter to resume.",
+            if app.show_inline_hints {
+                "Select a saved conversation to inspect or press Enter to resume."
+            } else {
+                "Select a saved conversation to inspect."
+            },
             Style::default().fg(t.fg_dim),
         ));
         preview_lines.push(Line::styled(
@@ -5255,8 +5346,10 @@ fn draw_audit_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             },
             if app.query.trim().is_empty() && app.audit_status_filter().is_none() {
                 "Send /status or /ask <q> to yourself on WhatsApp to test."
-            } else {
+            } else if app.show_inline_hints {
                 "Press Esc to clear filter or Tab to switch status."
+            } else {
+                ""
             },
             &t,
             t.bg,
@@ -5642,8 +5735,10 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             },
             if app.query.trim().is_empty() && app.contacts_filter_idx == 0 {
                 "Sync Email or WhatsApp to build your unified contact graph."
-            } else {
+            } else if app.show_inline_hints {
                 "Press Esc to clear filter or Tab to switch channel tab."
+            } else {
+                ""
             },
             &t,
             t.bg,
@@ -5834,7 +5929,11 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             ));
         } else if app.contacts_recent_messages.is_empty() {
             detail_lines.push(Line::styled(
-                "No recent messages matched directly — press Enter to search all folders.",
+                if app.show_inline_hints {
+                    "No recent messages matched directly — press Enter to search all folders."
+                } else {
+                    "No recent messages matched directly."
+                },
                 Style::default().fg(t.fg_dim),
             ));
         } else {
@@ -5879,15 +5978,17 @@ fn draw_contacts_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             }
         }
 
-        detail_lines.push(Line::raw(""));
-        push_wrapped_prefixed(
-            &mut detail_lines,
-            ("", Style::default()),
-            ("", Style::default()),
-            "Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
-            Style::default().fg(t.border_muted),
-            inner_w,
-        );
+        if app.show_inline_hints {
+            detail_lines.push(Line::raw(""));
+            push_wrapped_prefixed(
+                &mut detail_lines,
+                ("", Style::default()),
+                ("", Style::default()),
+                "Enter searches messages · Ctrl+Y copies card · [contacts.aliases] in config.toml",
+                Style::default().fg(t.border_muted),
+                inner_w,
+            );
+        }
     } else {
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::styled(
@@ -5975,7 +6076,9 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
             } else {
                 "No matching protocol recipes"
             },
-            if app.query.trim().is_empty() {
+            if !app.show_inline_hints {
+                ""
+            } else if app.query.trim().is_empty() {
                 "Type a name above and press Ctrl+N to create & edit your first recipe."
             } else {
                 "Press Ctrl+N to create this recipe in $EDITOR, or Esc to clear."
@@ -6209,7 +6312,11 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
                 Style::default().fg(t.border_muted),
             ));
             detail_lines.push(Line::styled(
-                "RECIPE TOML  (Enter / Ctrl+E opens in $EDITOR)",
+                if app.show_inline_hints {
+                    "RECIPE TOML  (Enter / Ctrl+E opens in $EDITOR)"
+                } else {
+                    "RECIPE TOML"
+                },
                 Style::default()
                     .fg(t.fg_dim)
                     .add_modifier(Modifier::BOLD),
@@ -6241,7 +6348,11 @@ fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     } else {
         detail_lines.push(Line::raw(""));
         detail_lines.push(Line::styled(
-            "Select a protocol recipe to inspect its steps and TOML, or type a name + Ctrl+N.",
+            if app.show_inline_hints {
+                "Select a protocol recipe to inspect its steps and TOML, or type a name + Ctrl+N."
+            } else {
+                "Select a protocol recipe to inspect its steps and TOML."
+            },
             Style::default().fg(t.fg_dim),
         ));
     }
@@ -6362,13 +6473,15 @@ fn draw_results_list(
             cursor_x = cursor_x.saturating_add(pill_w);
             f_spans.push(Span::styled(label, st));
         }
-        let hint = "←→/Ctrl+B";
-        let hint_w = hint.chars().count() as u16;
-        if cursor_x + hint_w + 3 <= rows[1].x + rows[1].width {
-            let pad = (rows[1].x + rows[1].width)
-                .saturating_sub(cursor_x + hint_w + 2) as usize;
-            f_spans.push(Span::raw(" ".repeat(pad)));
-            f_spans.push(Span::styled(hint, Style::default().fg(t.border_muted)));
+        if app.show_inline_hints {
+            let hint = "←→/Ctrl+B";
+            let hint_w = hint.chars().count() as u16;
+            if cursor_x + hint_w + 3 <= rows[1].x + rows[1].width {
+                let pad = (rows[1].x + rows[1].width)
+                    .saturating_sub(cursor_x + hint_w + 2) as usize;
+                f_spans.push(Span::raw(" ".repeat(pad)));
+                f_spans.push(Span::styled(hint, Style::default().fg(t.border_muted)));
+            }
         }
         frame.render_widget(
             Paragraph::new(Line::from(f_spans)).style(Style::default().bg(bg)),
@@ -6382,7 +6495,14 @@ fn draw_results_list(
             .split(area);
         let hit_n = app.non_ask_hits().len();
         let (title, detail) = if app.sources_view {
-            ("SOURCES", format!("{hit_n} from this answer · Esc back"))
+            (
+                "SOURCES",
+                if app.show_inline_hints {
+                    format!("{hit_n} from this answer · Esc back")
+                } else {
+                    format!("{hit_n} from this answer")
+                },
+            )
         } else {
             let hdr = match app.scope {
                 ScopeTab::Apps => "APPS",
@@ -6414,7 +6534,11 @@ fn draw_results_list(
             frame,
             list_area,
             "No matching results",
-            "Try another query, switch scope (Tab), or Esc for Chat.",
+            if app.show_inline_hints {
+                "Try another query, switch scope (Tab), or Esc for Chat."
+            } else {
+                ""
+            },
             &t,
             bg,
         );
@@ -6425,27 +6549,31 @@ fn draw_results_list(
         let compact_rows: Vec<CompactNavRow> = app
             .items
             .iter()
-            .map(|item| build_compact_result_row(item, &t))
+            .map(|item| build_compact_result_row(item, &t, app.show_inline_hints))
             .collect();
         draw_compact_nav_list(frame, list_area, &compact_rows, sel_idx, &t, bg);
     } else {
         let cards: Vec<NavCard> = app
             .items
             .iter()
-            .map(|item| build_detailed_result_card(item, &t))
+            .map(|item| build_detailed_result_card(item, &t, app.show_inline_hints))
             .collect();
         draw_nav_card_list(frame, list_area, &cards, sel_idx, &t, bg);
     }
 }
 
-fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRow {
+fn build_compact_result_row(
+    item: &ResultItem,
+    t: &ThemePalette,
+    show_hints: bool,
+) -> CompactNavRow {
     match item {
         ResultItem::AskAi { query } => CompactNavRow {
             rail_color: t.magenta,
             tag: "✦ AI",
             tag_color: t.magenta,
             title: format!("Ask \"{query}\""),
-            right_meta: "Enter".into(),
+            right_meta: if show_hints { "Enter".into() } else { String::new() },
         },
         ResultItem::App(m) => {
             let col = if m.app.is_webapp { t.cyan } else { t.green };
@@ -6453,8 +6581,10 @@ fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRo
                 format!("{}×", m.launch_count)
             } else if m.app.is_webapp {
                 "web".into()
-            } else {
+            } else if show_hints {
                 "Enter".into()
+            } else {
+                String::new()
             };
             CompactNavRow {
                 rail_color: col,
@@ -6536,7 +6666,11 @@ fn build_compact_result_row(item: &ResultItem, t: &ThemePalette) -> CompactNavRo
     }
 }
 
-fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
+fn build_detailed_result_card(
+    item: &ResultItem,
+    t: &ThemePalette,
+    show_hints: bool,
+) -> NavCard {
     match item {
         ResultItem::AskAi { query } => NavCard {
             rail_color: t.magenta,
@@ -6544,7 +6678,7 @@ fn build_detailed_result_card(item: &ResultItem, t: &ThemePalette) -> NavCard {
             tag: "✦ AI",
             tag_color: t.magenta,
             title: format!("Ask \"{query}\""),
-            right_meta: "Enter".into(),
+            right_meta: if show_hints { "Enter".into() } else { String::new() },
             right_color: Some(t.magenta),
             subtitle: vec![(
                 "Synthesize answer across local index & web".into(),
@@ -6838,13 +6972,14 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             frame.render_stateful_widget(img_widget, sections[1], proto);
         }
 
-        let mut meta_lines = vec![
-            Line::raw(""),
-            Line::styled(
+        let mut meta_lines = Vec::new();
+        if app.show_inline_hints {
+            meta_lines.push(Line::raw(""));
+            meta_lines.push(Line::styled(
                 "Enter opens in image viewer · Ctrl+Y copies path + OCR",
                 Style::default().fg(t.fg_dim),
-            ),
-        ];
+            ));
+        }
         if !ocr_text.trim().is_empty() {
             meta_lines.push(Line::raw(""));
             for line in ocr_text.lines() {
@@ -6886,6 +7021,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
         &app.preview,
         app.confirm_send_draft_id.as_deref(),
         app.mail_expand_quotes,
+        app.show_inline_hints,
     );
     let cache_hit = app.preview_render_cache.as_ref().is_some_and(|c| {
         c.seq == app.preview_seq
@@ -6903,6 +7039,7 @@ fn draw_preview_pane(frame: &mut Frame<'_>, app: &mut AppState, area: Rect, inli
             inner_width,
             inline_recall,
             app.mail_expand_quotes,
+            app.show_inline_hints,
             bg,
             &t,
         );
@@ -7003,11 +7140,13 @@ fn preview_fast_sig(
     preview: &PreviewContent,
     confirm_send_draft_id: Option<&str>,
     mail_expand_quotes: bool,
+    show_inline_hints: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     confirm_send_draft_id.hash(&mut h);
     mail_expand_quotes.hash(&mut h);
+    show_inline_hints.hash(&mut h);
     match preview {
         PreviewContent::Empty => 0u8.hash(&mut h),
         PreviewContent::Loading(s) => {
@@ -7097,12 +7236,14 @@ fn preview_fast_sig(
     h.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_preview_lines(
     preview: &PreviewContent,
     confirm_send_draft_id: Option<&str>,
     inner_width: usize,
     inline_recall: bool,
     mail_expand_quotes: bool,
+    show_inline_hints: bool,
     bg: ratatui::style::Color,
     t: &ThemePalette,
 ) -> BuiltPreviewLines {
@@ -7110,17 +7251,22 @@ fn build_preview_lines(
     let mut header_detail = String::new();
     let preview_slots: Vec<crate::state::ChatImageSlot> = Vec::new();
     let lines: Vec<Line<'static>> = match preview {
-        PreviewContent::Empty => vec![
-            Line::raw(""),
-            Line::styled(
-                "Select any document, email, WhatsApp thread, or draft to inspect.",
-                Style::default().fg(t.fg_dim),
-            ),
-            Line::styled(
-                "Press Enter to open or Esc to return to conversational Chat.",
-                Style::default().fg(t.border_muted),
-            ),
-        ],
+        PreviewContent::Empty => {
+            let mut out = vec![
+                Line::raw(""),
+                Line::styled(
+                    "Select any document, email, WhatsApp thread, or draft to inspect.",
+                    Style::default().fg(t.fg_dim),
+                ),
+            ];
+            if show_inline_hints {
+                out.push(Line::styled(
+                    "Press Enter to open or Esc to return to conversational Chat.",
+                    Style::default().fg(t.border_muted),
+                ));
+            }
+            out
+        }
         PreviewContent::Loading(label) => vec![
             Line::raw(""),
             Line::styled(format!("Loading {label}…"), Style::default().fg(t.fg_dim)),
@@ -7218,6 +7364,7 @@ fn build_preview_lines(
                         messages,
                         inner_width,
                         mail_expand_quotes,
+                        show_inline_hints,
                         t,
                         |ts| format_compact_date(ts, true),
                     ),
@@ -7550,12 +7697,12 @@ fn build_preview_lines(
                     );
                 }
             }
-            out.push(Line::raw(""));
-            out.push(Line::styled(
-                "─".repeat(inner_width.min(48)),
-                Style::default().fg(t.border_muted),
-            ));
             if confirm_send_draft_id == Some(d.draft_id.as_str()) {
+                out.push(Line::raw(""));
+                out.push(Line::styled(
+                    "─".repeat(inner_width.min(48)),
+                    Style::default().fg(t.border_muted),
+                ));
                 let confirm_msg = if is_wa {
                     "Press Ctrl+S again to CONFIRM WhatsApp send, or Esc to cancel."
                 } else {
@@ -7570,7 +7717,12 @@ fn build_preview_lines(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ]));
-            } else {
+            } else if show_inline_hints {
+                out.push(Line::raw(""));
+                out.push(Line::styled(
+                    "─".repeat(inner_width.min(48)),
+                    Style::default().fg(t.border_muted),
+                ));
                 out.push(Line::from(vec![
                     Span::styled("Ctrl+E", Style::default().fg(t.accent)),
                     Span::styled(" edit in $EDITOR  ·  ", Style::default().fg(t.fg_dim)),
@@ -7681,19 +7833,21 @@ fn build_preview_lines(
                     inner_width,
                 );
             }
-            out.push(Line::raw(""));
-            out.push(Line::styled(
-                "─".repeat(inner_width.min(48)),
-                Style::default().fg(t.border_muted),
-            ));
-            out.push(Line::from(vec![
-                Span::styled("Enter", Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                Span::styled(" launch via uwsm-app  ·  ", Style::default().fg(t.fg_dim)),
-                Span::styled("Ctrl+Y", Style::default().fg(t.accent)),
-                Span::styled(" copy exec  ·  ", Style::default().fg(t.fg_dim)),
-                Span::styled("Esc", Style::default().fg(t.fg)),
-                Span::styled(" back", Style::default().fg(t.fg_dim)),
-            ]));
+            if show_inline_hints {
+                out.push(Line::raw(""));
+                out.push(Line::styled(
+                    "─".repeat(inner_width.min(48)),
+                    Style::default().fg(t.border_muted),
+                ));
+                out.push(Line::from(vec![
+                    Span::styled("Enter", Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                    Span::styled(" launch via uwsm-app  ·  ", Style::default().fg(t.fg_dim)),
+                    Span::styled("Ctrl+Y", Style::default().fg(t.accent)),
+                    Span::styled(" copy exec  ·  ", Style::default().fg(t.fg_dim)),
+                    Span::styled("Esc", Style::default().fg(t.fg)),
+                    Span::styled(" back", Style::default().fg(t.fg_dim)),
+                ]));
+            }
             out
         }
         PreviewContent::Artifact(art) => {
@@ -7781,7 +7935,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             Style::default().fg(t.green).add_modifier(Modifier::BOLD),
         )
     } else {
-        let pairs: Vec<(&str, &str)> = match app.mode {
+        let mut pairs: Vec<(&str, &str)> = match app.mode {
             UiMode::Chat if !app.matching_slash_commands().is_empty() => vec![
                 ("↑↓", "select"),
                 ("Tab", "complete"),
@@ -7971,6 +8125,19 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ]);
             frame.render_widget(Paragraph::new(confirm), area);
             return;
+        }
+        if !(app.mode == UiMode::Search
+            && app.scope == ScopeTab::Mail
+            && app.mail_triage_bar_open)
+        {
+            pairs.push((
+                "Alt+H",
+                if app.show_inline_hints {
+                    "hide hints"
+                } else {
+                    "hints"
+                },
+            ));
         }
         let mut spans = vec![Span::raw("   ")];
         for (i, (k, desc)) in pairs.iter().enumerate() {
@@ -8243,13 +8410,15 @@ fn draw_observability_modal(frame: &mut Frame<'_>, app: &mut AppState, area: Rec
         ));
     }
 
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
-        Span::styled("Ctrl+O", Style::default().fg(t.fg)),
-        Span::styled(" / ", Style::default().fg(t.border_muted)),
-        Span::styled("Esc", Style::default().fg(t.fg)),
-        Span::styled(" close", Style::default().fg(t.fg_dim)),
-    ]));
+    if app.show_inline_hints {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Ctrl+O", Style::default().fg(t.fg)),
+            Span::styled(" / ", Style::default().fg(t.border_muted)),
+            Span::styled("Esc", Style::default().fg(t.fg)),
+            Span::styled(" close", Style::default().fg(t.fg_dim)),
+        ]));
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -8334,7 +8503,7 @@ mod tests {
 
         // Phase 0 (`compiling = true`) shows immediate compilation card.
         let mut compiling_lines = Vec::new();
-        render_plan_progress_card(&mut compiling_lines, &plan, true, false, None, &theme, 96);
+        render_plan_progress_card(&mut compiling_lines, &plan, true, false, true, None, &theme, 96);
         let comp_joined: String = compiling_lines
             .iter()
             .map(line_text)
@@ -8346,7 +8515,7 @@ mod tests {
         // Live streaming state shows full DAG, zero-PII badge, progress 1/3, and `← s1` dep arrow.
         plan.compiling = false;
         let mut live_lines = Vec::new();
-        render_plan_progress_card(&mut live_lines, &plan, true, false, None, &theme, 96);
+        render_plan_progress_card(&mut live_lines, &plan, true, false, true, None, &theme, 96);
         let live_joined: String = live_lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(live_joined.contains("Plan · neon-low"));
         assert!(live_joined.contains("zero-PII"));
@@ -8357,8 +8526,18 @@ mod tests {
         // Completed collapsed state reduces to a crisp single summary line with compile time.
         plan.steps[1].status = PlanStepStatus::Completed;
         plan.synth_status = PlanStepStatus::Completed;
+        let mut collapsed_quiet = Vec::new();
+        render_plan_progress_card(&mut collapsed_quiet, &plan, false, false, false, None, &theme, 96);
+        let col_quiet_joined: String = collapsed_quiet
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(col_quiet_joined.contains("✓ 3/3 steps (3.8s plan)"));
+        assert!(!col_quiet_joined.contains("Ctrl+T inspect"));
+
         let mut collapsed = Vec::new();
-        render_plan_progress_card(&mut collapsed, &plan, false, false, None, &theme, 96);
+        render_plan_progress_card(&mut collapsed, &plan, false, false, true, None, &theme, 96);
         let col_joined: String = collapsed.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(col_joined.contains("✓ 3/3 steps (3.8s plan)"));
         assert!(col_joined.contains("Ctrl+T inspect"));
@@ -8366,7 +8545,7 @@ mod tests {
 
         // Expanded (`Ctrl+T`) reveals full completed DAG + Blueprint instructions.
         let mut expanded = Vec::new();
-        render_plan_progress_card(&mut expanded, &plan, false, true, None, &theme, 96);
+        render_plan_progress_card(&mut expanded, &plan, false, true, true, None, &theme, 96);
         let exp_joined: String = expanded.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(exp_joined.contains("Blueprint"));
         assert!(exp_joined.contains("Compare against verified online rules."));
@@ -8377,13 +8556,13 @@ mod tests {
         plan.planner_label = "opus-low".into();
         plan.fallback_note = Some("neon-low quota exhausted".into());
         let mut fb_col = Vec::new();
-        render_plan_progress_card(&mut fb_col, &plan, false, false, None, &theme, 120);
+        render_plan_progress_card(&mut fb_col, &plan, false, false, true, None, &theme, 120);
         let fb_col_joined: String = fb_col.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(fb_col_joined.contains("Plan · opus-low"));
         assert!(fb_col_joined.contains("↻ fallback"));
         assert!(!fb_col_joined.contains("quota"));
         let mut fb_exp = Vec::new();
-        render_plan_progress_card(&mut fb_exp, &plan, false, true, None, &theme, 120);
+        render_plan_progress_card(&mut fb_exp, &plan, false, true, true, None, &theme, 120);
         let fb_exp_joined: String = fb_exp.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(fb_exp_joined.contains("↻ fallback"));
         assert!(!fb_exp_joined.contains("neon-low"));
@@ -8787,8 +8966,21 @@ dest = "~/Documents/KIRAN/"
             .map(|y| (0..100).map(|x| col_buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(col_dump.contains("▸ 2 sources · Ctrl+S"));
+        // Default (`show_inline_hints = false`) hides inline `· Ctrl+S` while showing `Alt+H hints` in footer.
+        assert!(col_dump.contains("▸ 2 sources"));
+        assert!(!col_dump.contains("▸ 2 sources · Ctrl+S"));
+        assert!(col_dump.contains("Alt+H hints"));
         assert!(!col_dump.contains("▾ SOURCES"));
+
+        s_app.show_inline_hints = true;
+        term.draw(|f| draw_ui(f, &mut s_app)).unwrap();
+        let col_h_buf = term.backend().buffer();
+        let col_h_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| col_h_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(col_h_dump.contains("▸ 2 sources · Ctrl+S"));
+        assert!(col_h_dump.contains("Alt+H hide hints"));
 
         s_app.show_sources = true;
         term.draw(|f| draw_ui(f, &mut s_app)).unwrap();
@@ -9095,8 +9287,17 @@ dest = "~/Documents/KIRAN/"
         assert!(a_dump.contains("ATTENTION"));
         assert!(a_dump.contains("1 awaiting reply"));
         assert!(a_dump.contains("Kiran PAP"));
-        assert!(a_dump.contains("Alt+D digest"));
+        assert!(!a_dump.contains("Alt+D digest"));
         assert!(!att_app.landing_hitboxes.is_empty());
+
+        att_app.show_inline_hints = true;
+        term.draw(|f| draw_ui(f, &mut att_app)).unwrap();
+        let a_h_buf = term.backend().buffer();
+        let a_h_dump: String = (0..32)
+            .map(|y| (0..100).map(|x| a_h_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(a_h_dump.contains("Alt+D digest"));
 
         // 14. WhatsApp quoted links do not duplicate link cards, long URL titles wrap with indent,
         // uncached images collapse to `◻ photo`, and scope header reads `WHATSAPP`.
@@ -9329,6 +9530,7 @@ dest = "~/Documents/KIRAN/"
         assert!(peek_dump.contains("Alt+Enter launch"), "got:\n{peek_dump}");
 
         // 2. `/apps` split-pane view renders APPS list + WEB APP preview card cleanly.
+        // Inline `launch via uwsm-app` footer inside the card is hidden until Alt+H toggles hints on.
         let mut apps_view = AppState::new(TuiLaunchOptions::default());
         apps_view.mode = UiMode::Search;
         apps_view.scope = ScopeTab::Apps;
@@ -9342,6 +9544,33 @@ dest = "~/Documents/KIRAN/"
             .join("\n");
         assert!(apps_dump.contains("APPS"), "got:\n{apps_dump}");
         assert!(apps_dump.contains("WEB APP"), "got:\n{apps_dump}");
-        assert!(apps_dump.contains("launch via uwsm-app"), "got:\n{apps_dump}");
+        assert!(!apps_dump.contains("launch via uwsm-app"), "got:\n{apps_dump}");
+        assert!(apps_dump.contains("Alt+H hints"), "got:\n{apps_dump}");
+
+        apps_view.show_inline_hints = true;
+        term.draw(|f| draw_ui(f, &mut apps_view)).unwrap();
+        let apps_h_buf = term.backend().buffer();
+        let apps_h_dump: String = (0..28)
+            .map(|y| (0..100).map(|x| apps_h_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(apps_h_dump.contains("launch via uwsm-app"), "got:\n{apps_h_dump}");
+        assert!(apps_h_dump.contains("Alt+H hide hints"), "got:\n{apps_h_dump}");
+    }
+
+    #[test]
+    fn alt_h_and_f1_toggle_inline_hints_globally() {
+        use crate::input::handle_key_event;
+        use crate::state::TuiLaunchOptions;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use tokio::sync::mpsc;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = AppState::new(TuiLaunchOptions::default());
+        assert!(!app.show_inline_hints);
+        handle_key_event(&mut app, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT), &tx);
+        assert!(app.show_inline_hints);
+        handle_key_event(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
+        assert!(!app.show_inline_hints);
     }
 }
