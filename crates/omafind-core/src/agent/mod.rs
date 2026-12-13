@@ -43,6 +43,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use context::{extract_in_document_topic_query, hydrate_document_via_ipc, ContextBudget};
+pub use dag::interleave_web_buckets;
 use dag::execute_plan_dag;
 use drafts::{
     collect_verified_recipients, generate_grounded_email_draft, generate_grounded_whatsapp_draft,
@@ -53,6 +54,44 @@ use tools::{
     detect_mail_triage_fastpath, run_mail_triage_query, tool_schemas, ToolExecCtx,
 };
 use types::{append_message_sources, format_local_sources, truncate_chars, AGENT_SYSTEM_PROMPT};
+
+/// Audits an assistant answer for phantom bracketed source citations (`[D#]`, `[M#]`, `[W#]`) that
+/// do not correspond to any retrieved local or web source. Returns the deduplicated list of phantom
+/// citation IDs (empty when all citations are grounded).
+pub fn audit_grounded_citations(
+    answer: &str,
+    local_sources: &[SourceRef],
+    web_sources: &[WebSource],
+) -> Vec<String> {
+    let mut valid: HashSet<String> = local_sources.iter().map(|s| s.cite.clone()).collect();
+    for idx in 0..web_sources.len() {
+        valid.insert(format!("W{}", idx + 1));
+    }
+    let bytes = answer.as_bytes();
+    let mut phantom = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 3 < bytes.len() {
+            let prefix = bytes[i + 1];
+            if matches!(prefix, b'D' | b'M' | b'W') {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
+                    let cite = &answer[i + 1..j];
+                    if !valid.contains(cite) && !phantom.iter().any(|p| p == cite) {
+                        phantom.push(cite.to_string());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    phantom
+}
 
 /// Extracts existing local image file paths explicitly referenced in the user's raw query.
 pub fn extract_explicit_image_paths(raw_query: &str) -> Vec<String> {
@@ -1994,11 +2033,29 @@ where
         .await
     {
         Ok(text) => {
+            let synth_ms = synth_t0.elapsed().as_millis() as u64;
             if ran_dag_plan {
                 on_event(AgentEvent::PlanSynthesisUpdated {
                     status: PlanStepStatus::Completed,
-                    elapsed_ms: Some(synth_t0.elapsed().as_millis() as u64),
+                    elapsed_ms: Some(synth_ms),
                 });
+            }
+            if synth_ms > 45_000 {
+                eprintln!(
+                    "[omafind] slow local synthesis notice: {}ms on {} (docs:{}, msgs:{}, web:{})",
+                    synth_ms,
+                    cfg.ollama.chat_model,
+                    docs.len(),
+                    messages.len(),
+                    web_sources.len()
+                );
+            }
+            let phantom_cites = audit_grounded_citations(&text, &local_sources, &web_sources);
+            if !phantom_cites.is_empty() {
+                eprintln!(
+                    "[omafind] citation audit notice: ungrounded citation(s) {:?} in answer",
+                    phantom_cites
+                );
             }
             text
         }
@@ -2569,5 +2626,72 @@ Enterprise business intelligence in regulated banks faces an economic impasse.";
                 );
             }
         }
+    }
+
+    #[test]
+    fn prop_multistep_web_interleave_fairness_and_citation_audit() {
+        // Every non-empty parallel `search_web` step (2..=4 steps) must contribute at least one
+        // result into `build_user_context_prompt`, preventing step 1 from starving later web steps.
+        for step_count in 2..=4usize {
+            for per_step in 1..=5usize {
+                let mut buckets = Vec::new();
+                for s in 0..step_count {
+                    let mut b = Vec::new();
+                    for r in 0..per_step {
+                        b.push(WebSource {
+                            title: format!("Step{s}_Result{r}"),
+                            url: format!("https://step{s}.example.org/r{r}"),
+                            content: format!("Evidence token STEP{s}_TOKEN_{r}"),
+                            score: 0.9 - (r as f64) * 0.1,
+                        });
+                    }
+                    buckets.push(b);
+                }
+                let merged = interleave_web_buckets(&buckets);
+                let prompt = build_user_context_prompt(
+                    "compare topics",
+                    &[],
+                    &[],
+                    &[],
+                    &merged,
+                    None,
+                );
+                for s in 0..step_count {
+                    assert!(
+                        prompt.contains(&format!("STEP{s}_TOKEN_0")),
+                        "step {s} (of {step_count}, per_step={per_step}) was starved out of synthesis prompt:\n{prompt}"
+                    );
+                }
+            }
+        }
+
+        // Citation auditor flags phantom `[M1]` when only `[D1]` and `[W1]` exist.
+        let local_sources = vec![SourceRef {
+            cite: "D1".into(),
+            kind: crate::sources::SourceKind::Doc,
+            title: "react.rs".into(),
+            subtitle: "agent/".into(),
+            target: "/tmp/react.rs".into(),
+            line: Some(1),
+        }];
+        let web_sources = vec![WebSource {
+            title: "Tokio JoinSet".into(),
+            url: "https://tokio.rs".into(),
+            content: "JoinSet docs".into(),
+            score: 1.0,
+        }];
+        let clean = audit_grounded_citations(
+            "See [D1] and [W1] for details.",
+            &local_sources,
+            &web_sources,
+        );
+        assert!(clean.is_empty(), "valid citations flagged: {clean:?}");
+
+        let phantom = audit_grounded_citations(
+            "Based on [M1], [D1], [W2], and [M1] again.",
+            &local_sources,
+            &web_sources,
+        );
+        assert_eq!(phantom, vec!["M1".to_string(), "W2".to_string()]);
     }
 }

@@ -181,6 +181,11 @@ where
 }
 
 async fn run_background_embeddings(state: &DaemonState) -> bool {
+    // Yield CPU & Ollama completely during active interactive search/AI sessions.
+    if !state.is_interactive_quiet(60) {
+        return false;
+    }
+
     let health = ollama_health(state).await;
     if !health.reachable || !health.has_embed_model {
         return false;

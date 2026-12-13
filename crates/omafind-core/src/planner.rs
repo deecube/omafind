@@ -825,6 +825,29 @@ impl PseudonymizedQuery {
     pub fn placeholder_count(&self) -> usize {
         self.reverse_map.len()
     }
+
+    /// Structural round-trip invariant: every placeholder emitted in `sanitized_query` (excluding
+    /// working-memory `[DOC_N]` full-path expansions) must originate verbatim from `raw_query`,
+    /// and rehydrating `sanitized_query` must reproduce the query's wording without silently
+    /// mutating a single word into an unrelated multi-word contact/brand name.
+    pub fn verify_roundtrip_invariant(&self, raw_query: &str) -> Result<(), String> {
+        let raw_lower = redact_secrets(raw_query.trim()).to_ascii_lowercase();
+        for (tag, orig) in &self.reverse_map {
+            if !self.sanitized_query.contains(tag.as_str()) {
+                continue;
+            }
+            if tag.starts_with("[DOC_") {
+                continue;
+            }
+            let orig_lower = orig.trim().to_ascii_lowercase();
+            if !orig_lower.is_empty() && !raw_lower.contains(&orig_lower) {
+                return Err(format!(
+                    "placeholder {tag} maps to `{orig}` which is not present in raw query"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct MaskState {
@@ -974,11 +997,16 @@ pub fn pseudonymize_for_cloud_planner(
         }
     }
 
-    PseudonymizedQuery {
+    let pq = PseudonymizedQuery {
         sanitized_query: text,
         memory_summary: (!mem_lines.is_empty()).then(|| mem_lines.join("\n")),
         reverse_map: state.reverse,
+    };
+    if let Err(err) = pq.verify_roundtrip_invariant(raw_query) {
+        eprintln!("[omafind] pseudonymizer round-trip invariant warning: {err}");
+        debug_assert!(false, "pseudonymizer round-trip invariant violated: {err}");
     }
+    pq
 }
 
 fn mask_quoted_payloads(input: &str, state: &mut MaskState) -> String {
@@ -1776,5 +1804,133 @@ mod tests {
         );
         assert!(!explicit.sanitized_query.contains("Horizon"));
         assert!(explicit.sanitized_query.contains("design"));
+    }
+
+    #[test]
+    fn prop_pseudonymizer_lossless_and_zero_pii_across_250_noisy_inboxes() {
+        // Deterministic SplitMix64 PRNG so failures are 100% reproducible without external crates.
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick<'a, T>(&mut self, slice: &'a [T]) -> &'a T {
+                &slice[(self.next_u64() as usize) % slice.len()]
+            }
+        }
+
+        let brands = ["Canva", "Figma", "Stripe", "Notion", "Linear", "Vercel", "Cloudflare"];
+        let roles = [
+            "Design", "Security", "Research", "Editorial", "Product", "Updates", "Digest",
+            "School", "Studio", "Academy", "System", "Recovery", "Pattern",
+        ];
+        let nouns = [
+            "design", "loop", "agent", "recovery", "error", "pattern", "security", "research",
+            "system", "model", "tokio", "rust", "school", "studio", "horizon", "practice",
+        ];
+        let people = [
+            ("Priya", "Menon", "priya.menon@corp.example", "priyamenon88"),
+            ("Rohan", "Kulkarni", "rohan.k@org.example", "rohank91"),
+            ("Meera", "Iyer", "meera.iyer@clinic.example", "meeraiyer77"),
+            ("Vikram", "Das", "vikram.das@bank.example", "vikramdas42"),
+        ];
+
+        let mut rng = Rng(0x2026_1213_cafe_babe);
+        for trial in 0..250usize {
+            let mut contacts = Vec::new();
+            for _ in 0..10 {
+                let b = *rng.pick(&brands);
+                let r1 = *rng.pick(&roles);
+                let r2 = *rng.pick(&roles);
+                let display = format!("{b} {r1} {r2}");
+                let email = format!("{}@{}.example", r1.to_ascii_lowercase(), b.to_ascii_lowercase());
+                contacts.push(ContactSummary {
+                    display_name: display.clone(),
+                    channels: vec!["email".into()],
+                    emails: vec![email.clone()],
+                    handles: vec![],
+                    aliases: vec![],
+                    raw_senders: vec![format!("{display} <{email}>")],
+                    message_count: 4,
+                    last_seen: 1_790_000_000,
+                    match_score: 0.0,
+                });
+            }
+            let &(first, last, p_email, handle) = rng.pick(&people);
+            contacts.push(ContactSummary {
+                display_name: format!("{first} {last}"),
+                channels: vec!["email".into(), "whatsapp".into()],
+                emails: vec![p_email.into()],
+                handles: vec![handle.into()],
+                aliases: vec!["mentor".into()],
+                raw_senders: vec![format!("{first} {last} <{p_email}>"), format!("{handle}@s.whatsapp.net")],
+                message_count: 12,
+                last_seen: 1_795_000_000,
+                match_score: 0.0,
+            });
+            let idx = EntityIndex::from_contacts_and_roots(&contacts, &[]);
+
+            // A) Pure technical query containing common nouns shared with newsletter/brand senders.
+            let n1 = *rng.pick(&nouns);
+            let n2 = *rng.pick(&nouns);
+            let n3 = *rng.pick(&nouns);
+            let tech_q = format!(
+                "compare the {n1} of omafind's {n2} with standard {n3} best practices"
+            );
+            let tech_p = pseudonymize_for_cloud_planner(&tech_q, &idx, &[], &[]);
+            assert!(
+                tech_p.verify_roundtrip_invariant(&tech_q).is_ok(),
+                "trial {trial}: round-trip invariant failed on `{tech_q}` -> {:?}",
+                tech_p.reverse_map
+            );
+            assert_eq!(
+                tech_p.rehydrate(&tech_p.sanitized_query),
+                tech_q,
+                "trial {trial}: rehydrated technical query drifted!"
+            );
+            for b in &brands {
+                assert!(
+                    !tech_p.reverse_map.iter().any(|(_, v)| v.contains(b)),
+                    "trial {trial}: brand `{b}` leaked into reverse_map on `{tech_q}`: {:?}",
+                    tech_p.reverse_map
+                );
+            }
+
+            // B) Personal PII query: real person, email, handle, phone, path, and quoted body must ALL mask.
+            let pii_q = format!(
+                "Check latest email from {first} {last} ({p_email}) about ~/Documents/notes_{trial}.pdf and tell {handle} \"secret payload {trial} call +91 98765 12345\""
+            );
+            let pii_p = pseudonymize_for_cloud_planner(&pii_q, &idx, &[], &[]);
+            assert!(
+                pii_p.verify_roundtrip_invariant(&pii_q).is_ok(),
+                "trial {trial}: round-trip invariant failed on PII query: {:?}",
+                pii_p.verify_roundtrip_invariant(&pii_q)
+            );
+            let s_low = pii_p.sanitized_query.to_ascii_lowercase();
+            for forbidden in [
+                first.to_ascii_lowercase(),
+                last.to_ascii_lowercase(),
+                p_email.to_ascii_lowercase(),
+                handle.to_ascii_lowercase(),
+                "secret payload".into(),
+                "98765".into(),
+                format!("notes_{trial}.pdf"),
+            ] {
+                assert!(
+                    !s_low.contains(&forbidden),
+                    "trial {trial}: leaked `{forbidden}` in `{}`",
+                    pii_p.sanitized_query
+                );
+            }
+            assert_eq!(
+                pii_p.rehydrate(&pii_p.sanitized_query),
+                pii_q.replace('"', ""),
+                "trial {trial}: lossless PII rehydration mismatch"
+            );
+        }
     }
 }

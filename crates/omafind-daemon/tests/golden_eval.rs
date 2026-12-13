@@ -731,3 +731,227 @@ async fn golden_eval_paper_excludes_build_logs_strips_fts_brackets_and_pins_foll
         section_hits[0].snippet
     );
 }
+
+#[tokio::test]
+async fn golden_noisy_newsletter_inbox_never_corrupts_technical_plan_queries() {
+    let (_dir, state) = build_golden_fixture();
+    let projects_root = std::path::PathBuf::from(&state.config.indexer.roots[0].path);
+    let omafind_agent_dir = projects_root.join("omafind").join("agent");
+    fs::create_dir_all(&omafind_agent_dir).unwrap();
+    fs::write(
+        omafind_agent_dir.join("react.rs"),
+        "//! omafind bounded ReAct agent loop with structured error recovery and tool dedup.\n\
+         pub fn run_react_loop() { /* bounded retries + compaction */ }\n",
+    )
+    .unwrap();
+    full_scan(&state).unwrap();
+
+    // Seed 60 realistic noisy newsletter/brand/bank senders with role email local-parts.
+    let mut noisy_msgs = Vec::new();
+    let role_senders = [
+        ("Canva Design School", "design@canva.example"),
+        ("Signal Research Daily", "research@signal.example"),
+        ("Acme Security Digest", "security@acme.example"),
+        ("Cloud Systems Weekly", "system@cloud.example"),
+        ("Rust Error Recovery Lab", "recovery@rustlab.example"),
+        ("Studio Pattern Editorial", "editorial@pattern.example"),
+    ];
+    for (i, (name, addr)) in role_senders.iter().enumerate() {
+        noisy_msgs.push(MessageInput {
+            id: format!("noise_role_{i}"),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: format!("t_noise_{i}"),
+            sender: format!("{name} <{addr}>"),
+            recipients: vec![],
+            subject: format!("Weekly issue #{i}"),
+            sent_at: 1_796_900_000 + i as i64,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Newsletter body content.".into(),
+            attachments: vec![],
+            archived: false,
+        });
+    }
+    for i in 0..54 {
+        noisy_msgs.push(MessageInput {
+            id: format!("noise_bulk_{i}"),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: format!("t_bulk_{i}"),
+            sender: format!("Brand{i} Product Updates <updates@brand{i}.example>"),
+            recipients: vec![],
+            subject: format!("Update {i}"),
+            sent_at: 1_796_000_000 + i as i64,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: "Product newsletter.".into(),
+            attachments: vec![],
+            archived: false,
+        });
+    }
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_messages_batch(&noisy_msgs)
+        .unwrap();
+    state.notify_update("email");
+
+    let query = "compare the design of omafind's agent loop with standard ReAct error recovery and check latest Rust tokio JoinSet best practices";
+    let idx = state.entity_index();
+    let pseudo = omafind_core::planner::pseudonymize_for_cloud_planner(query, &idx, &[], &[]);
+    assert!(
+        pseudo.verify_roundtrip_invariant(query).is_ok(),
+        "roundtrip invariant violated: {:?}",
+        pseudo.verify_roundtrip_invariant(query)
+    );
+    assert_eq!(pseudo.rehydrate(&pseudo.sanitized_query), query);
+    assert!(
+        !pseudo.sanitized_query.contains("PERSON_"),
+        "technical query falsely masked as PERSON: {}",
+        pseudo.sanitized_query
+    );
+
+    let res = handle_unified_query(Arc::clone(&state), "omafind agent loop error recovery".into(), 6)
+        .await
+        .unwrap();
+    assert!(
+        res.docs
+            .iter()
+            .any(|d| d.path.ends_with("omafind/agent/react.rs")),
+        "expected omafind/agent/react.rs in doc hits, got: {:?}",
+        res.docs.iter().map(|d| &d.path).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn golden_real_world_html_only_emails_sanitize_cleanly_without_raw_css() {
+    let ken_html = concat!(
+        "<!DOCTYPE html><head><style type=\"text/css\">#email-template{margin:auto;} p{font-family:Georgia;}</style></head>",
+        "<body><div class=\"for_preview\" style=\"display: none !important\">Hidden preheader preview</div>",
+        "<div class=\"mobile-only\" style=\"padding-bottom:30px;display:none;\"><table><tr><td><p>Mobile header<div></div><p>View</td></tr></table></div>",
+        "<p>Good Morning Reader,</p>",
+        "<p>Months before the CEO resigned, the parent board created three new committees.</p>",
+        "<p><a href=\"https://example.org/story/board-overhaul?utm_source=daily&fbclid=xyz\">Read the full story</a></p>",
+        "</body>"
+    );
+
+    let clean = omafind_core::email_html::SanitizedEmailBody::from_mime(None, Some(ken_html));
+    assert!(!omafind_core::email_html::looks_like_raw_html(clean.as_str()));
+    assert!(!clean.as_str().contains("#email-template"));
+    assert!(!clean.as_str().contains("Hidden preheader"));
+    assert!(!clean.as_str().contains("Mobile header"));
+    assert!(clean.as_str().contains("Good Morning Reader,\n\nMonths before the CEO resigned"));
+    assert!(clean.as_str().contains("Read the full story [1]"));
+    assert!(clean.as_str().contains("[1] https://example.org/story/board-overhaul"));
+
+    // Verify DB self-healing cleans any legacy raw-HTML row and refreshes FTS5.
+    let (_dir, state) = build_golden_fixture();
+    {
+        let mut db = state.db.lock().unwrap();
+        db.upsert_messages_batch(&[MessageInput {
+            id: "legacy_html_1".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t_legacy_html".into(),
+            sender: "The Editorial <info@editorial.example>".into(),
+            recipients: vec![],
+            subject: "Board Overhaul".into(),
+            sent_at: 1_796_950_000,
+            sensitivity: Sensitivity::PrivateLocal,
+            body_text: ken_html.into(),
+            attachments: vec![],
+            archived: false,
+        }])
+        .unwrap();
+        let repaired = db.repair_raw_html_email_bodies().unwrap();
+        assert_eq!(repaired, 1);
+        let thread = db.get_thread("t_legacy_html", true, 5).unwrap();
+        assert_eq!(thread.len(), 1);
+        assert!(!omafind_core::email_html::looks_like_raw_html(&thread[0].body_text));
+        assert!(thread[0].body_text.contains("Months before the CEO resigned"));
+    }
+}
+
+#[test]
+fn golden_digest_source_parity_and_citation_grounding() {
+    use omafind_core::agent::audit_grounded_citations;
+    use omafind_core::db::{MailAwaitReplyItem, MailDigest, MessageHit, DIGEST_SOURCE_CAP};
+    use omafind_core::sources::SourceRef;
+
+    let make_hit = |i: usize, connector: &str, cat: &str| MessageHit {
+        id: format!("id_{i}"),
+        connector: connector.into(),
+        chat_or_folder: "INBOX".into(),
+        thread_id: format!("thr_{i}"),
+        sender: format!("Sender {i} <s{i}@example.org>"),
+        subject: format!("Digest item {i}"),
+        sent_at: 1_797_000_000 + i as i64,
+        sensitivity: "private_local".into(),
+        snippet: format!("Important snippet {i}"),
+        attachments: vec![],
+        score: 1.0,
+        archived: false,
+        mail_category: cat.into(),
+    };
+
+    let digest = MailDigest {
+        since_days: 7,
+        awaiting_reply: vec![MailAwaitReplyItem {
+            thread_id: "thr_0".into(),
+            channel: "email".into(),
+            sender: "Kiran <kiran@clinic.example>".into(),
+            subject: "Pending Form".into(),
+            sent_at: 1_797_000_000,
+            days_waiting: 2,
+            snippet: "Please send the signed form.".into(),
+            category: "personal".into(),
+            signal_reason: "urgent ask".into(),
+            signal_score: 0.95,
+        }],
+        wa_highlights: (1..=3).map(|i| make_hit(i, "whatsapp", "")).collect(),
+        recent_receipts: (4..=8).map(|i| make_hit(i, "email", "receipt")).collect(),
+        recent_personal: (9..=12).map(|i| make_hit(i, "email", "personal")).collect(),
+        notable_newsletters: (13..=15).map(|i| make_hit(i, "email", "newsletter")).collect(),
+        ..Default::default()
+    };
+
+    let hits = digest.to_message_hits();
+    assert_eq!(hits.len(), 16);
+    assert!(hits.len() <= DIGEST_SOURCE_CAP);
+
+    let sources: Vec<SourceRef> = hits
+        .iter()
+        .take(DIGEST_SOURCE_CAP)
+        .enumerate()
+        .map(|(idx, h)| SourceRef::from_message(idx + 1, h))
+        .collect();
+    assert_eq!(sources.len(), 16, "Sources drawer must expose all 16 digest items");
+
+    let md = digest.format_markdown();
+    for n in 1..=16 {
+        assert!(md.contains(&format!("[M{n}]")), "digest markdown missing [M{n}]");
+    }
+    let phantom = audit_grounded_citations(&md, &sources, &[]);
+    assert!(
+        phantom.is_empty(),
+        "digest markdown contained phantom citations: {phantom:?}"
+    );
+}
+
+#[test]
+fn golden_interactive_backpressure_defers_background_work() {
+    let (_dir, state) = build_golden_fixture();
+    assert!(
+        state.is_interactive_quiet(60),
+        "fresh daemon should allow background embedding/backfill when idle"
+    );
+    state.mark_interactive_activity();
+    assert!(
+        !state.is_interactive_quiet(60),
+        "active interactive turn must immediately defer background work"
+    );
+    assert!(
+        state.is_interactive_quiet(0),
+        "zero-second window should always be quiet"
+    );
+}

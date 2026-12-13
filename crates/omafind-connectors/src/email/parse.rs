@@ -2,7 +2,7 @@
 //! precision threading, IMAP date formatting, and archive folder classification.
 
 use super::is_archive_folder;
-use super::sanitize::{normalize_subject_for_thread, select_best_mime_body};
+use super::sanitize::{normalize_subject_for_thread, SanitizedEmailBody};
 use mail_parser::{Address, HeaderName, HeaderValue, MessageParser, MimeHeaders};
 use omafind_core::config::EmailConnectorConfig;
 use omafind_core::db::{
@@ -430,7 +430,8 @@ pub(crate) fn parse_raw_email_with_flags(
     }
     let plain_joined = (!plain_parts.is_empty()).then(|| plain_parts.join("\n\n"));
     let html_joined = (!html_parts.is_empty()).then(|| html_parts.join("\n\n"));
-    let body_text = select_best_mime_body(plain_joined.as_deref(), html_joined.as_deref());
+    let body_text = SanitizedEmailBody::from_mime(plain_joined.as_deref(), html_joined.as_deref())
+        .into_string();
 
     let mut attachments: Vec<String> = parsed
         .attachments()

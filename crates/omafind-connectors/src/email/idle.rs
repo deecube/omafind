@@ -7,6 +7,7 @@ use async_imap::extensions::idle::IdleResponse;
 use omafind_core::config::EmailConnectorConfig;
 use omafind_core::db::IndexDb;
 use omafind_core::vault::SecretVault;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -14,6 +15,21 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 /// Minimum cooldown between background historical backfill passes during IDLE keepalive so large
 /// archives (e.g., 100k+ Gmail messages) catch up gently without saturating CPU or SQLite locks.
 const BACKFILL_COOLDOWN: Duration = Duration::from_secs(900);
+/// Quiet window (seconds) after an interactive user query/AI turn during which historical IMAP
+/// backfill yields so SQLite and CPU stay dedicated to interactive synthesis.
+const BACKFILL_INTERACTIVE_QUIET_SECS: u64 = 90;
+
+fn is_interactive_quiet(activity_secs: Option<&Arc<AtomicU64>>, quiet_secs: u64) -> bool {
+    let Some(slot) = activity_secs else {
+        return true;
+    };
+    let last = slot.load(Ordering::Relaxed);
+    if last == 0 {
+        return true;
+    }
+    let now = omafind_core::util::unix_secs().max(0) as u64;
+    now.saturating_sub(last) >= quiet_secs
+}
 
 async fn run_sync_pass(
     session: &mut ImapSession,
@@ -40,6 +56,7 @@ async fn run_sync_pass(
 
 /// Runs a persistent RFC 2177 IMAP `IDLE` push listener on `INBOX` so new emails index immediately
 /// without polling, falling back cleanly to `sync_interval_secs` if `IDLE` is unavailable.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_email_idle_listener(
     cfg: EmailConnectorConfig,
     vault: SecretVault,
@@ -48,6 +65,7 @@ pub async fn run_email_idle_listener(
     mut shutdown_rx: oneshot::Receiver<()>,
     on_change: Option<ChangeCallback>,
     health: Option<ConnectorHealthSlot>,
+    interactive_activity_secs: Option<Arc<AtomicU64>>,
 ) {
     if !cfg.enabled {
         return;
@@ -127,7 +145,10 @@ pub async fn run_email_idle_listener(
         };
 
         let session_started = std::time::Instant::now();
-        let initial_backfill = last_backfill_at
+        let initial_backfill = is_interactive_quiet(
+            interactive_activity_secs.as_ref(),
+            BACKFILL_INTERACTIVE_QUIET_SECS,
+        ) && last_backfill_at
             .map(|t| t.elapsed() >= BACKFILL_COOLDOWN)
             .unwrap_or(true);
         if let Err(err) = run_sync_pass(
@@ -239,7 +260,10 @@ pub async fn run_email_idle_listener(
                     set_ok();
                 }
                 Ok(IdleResponse::Timeout) => {
-                    let do_backfill = last_backfill_at
+                    let do_backfill = is_interactive_quiet(
+                        interactive_activity_secs.as_ref(),
+                        BACKFILL_INTERACTIVE_QUIET_SECS,
+                    ) && last_backfill_at
                         .map(|t| t.elapsed() >= BACKFILL_COOLDOWN)
                         .unwrap_or(true);
                     if let Err(err) = run_sync_pass(

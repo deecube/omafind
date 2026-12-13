@@ -568,7 +568,11 @@ impl ChatTurn {
     pub fn source_entries(&self) -> Vec<omafind_core::sources::SourceRef> {
         let mut out: Vec<omafind_core::sources::SourceRef> = Vec::new();
         if !self.route_label.contains("zero-llm") {
-            let local_cap = if self.route_label == "digest" { 24 } else { 6 };
+            let local_cap = if self.route_label == "digest" {
+                omafind_core::db::DIGEST_SOURCE_CAP
+            } else {
+                6
+            };
             out.extend(self.local_sources.iter().take(local_cap).cloned());
         }
         out.extend(

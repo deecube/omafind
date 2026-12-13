@@ -902,6 +902,34 @@ pub fn select_best_mime_body(plain_raw: Option<&str>, html_raw: Option<&str>) ->
     }
 }
 
+/// Validated, HTML-free email body boundary guaranteed not to contain raw HTML/CSS markup.
+/// Enforces at ingest time that third-party MIME parsers (e.g. `mail-parser` returning HTML parts
+/// from `text_contents()`) can never silently store raw HTML into SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanitizedEmailBody(String);
+
+impl SanitizedEmailBody {
+    pub fn from_mime(plain_raw: Option<&str>, html_raw: Option<&str>) -> Self {
+        let mut text = select_best_mime_body(plain_raw, html_raw);
+        if looks_like_raw_html(&text) {
+            text = html_to_text(&text);
+        }
+        debug_assert!(
+            !looks_like_raw_html(&text),
+            "SanitizedEmailBody invariant violated: raw HTML remained after sanitization"
+        );
+        Self(text)
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub fn normalize_whitespace(text: &str) -> String {
     let mut lines = Vec::new();
     let mut blank_run = 0usize;
@@ -1035,5 +1063,91 @@ mod tests {
             normalize_subject_for_thread("Re: Fwd: Re: Q4 Planning"),
             "q4 planning"
         );
+    }
+
+    #[test]
+    fn prop_html_sanitizer_never_leaks_markup_or_panics_across_250_fuzz_cases() {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn pick<'a, T>(&mut self, s: &'a [T]) -> &'a T {
+                &s[(self.next_u64() as usize) % s.len()]
+            }
+        }
+
+        let hidden_styles = [
+            "display: none !important",
+            "display:none;max-height:0px",
+            "visibility: hidden; opacity: 0",
+            "mso-hide:all;font-size:0;",
+        ];
+        let inner_garbage = [
+            "<p>Unclosed paragraph inside hidden mobile header",
+            "<table><tr><td><p>Unclosed A<div></div><p>Unclosed B</td></tr></table>",
+            "<span>Hidden span without close",
+            "<!-- comment <div style='display:none'> -->",
+        ];
+        let utf8_tails = ["", "<broken éàü", "<!-- unclosed comment — ₹", "<a href='https://x.com'>é"];
+
+        let mut rng = Rng(0x55aa_1337_dead_beef);
+        for trial in 0..250usize {
+            let hstyle = *rng.pick(&hidden_styles);
+            let inner = *rng.pick(&inner_garbage);
+            let tail = *rng.pick(&utf8_tails);
+            let marker = format!("Editorial story body number {trial} — ₹18,450");
+            let html = format!(
+                "<!DOCTYPE html><head><style type=\"text/css\">#tmpl_{trial}{{color:#321F1F;font-family:Georgia;}}</style></head>\
+                 <body>\
+                 <div class=\"preheader\" style=\"{hstyle}\">SECRET_HIDDEN_{trial}{inner}</div>\
+                 <script>var leak_{trial} = 1;</script>\
+                 <p>{marker}</p>\
+                 <p><a href=\"https://example.org/story/{trial}?utm_source=nl&fbclid=abc\">Read Story {trial}</a></p>\
+                 {tail}</body>"
+            );
+
+            // Both HTML-only and mislabeled HTML-inside-text/plain must satisfy SanitizedEmailBody invariants.
+            let body_from_html = SanitizedEmailBody::from_mime(None, Some(&html));
+            let body_from_mislabeled_plain = SanitizedEmailBody::from_mime(Some(&html), None);
+
+            for (kind, body) in [
+                ("html_only", body_from_html.as_str()),
+                ("html_in_plain", body_from_mislabeled_plain.as_str()),
+            ] {
+                assert!(
+                    !looks_like_raw_html(body),
+                    "trial {trial} ({kind}): raw HTML survived: {body}"
+                );
+                assert!(
+                    !body.contains(&format!("#tmpl_{trial}")),
+                    "trial {trial} ({kind}): CSS leaked: {body}"
+                );
+                assert!(
+                    !body.contains(&format!("leak_{trial}")),
+                    "trial {trial} ({kind}): script leaked: {body}"
+                );
+                assert!(
+                    !body.contains(&format!("SECRET_HIDDEN_{trial}")),
+                    "trial {trial} ({kind}): hidden block leaked: {body}"
+                );
+                assert!(
+                    body.contains(&marker),
+                    "trial {trial} ({kind}): visible prose lost (hidden depth wedged?): {body}"
+                );
+                assert!(
+                    body.contains(&format!("Read Story {trial} [1]")),
+                    "trial {trial} ({kind}): clean link footnote missing: {body}"
+                );
+                assert!(
+                    !body.contains("utm_source"),
+                    "trial {trial} ({kind}): tracking query leaked: {body}"
+                );
+            }
+        }
     }
 }

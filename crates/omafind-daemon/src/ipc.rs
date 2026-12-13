@@ -136,6 +136,16 @@ async fn dispatch_request(
     req: DaemonRequest,
     state: Arc<DaemonState>,
 ) -> Result<DaemonResponse, String> {
+    if !matches!(
+        req,
+        DaemonRequest::Ping
+            | DaemonRequest::Status
+            | DaemonRequest::OllamaStatus
+            | DaemonRequest::WaitForUpdate { .. }
+            | DaemonRequest::ListChatThreads { .. }
+    ) {
+        state.mark_interactive_activity();
+    }
     match req {
         DaemonRequest::Ping => Ok(DaemonResponse::Ok),
         DaemonRequest::OllamaStatus => Ok(DaemonResponse::OllamaStatus(ollama_health(&state).await)),

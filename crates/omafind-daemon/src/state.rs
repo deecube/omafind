@@ -46,6 +46,9 @@ pub struct DaemonState {
     pub(crate) email_sync_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     pub(crate) embedding_busy: AtomicBool,
     pub(crate) embed_warming: Arc<AtomicBool>,
+    /// Unix timestamp (seconds) of the latest interactive search / AI / planner request so
+    /// background embedder and historical IMAP backfill automatically defer during active turns.
+    pub(crate) interactive_activity_secs: Arc<AtomicU64>,
     query_embed_cache: Mutex<VecDeque<(String, Vec<f32>)>>,
     health_cache: Mutex<Option<(Instant, OllamaHealth)>>,
     health_refresh_in_flight: Arc<AtomicBool>,
@@ -115,6 +118,7 @@ impl DaemonState {
             email_sync_locks: Mutex::new(HashMap::new()),
             embedding_busy: AtomicBool::new(false),
             embed_warming: Arc::new(AtomicBool::new(false)),
+            interactive_activity_secs: Arc::new(AtomicU64::new(0)),
             query_embed_cache: Mutex::new(VecDeque::with_capacity(QUERY_EMBED_CACHE_CAP)),
             health_cache: Mutex::new(None),
             health_refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -129,6 +133,26 @@ impl DaemonState {
             update_seq: AtomicU64::new(1),
             update_tx,
         })
+    }
+
+    /// Records interactive user activity so background embedding & historical IMAP backfill yield.
+    pub fn mark_interactive_activity(&self) {
+        let now = omafind_core::util::unix_secs().max(0) as u64;
+        self.interactive_activity_secs.store(now, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when no interactive query/AI turn has fired within the last `quiet_secs`.
+    pub fn is_interactive_quiet(&self, quiet_secs: u64) -> bool {
+        let last = self.interactive_activity_secs.load(Ordering::Relaxed);
+        if last == 0 {
+            return true;
+        }
+        let now = omafind_core::util::unix_secs().max(0) as u64;
+        now.saturating_sub(last) >= quiet_secs
+    }
+
+    pub fn interactive_activity_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.interactive_activity_secs)
     }
 
     pub fn email_sync_lock_for(&self, account_name: &str) -> Arc<AsyncMutex<()>> {

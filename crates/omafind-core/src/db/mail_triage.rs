@@ -511,6 +511,10 @@ pub struct MailPruneResult {
     pub dry_run: bool,
 }
 
+/// Shared cap on sources exposed by `/digest` (used by both markdown `[M#]` formatting and the
+/// TUI Sources drawer so the drawer never silently clips digest items).
+pub const DIGEST_SOURCE_CAP: usize = 24;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MailDigest {
     pub since_days: u32,
@@ -594,7 +598,7 @@ impl MailDigest {
     pub fn format_markdown(&self) -> String {
         let mut src_idx_by_thread: HashMap<&str, usize> = HashMap::new();
         let ordered_hits = self.to_message_hits();
-        for (i, h) in ordered_hits.iter().take(24).enumerate() {
+        for (i, h) in ordered_hits.iter().take(DIGEST_SOURCE_CAP).enumerate() {
             src_idx_by_thread.entry(h.thread_id.as_str()).or_insert(i + 1);
         }
         let tag_for = |tid: &str| -> String {

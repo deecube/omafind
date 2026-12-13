@@ -140,6 +140,7 @@ pub async fn run_daemon(
         let email_db = Arc::clone(&state.db);
         let email_lock = state.email_sync_lock_for(&email_cfg.account_name);
         let email_health = state.email_health_for(&email_cfg.account_name);
+        let email_activity = state.interactive_activity_handle();
         let cb = make_cb(&state);
         let handle = tokio::spawn(async move {
             run_email_idle_listener(
@@ -150,6 +151,7 @@ pub async fn run_daemon(
                 email_rx,
                 Some(cb),
                 Some(email_health),
+                Some(email_activity),
             )
             .await;
         });

@@ -531,6 +531,23 @@ async fn run_single_dag_step(
 
 /// Executes a validated `ExecutionPlan` DAG in concurrent async waves (independent steps run in
 /// parallel via `tokio::task::JoinSet`; dependent steps wait for prerequisites and resolve `$sN.*` bindings).
+/// Round-robin interleaves web source lists across parallel `search_web` steps while deduplicating
+/// by URL, guaranteeing that every web step contributes top-ranked results to synthesis prompts.
+pub fn interleave_web_buckets(buckets: &[Vec<WebSource>]) -> Vec<WebSource> {
+    let mut out: Vec<WebSource> = Vec::new();
+    let max_bucket = buckets.iter().map(Vec::len).max().unwrap_or(0);
+    for rank in 0..max_bucket {
+        for bucket in buckets {
+            if let Some(w) = bucket.get(rank) {
+                if !out.iter().any(|e| e.url == w.url) {
+                    out.push(w.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_plan_dag<F>(
     plan: &ExecutionPlan,
@@ -703,14 +720,9 @@ where
         }
         // Round-robin interleave web results across parallel `search_web` steps so downstream
         // synthesis always sees top results from EVERY web step (not only the first step).
-        let max_bucket = wave_web_buckets.iter().map(Vec::len).max().unwrap_or(0);
-        for rank in 0..max_bucket {
-            for bucket in &wave_web_buckets {
-                if let Some(w) = bucket.get(rank) {
-                    if !output.web_sources.iter().any(|e| e.url == w.url) {
-                        output.web_sources.push(w.clone());
-                    }
-                }
+        for w in interleave_web_buckets(&wave_web_buckets) {
+            if !output.web_sources.iter().any(|e| e.url == w.url) {
+                output.web_sources.push(w);
             }
         }
     }
