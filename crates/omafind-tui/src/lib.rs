@@ -123,13 +123,26 @@ where
     let mut guard = TerminalGuard::enter()?;
     app.image_picker = img_render::init_terminal_picker();
 
-    // Coalesce initial StatusLoaded + ChatHistoryLoaded + pre-warmed AttentionDigest (bounded at
-    // 45ms; normally completes in ~2ms) so Frame 1 paints all landing sections atomically in one
-    // DEC Mode 2026 frame with zero pop-in jump.
+    // Coalesce initial StatusLoaded + ChatHistoryLoaded + pre-warmed AttentionDigest AND (for
+    // floating Wayland HUD terminals under fractional scaling) hold Frame 1 until `foot`'s initial
+    // `preferred_scale` + `xdg_toplevel.configure` SIGWINCH settles so Frame 1 paints ONCE at exact
+    // final geometry in a single DEC Mode 2026 frame with zero resize or font-scale jitter.
+    let start_at = Instant::now();
+    let is_hud = std::env::var_os("OMAFIND_HUD_WINDOW").is_some();
+    let mut ready_file: Option<std::path::PathBuf> = std::env::var_os("OMAFIND_HUD_READY_FILE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let mut initial_paint_pending = true;
-    let initial_settle_deadline = Instant::now() + Duration::from_millis(45);
-    let mut window_focused = std::env::var_os("OMAFIND_HUD_PREWARM").is_none();
+    let initial_data_deadline = start_at + Duration::from_millis(55);
+    let initial_geom_deadline = start_at + Duration::from_millis(130);
+    let mut initial_cell_px = img_render::query_terminal_cell_pixels();
+    let mut saw_scale_settle = !is_hud;
+    let mut last_resize_at: Option<Instant> = None;
+    let mut window_focused = std::env::var_os("OMAFIND_HUD_PREWARM").is_none()
+        && std::env::var_os("OMAFIND_HUD_STAGED").is_none();
     let mut last_focus_refresh = Instant::now();
+    let mut focus_refresh_coalesce: Option<Instant> = None;
+    let mut focus_refresh_dirty = false;
     let mut needs_redraw = false;
     let mut token_redraw_pending = false;
     let mut last_reveal_at = Instant::now();
@@ -138,6 +151,12 @@ where
     loop {
         while let Ok(ev) = rx.try_recv() {
             let is_tok = matches!(ev, WorkerEvent::AiToken { .. });
+            let is_focus_bg_ev = matches!(
+                ev,
+                WorkerEvent::StatusLoaded(_)
+                    | WorkerEvent::AttentionDigestUpdated(_)
+                    | WorkerEvent::ChatHistoryLoaded { .. }
+            );
             let is_plan_milestone = matches!(
                 ev,
                 WorkerEvent::AiPlanPlanningStarted { .. }
@@ -150,6 +169,10 @@ where
             if initial_paint_pending {
                 continue;
             }
+            if is_focus_bg_ev && focus_refresh_coalesce.is_some() {
+                focus_refresh_dirty = true;
+                continue;
+            }
             if is_tok {
                 token_redraw_pending = true;
             } else {
@@ -159,6 +182,14 @@ where
             // visibly animate `Pending -> Running -> Completed` instead of coalescing unseen.
             if is_plan_milestone {
                 break;
+            }
+        }
+        if let Some(deadline) = focus_refresh_coalesce {
+            if Instant::now() >= deadline {
+                focus_refresh_coalesce = None;
+                if std::mem::take(&mut focus_refresh_dirty) {
+                    needs_redraw = true;
+                }
             }
         }
         while let Ok((cache_key, proto)) = app.sixel_rx.try_recv() {
@@ -190,12 +221,23 @@ where
         }
 
         if initial_paint_pending {
+            let now = Instant::now();
             let digest_settled = !app.status.running || app.status.attention_digest.is_some();
-            let initial_ready = app.status.loaded
+            let data_ready = (app.status.loaded
                 && app.history_loaded
                 && digest_settled
-                && (app.mode != UiMode::Search || !app.search_in_flight);
-            if initial_ready || Instant::now() >= initial_settle_deadline {
+                && (app.mode != UiMode::Search || !app.search_in_flight))
+                || now >= initial_data_deadline;
+            let quiet_after_resize = last_resize_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(10));
+            let geom_ready = !is_hud
+                || now >= initial_geom_deadline
+                || (saw_scale_settle && quiet_after_resize)
+                || (img_render::query_terminal_cell_pixels().is_some()
+                    && now.saturating_duration_since(start_at) >= Duration::from_millis(85)
+                    && quiet_after_resize);
+            if data_ready && geom_ready {
+                app.image_picker = img_render::init_terminal_picker();
                 initial_paint_pending = false;
                 needs_redraw = true;
             }
@@ -278,6 +320,13 @@ where
             let _ = io::stdout().write_all(b"\x1b[?2026l");
             let _ = io::stdout().flush();
             draw_res?;
+            if let Some(path) = ready_file.take() {
+                // Give the terminal emulator one brief tick to read the flushed DEC-2026 frame
+                // and commit its Wayland surface before the launcher snaps it onto the active
+                // workspace, ensuring Frame 0 on screen is already fully painted.
+                std::thread::sleep(Duration::from_millis(6));
+                let _ = std::fs::write(path, b"1");
+            }
             needs_redraw = false;
             token_redraw_pending = false;
             let now = Instant::now();
@@ -305,10 +354,15 @@ where
         let poll_ms = if needs_redraw {
             0
         } else if initial_paint_pending {
-            initial_settle_deadline
+            initial_geom_deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .min(1) as u64
+                .min(2) as u64
+        } else if let Some(deadline) = focus_refresh_coalesce {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(2) as u64
         } else if has_unrevealed || token_redraw_pending {
             Duration::from_millis(STREAM_FRAME_MS)
                 .saturating_sub(last_reveal_at.elapsed())
@@ -338,9 +392,13 @@ where
                     Event::FocusGained => {
                         window_focused = true;
                         // When a stashed HUD window is re-summoned, refresh status, attention
-                        // digest, and recent chats quietly in background (<2ms from daemon cache).
+                        // digest, and recent chats quietly in background (<2ms from daemon cache),
+                        // coalescing all 3 responses into one atomic frame.
                         if last_focus_refresh.elapsed() >= Duration::from_millis(250) {
                             last_focus_refresh = Instant::now();
+                            focus_refresh_coalesce =
+                                Some(Instant::now() + Duration::from_millis(12));
+                            focus_refresh_dirty = false;
                             spawn_status_refresh(tx.clone());
                             if app.turns.is_empty() && app.mode == UiMode::Chat {
                                 worker::spawn_load_recent_chat_history(tx.clone());
@@ -351,7 +409,18 @@ where
                         window_focused = false;
                     }
                     Event::Resize(_, _) => {
-                        if !initial_paint_pending {
+                        last_resize_at = Some(Instant::now());
+                        let cur_px = img_render::query_terminal_cell_pixels();
+                        if initial_paint_pending {
+                            if let (Some(old), Some(cur)) = (initial_cell_px, cur_px) {
+                                if cur != old {
+                                    saw_scale_settle = true;
+                                }
+                            } else if initial_cell_px.is_none() && cur_px.is_some() {
+                                initial_cell_px = cur_px;
+                            }
+                        } else {
+                            app.image_picker = img_render::init_terminal_picker();
                             needs_redraw = true;
                         }
                     }

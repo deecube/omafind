@@ -169,7 +169,7 @@ prewarm_hud() {
   cli_bin="$(find_cli_bin 2>/dev/null || true)"
   [[ -n $cli_bin && -x $cli_bin ]] || return 0
   # Wait briefly for omafind-d's Unix socket after restart so the pre-warmed HUD paints live stats on Frame 1.
-  local sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omafind/omafind.sock"
+  local sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omafind.sock"
   for _ in $(seq 1 30); do
     [[ -S $sock ]] && break
     sleep 0.05

@@ -390,12 +390,14 @@ fn build_hud_terminal_command(
     title: &str,
     exe: &str,
     args: &[&str],
-) -> (&'static str, Vec<String>, Option<&'static str>) {
+) -> (TerminalKind, &'static str, Vec<String>, Option<&'static str>) {
+    let kind = detect_hud_terminal_kind();
     let (program, mut term_args, protocol): (&'static str, Vec<String>, Option<&'static str>) =
-        match detect_hud_terminal_kind() {
+        match kind {
             TerminalKind::Foot => {
-                // Pass exact logical `1060x680` matching `o.window("org.omarchy.omafind")` so foot
-                // maps cleanly at final geometry on fractional displays without an initial jump.
+                // Pass exact logical `1060x680` matching `o.window("org.omarchy.omafind")`,
+                // disable floating cell-multiple constraints (`resize-by-cells=no`) so foot
+                // never fights Hyprland's geometry, and center any sub-cell remainder evenly.
                 if let Some(sock) = find_foot_server_socket() {
                     if Path::new("/usr/bin/footclient").is_file() {
                         (
@@ -413,6 +415,10 @@ fn build_hud_terminal_command(
                         (
                             "/usr/bin/foot",
                             vec![
+                                "-o".to_string(),
+                                "resize-by-cells=no".to_string(),
+                                "-o".to_string(),
+                                "pad=14x14 center".to_string(),
                                 format!("--app-id={OMAFIND_APP_ID}"),
                                 format!("--title={title}"),
                                 "--window-size-pixels=1060x680".to_string(),
@@ -426,6 +432,10 @@ fn build_hud_terminal_command(
                     (
                         "/usr/bin/foot",
                         vec![
+                            "-o".to_string(),
+                            "resize-by-cells=no".to_string(),
+                            "-o".to_string(),
+                            "pad=14x14 center".to_string(),
                             format!("--app-id={OMAFIND_APP_ID}"),
                             format!("--title={title}"),
                             "--window-size-pixels=1060x680".to_string(),
@@ -482,7 +492,27 @@ fn build_hud_terminal_command(
             ),
         };
     term_args.extend(args.iter().map(|s| (*s).to_string()));
-    (program, term_args, protocol)
+    (kind, program, term_args, protocol)
+}
+
+fn build_staged_shell_command(
+    program: &str,
+    term_args: &[String],
+    protocol: Option<&str>,
+    extra_envs: &[(&str, &str)],
+) -> String {
+    let mut parts = vec!["env".to_string(), "OMAFIND_HUD_WINDOW=1".to_string()];
+    for (k, v) in extra_envs {
+        parts.push(shell_escape(&format!("{k}={v}")));
+    }
+    if let Some(proto) = protocol {
+        parts.push(format!("OMAFIND_TERMINAL_PROTOCOL={proto}"));
+    }
+    parts.push(shell_escape(program));
+    for arg in term_args {
+        parts.push(shell_escape(arg));
+    }
+    parts.join(" ")
 }
 
 fn build_prewarm_shell_command(
@@ -503,6 +533,48 @@ fn build_prewarm_shell_command(
         parts.push(shell_escape(arg));
     }
     parts.join(" ")
+}
+
+fn dispatch_exec_into_stash(shell_cmd: &str) {
+    let lua_cmd = format!(
+        "hl.dsp.exec_cmd(\"{}\", {{ workspace = \"{OMAFIND_STASH_WORKSPACE} silent\", float = true, size = \"1060 680\", center = true }})",
+        lua_escape_string(shell_cmd)
+    );
+    let legacy_param = format!(
+        "[workspace {OMAFIND_STASH_WORKSPACE} silent; float; size 1060 680; center] {shell_cmd}"
+    );
+    hypr_dispatch_batch(&[(&lua_cmd, "exec", Some(&legacy_param))]);
+}
+
+fn summon_hud_window(addr: &str, active_ws_id: i64, is_floating: bool) {
+    let lua_move = format!(
+        "hl.dsp.window.move({{ workspace = \"{active_ws_id}\", follow = false, window = \"address:{addr}\" }})"
+    );
+    let leg_move = format!("{active_ws_id},address:{addr}");
+    let lua_float = format!("hl.dsp.window.float({{ action = \"on\", window = \"address:{addr}\" }})");
+    let lua_resize = format!(
+        "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1060, y = 680 }})"
+    );
+    let leg_resize = format!("exact 1060 680,address:{addr}");
+    let lua_focus = format!("hl.dsp.focus({{ window = \"address:{addr}\" }})");
+    let lua_center = format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})");
+    let lua_z = format!(
+        "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
+    );
+    let leg_addr = format!("address:{addr}");
+    let leg_z = format!("top,address:{addr}");
+
+    let mut ops: Vec<(&str, &str, Option<&str>)> =
+        vec![(&lua_move, "movetoworkspacesilent", Some(&leg_move))];
+    if !is_floating {
+        ops.push((&lua_float, "setfloating", Some(&leg_addr)));
+        ops.push((&lua_resize, "resizewindowpixel", Some(&leg_resize)));
+    }
+    // Focus before `centerwindow` so legacy Hyprland centers `omafind`.
+    ops.push((&lua_focus, "focuswindow", Some(&leg_addr)));
+    ops.push((&lua_center, "centerwindow", None));
+    ops.push((&lua_z, "alterzorder", Some(&leg_z)));
+    hypr_dispatch_batch(&ops);
 }
 
 /// Silently pre-warms a single floating `org.omarchy.omafind` HUD directly inside Hyprland's
@@ -526,15 +598,9 @@ pub fn prewarm_stashed_hud() -> Result<(), String> {
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "omafind-cli".to_string());
-    let (program, term_args, protocol) = build_hud_terminal_command("omafind", &exe, &["hud"]);
+    let (_kind, program, term_args, protocol) = build_hud_terminal_command("omafind", &exe, &["hud"]);
     let shell_cmd = build_prewarm_shell_command(program, &term_args, protocol);
-    let lua_cmd = format!(
-        "hl.dsp.exec_cmd(\"{}\", {{ workspace = \"{OMAFIND_STASH_WORKSPACE} silent\", float = true, size = \"1060 680\", center = true }})",
-        lua_escape_string(&shell_cmd)
-    );
-    let legacy_param =
-        format!("[workspace {OMAFIND_STASH_WORKSPACE} silent; float; size 1060 680; center] {shell_cmd}");
-    hypr_dispatch_batch(&[(&lua_cmd, "exec", Some(&legacy_param))]);
+    dispatch_exec_into_stash(&shell_cmd);
     Ok(())
 }
 
@@ -718,40 +784,7 @@ pub fn launch_floating_tui(
                         return Ok(());
                     }
                     HudToggleAction::Summon => {
-                        let lua_move = format!(
-                            "hl.dsp.window.move({{ workspace = \"{active_ws_id}\", follow = false, window = \"address:{addr}\" }})"
-                        );
-                        let leg_move = format!("{active_ws_id},address:{addr}");
-                        let lua_float = format!(
-                            "hl.dsp.window.float({{ action = \"on\", window = \"address:{addr}\" }})"
-                        );
-                        let lua_resize = format!(
-                            "hl.dsp.window.resize({{ window = \"address:{addr}\", x = 1060, y = 680 }})"
-                        );
-                        let leg_resize = format!("exact 1060 680,address:{addr}");
-                        let lua_focus = format!("hl.dsp.focus({{ window = \"address:{addr}\" }})");
-                        let lua_center =
-                            format!("hl.dsp.window.center({{ window = \"address:{addr}\" }})");
-                        let lua_z = format!(
-                            "hl.dsp.window.alter_zorder({{ window = \"address:{addr}\", mode = \"top\" }})"
-                        );
-                        let leg_addr = format!("address:{addr}");
-                        let leg_z = format!("top,address:{addr}");
-
-                        let mut ops: Vec<(&str, &str, Option<&str>)> = vec![(
-                            &lua_move,
-                            "movetoworkspacesilent",
-                            Some(&leg_move),
-                        )];
-                        if !existing.floating {
-                            ops.push((&lua_float, "setfloating", Some(&leg_addr)));
-                            ops.push((&lua_resize, "resizewindowpixel", Some(&leg_resize)));
-                        }
-                        // Focus before `centerwindow` so legacy Hyprland centers `omafind`.
-                        ops.push((&lua_focus, "focuswindow", Some(&leg_addr)));
-                        ops.push((&lua_center, "centerwindow", None));
-                        ops.push((&lua_z, "alterzorder", Some(&leg_z)));
-                        hypr_dispatch_batch(&ops);
+                        summon_hud_window(addr, active_ws_id, existing.floating);
                         return Ok(());
                     }
                 }
@@ -769,9 +802,68 @@ pub fn launch_floating_tui(
         .unwrap_or_else(|| "omafind-cli".to_string());
 
     // Direct terminal launch bypassing `setsid` + `uwsm-app` (~56ms) + `xdg-terminal-exec` (~26ms):
-    // prefers `foot` (~73ms cold boot vs ~880ms Ghostty) unless overridden via `OMAFIND_HUD_TERMINAL`,
-    // and detaches cleanly via `libc::setsid()`.
-    let (program, term_args, protocol) = build_hud_terminal_command(title, &exe, args);
+    // prefers `foot` (~73ms cold boot vs ~880ms Ghostty) unless overridden via `OMAFIND_HUD_TERMINAL`.
+    let (term_kind, program, term_args, protocol) = build_hud_terminal_command(title, &exe, args);
+
+    // Inside Hyprland, stage cold HUD creation invisibly inside `special:omafind_stash` until
+    // Wayland fractional scaling (`preferred_scale`), `xdg_toplevel.configure(1060, 680)`, and
+    // Frame 1 DEC-2026 paint have all settled — then snap it onto the active workspace in <1ms
+    // (`windowsMove = false`), eliminating the scale/SIGWINCH layout jump and `windowsIn` wobble.
+    if hypr_socket_path().is_some() {
+        let active_ws_id = hyprctl_json::<HyprWorkspaceRef>("activeworkspace")
+            .map(|ws| ws.id)
+            .filter(|id| *id > 0)
+            .unwrap_or(1);
+        let rt = runtime_dir();
+        let _ = ensure_secure_dir(&rt);
+        let ready_path = rt.join(format!(
+            "omafind-hud-ready-{}-{}.stamp",
+            now_epoch_ms(),
+            std::process::id()
+        ));
+        let ready_str = ready_path.to_string_lossy().into_owned();
+        let shell_cmd = build_staged_shell_command(
+            program,
+            &term_args,
+            protocol,
+            &[
+                ("OMAFIND_HUD_STAGED", "1"),
+                ("OMAFIND_HUD_READY_FILE", &ready_str),
+            ],
+        );
+        dispatch_exec_into_stash(&shell_cmd);
+
+        let max_wait = if matches!(term_kind, TerminalKind::Foot) {
+            Duration::from_millis(450)
+        } else {
+            Duration::from_millis(1500)
+        };
+        let wait_start = std::time::Instant::now();
+        let mut ready_seen = false;
+        while wait_start.elapsed() < max_wait {
+            if !ready_seen && ready_path.exists() {
+                ready_seen = true;
+            }
+            if ready_seen {
+                if let Some(clients) = hyprctl_json::<Vec<HyprClient>>("clients") {
+                    if let Some(hud) = clients.into_iter().find(is_omafind_hud_client) {
+                        let _ = fs::remove_file(&ready_path);
+                        summon_hud_window(&hud.address, active_ws_id, hud.floating);
+                        return Ok(());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let _ = fs::remove_file(&ready_path);
+        // Fallback if the ready stamp raced/timed out: still summon the mapped client if present.
+        if let Some(clients) = hyprctl_json::<Vec<HyprClient>>("clients") {
+            if let Some(hud) = clients.into_iter().find(is_omafind_hud_client) {
+                summon_hud_window(&hud.address, active_ws_id, hud.floating);
+            }
+        }
+        return Ok(());
+    }
 
     let mut cmd = Command::new(program);
     cmd.args(&term_args)
@@ -947,5 +1039,18 @@ mod tests {
 
         let escaped = lua_escape_string("a\"b\\c\nd");
         assert_eq!(escaped, "a\\\"b\\\\c\\nd");
+
+        let staged = build_staged_shell_command(
+            "/usr/bin/foot",
+            &["-o".into(), "pad=14x14 center".into(), "-e".into(), "omafind-cli".into()],
+            Some("sixel"),
+            &[
+                ("OMAFIND_HUD_STAGED", "1"),
+                ("OMAFIND_HUD_READY_FILE", "/run/user/1000/ready file.stamp"),
+            ],
+        );
+        assert!(staged.contains("'OMAFIND_HUD_STAGED=1'"));
+        assert!(staged.contains("'OMAFIND_HUD_READY_FILE=/run/user/1000/ready file.stamp'"));
+        assert!(staged.contains("'pad=14x14 center'"));
     }
 }

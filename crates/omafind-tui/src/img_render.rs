@@ -66,7 +66,7 @@ pub fn init_terminal_picker() -> Picker {
     picker
 }
 
-fn query_terminal_cell_pixels() -> Option<(u16, u16)> {
+pub fn query_terminal_cell_pixels() -> Option<(u16, u16)> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
