@@ -17,6 +17,7 @@ pub use state::DaemonState;
 
 use crate::command_centre::CommandCentre;
 use omafind_connectors::email::idle::run_email_idle_listener;
+use omafind_connectors::email::sync::refetch_truncated_html_emails_account;
 use omafind_connectors::whatsapp::{
     run_whatsapp_listener, SelfCommandCallback, WhatsAppListenerOptions,
 };
@@ -154,6 +155,50 @@ pub async fn run_daemon(
         });
         email_listeners.push((email_tx, handle));
     }
+
+    let repair_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let enabled: Vec<omafind_core::config::EmailConnectorConfig> = repair_state
+            .config
+            .connectors
+            .enabled_email_accounts()
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut refetched = 0usize;
+        for acct in &enabled {
+            let lock = repair_state.email_sync_lock_for(&acct.account_name);
+            let _guard = lock.lock().await;
+            if let Ok(Some(creds)) = repair_state
+                .vault
+                .load_email_credentials(&acct.account_name)
+                .await
+            {
+                match refetch_truncated_html_emails_account(acct, &creds, &repair_state.db).await {
+                    Ok(n) => refetched += n,
+                    Err(e) => eprintln!(
+                        "[omafind-d] truncated-HTML re-fetch warning ({}): {e}",
+                        acct.account_name
+                    ),
+                }
+            }
+        }
+        let st = Arc::clone(&repair_state);
+        let locally_repaired = tokio::task::spawn_blocking(move || {
+            let mut db = st.db.lock().map_err(|e| e.to_string())?;
+            db.repair_raw_html_email_bodies()
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(0);
+        if refetched > 0 || locally_repaired > 0 {
+            eprintln!(
+                "[omafind-d] repaired raw-HTML emails ({refetched} re-fetched uncut from IMAP, {locally_repaired} sanitized locally)"
+            );
+            repair_state.notify_update("email");
+        }
+    });
 
     let (emb_tx, emb_rx) = oneshot::channel::<()>();
     let emb_handle = embedder::spawn_background_embedder(Arc::clone(&state), emb_rx);

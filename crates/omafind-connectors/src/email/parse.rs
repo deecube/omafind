@@ -411,18 +411,20 @@ pub(crate) fn parse_raw_email_with_flags(
     let mut plain_parts = Vec::new();
     for i in 0..parsed.text_body_count() {
         if let Some(part) = parsed.text_part(i) {
-            if let Some(txt) = part.text_contents() {
+            if let mail_parser::PartType::Text(txt) = &part.body {
                 if !txt.trim().is_empty() {
-                    plain_parts.push(txt.to_string());
+                    plain_parts.push(txt.as_ref().to_string());
                 }
             }
         }
     }
     let mut html_parts = Vec::new();
     for i in 0..parsed.html_body_count() {
-        if let Some(html) = parsed.body_html(i) {
-            if !html.trim().is_empty() {
-                html_parts.push(html.to_string());
+        if let Some(part) = parsed.html_part(i) {
+            if let mail_parser::PartType::Html(html) = &part.body {
+                if !html.trim().is_empty() {
+                    html_parts.push(html.as_ref().to_string());
+                }
             }
         }
     }
@@ -625,5 +627,45 @@ mod tests {
         assert_eq!(parsed.input.attachments, vec!["Invoice_99.pdf"]);
         assert!(parsed.input.body_text.contains("| Invoice | #99 |"));
         assert!(parsed.input.body_text.contains("₹4,500"));
+    }
+
+    #[test]
+    fn html_only_newsletter_never_stores_raw_html_in_body_text() {
+        let cfg = EmailConnectorConfig {
+            email_address: "debdeep2007@gmail.com".into(),
+            ..Default::default()
+        };
+        let raw = concat!(
+            "From: The Ken <info@the-ken.com>\r\n",
+            "To: debdeep2007@gmail.com\r\n",
+            "Message-ID: <ken-walmart@ap-south-1.amazonses.com>\r\n",
+            "Subject: How Walmart took control of Flipkart's board\r\n",
+            "Content-Type: text/html; charset=\"utf-8\"\r\n",
+            "\r\n",
+            "<!DOCTYPE html><head><style type=\"text/css\">#email-template{margin:auto;}</style></head>",
+            "<body><div class=\"for_preview\" style=\"display: none !important\">Preview</div>",
+            "<div class=\"mobile-only\" style=\"display:none;\"><p>Unclosed mobile header</div>",
+            "<p>Good Morning Debdeep,</p>",
+            "<p>Kalyan Krishnamurthy spent more than 11 years at Flipkart.</p>",
+            "<p><a href=\"https://the-ken.com/story/walmart/?utm_source=daily\">Read the full story</a></p>",
+            "</body>"
+        );
+        let parsed = parse_raw_email_with_flags(
+            "gmail",
+            "INBOX",
+            99,
+            raw.as_bytes(),
+            ImapFlags::default(),
+            &[],
+            &cfg,
+        )
+        .expect("parsed html-only newsletter");
+        assert!(!parsed.input.body_text.contains("<!DOCTYPE"));
+        assert!(!parsed.input.body_text.contains("#email-template"));
+        assert!(!parsed.input.body_text.contains("Unclosed mobile header"));
+        assert!(parsed.input.body_text.contains("Good Morning Debdeep,"));
+        assert!(parsed.input.body_text.contains("Kalyan Krishnamurthy spent more than 11 years at Flipkart."));
+        assert!(parsed.input.body_text.contains("Read the full story [1]"));
+        assert!(parsed.input.body_text.contains("[1] https://the-ken.com/story/walmart/"));
     }
 }

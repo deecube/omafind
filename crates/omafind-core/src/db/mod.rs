@@ -634,7 +634,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(body, "Hello world\nSecond line");
+        assert_eq!(body, "Hello world\n\nSecond line");
 
         db.upsert_artifact(
             "chat:thr-test",

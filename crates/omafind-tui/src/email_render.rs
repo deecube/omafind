@@ -456,31 +456,54 @@ pub fn render_email_thread_lines(
             latest.subject.trim()
         };
         let (cat_tag, cat_col) = category_badge(&latest.mail_category, t);
-        let mut subj_spans = vec![
-            Span::raw("  "),
-            Span::styled(
-                subject_text.to_string(),
-                Style::default()
-                    .fg(t.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
+        let subj_style = Style::default()
+            .fg(t.fg_bright)
+            .add_modifier(Modifier::BOLD);
+        let wrapped_subj = wrap_plain_words(subject_text, reading_width.saturating_sub(4));
+        let mut badge_spans = vec![
             Span::styled(
                 format!("[{cat_tag}]"),
                 Style::default().fg(cat_col).add_modifier(Modifier::BOLD),
             ),
         ];
         if let Some(acct_lbl) = account_display_badge(&latest.id, &env) {
-            subj_spans.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
-            subj_spans.push(Span::styled(acct_lbl, Style::default().fg(t.fg_dim)));
+            badge_spans.push(Span::styled(" · ", Style::default().fg(t.border_muted)));
+            badge_spans.push(Span::styled(acct_lbl, Style::default().fg(t.fg_dim)));
         }
         if env.imap_flagged {
-            subj_spans.push(Span::styled("  ★", Style::default().fg(t.yellow)));
+            badge_spans.push(Span::styled("  ★", Style::default().fg(t.yellow)));
         }
         if env.imap_answered {
-            subj_spans.push(Span::styled("  ↩ replied", Style::default().fg(t.green)));
+            badge_spans.push(Span::styled("  ↩ replied", Style::default().fg(t.green)));
         }
-        out.push(Line::from(subj_spans));
+        let badge_width: usize = badge_spans
+            .iter()
+            .map(|s| s.content.chars().count())
+            .sum();
+        let last_subj_idx = wrapped_subj.len().saturating_sub(1);
+        for (si, sline) in wrapped_subj.into_iter().enumerate() {
+            if si == last_subj_idx
+                && sline.chars().count() + 2 + badge_width <= reading_width.saturating_sub(2)
+            {
+                let mut spans = vec![
+                    Span::raw("  "),
+                    Span::styled(sline, subj_style),
+                    Span::raw("  "),
+                ];
+                spans.append(&mut badge_spans);
+                out.push(Line::from(spans));
+            } else {
+                out.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(sline, subj_style),
+                ]));
+            }
+        }
+        if !badge_spans.is_empty() {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(badge_spans);
+            out.push(Line::from(spans));
+        }
 
         // Compact `To:` / `Cc:` + classification reason micro-line
         let mut meta_parts: Vec<Span<'static>> = vec![Span::raw("  ")];
@@ -564,7 +587,12 @@ pub fn render_email_thread_lines(
         out.push(Line::from(hdr));
         out.push(Line::raw(""));
 
-        let seg = segment_email_body(&m.body_text);
+        let render_body = if omafind_core::email_html::looks_like_raw_html(&m.body_text) {
+            omafind_core::email_html::html_to_text(&m.body_text)
+        } else {
+            m.body_text.clone()
+        };
+        let seg = segment_email_body(&render_body);
         let body_col = if is_latest { t.fg } else { t.fg_dim };
         let body_style = Style::default().fg(body_col);
         let heading_style = Style::default()
@@ -630,8 +658,9 @@ pub fn render_email_thread_lines(
 
             // Primary editorial zone: headings, rules, lists, and prose with inline `[1]` badges.
             if trimmed == "---"
+                || trimmed == "***"
                 || (trimmed.len() >= 6
-                    && trimmed.chars().all(|c| matches!(c, '-' | '=' | '_' | '─')))
+                    && trimmed.chars().all(|c| matches!(c, '-' | '=' | '_' | '─' | '*')))
             {
                 out.push(Line::from(vec![
                     Span::raw("  "),

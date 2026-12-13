@@ -1275,12 +1275,15 @@ async fn dispatch_request(
                 }
             }
             let st = Arc::clone(&state);
-            let stats = tokio::task::spawn_blocking(move || {
+            let (repaired_html, stats) = tokio::task::spawn_blocking(move || -> Result<(usize, _), String> {
                 let mut db = st.db.lock().map_err(|e| e.to_string())?;
-                db.triage_all_emails(true)
+                let repaired = db.repair_raw_html_email_bodies()?;
+                let stats = db.triage_all_emails(true)?;
+                Ok((repaired, stats))
             })
             .await
             .map_err(|e| e.to_string())??;
+            enriched_count += repaired_html;
             state.notify_update("email");
             Ok(DaemonResponse::MailEnriched {
                 enriched_count,

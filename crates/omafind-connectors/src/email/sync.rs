@@ -666,6 +666,10 @@ pub(crate) async fn enrich_email_headers_session(
     };
     let target_folders =
         build_archive_folder_candidates(&cfg.sync_folders, &server_folders, cfg.sync_archived);
+    let mut truncated_ids = {
+        let db_guard = db.lock().map_err(|e| e.to_string())?;
+        db_guard.list_truncated_raw_html_email_ids(&cfg.account_name)?
+    };
 
     let mut total_enriched = 0usize;
     for folder in &target_folders {
@@ -691,6 +695,7 @@ pub(crate) async fn enrich_email_headers_session(
             uids = uids[uids.len() - 6_000..].to_vec();
         }
 
+        let mut refetch_uids: Vec<u32> = Vec::new();
         for chunk in uids.chunks(HEADER_ENRICH_BATCH).rev() {
             let seq_set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
             let Ok(Ok(stream)) = tokio::time::timeout(
@@ -717,6 +722,9 @@ pub(crate) async fn enrich_email_headers_session(
                     if let Some(pair) =
                         parse_headers_only_envelope(&cfg.account_name, folder, uid, hdr, flags, cfg)
                     {
+                        if uid > 0 && truncated_ids.remove(&pair.0) {
+                            refetch_uids.push(uid);
+                        }
                         batch.push(pair);
                     }
                 }
@@ -726,8 +734,150 @@ pub(crate) async fn enrich_email_headers_session(
                 total_enriched += db_guard.update_email_envelopes_batch(&batch)?;
             }
         }
+
+        for rchunk in refetch_uids.chunks(META_BATCH_SIZE) {
+            if let Ok((parsed, _, _)) =
+                fetch_uid_batch_size_aware(session, folder, rchunk, cfg).await
+            {
+                if let Ok(n) = persist_parsed_batch(db, &parsed) {
+                    total_enriched += n;
+                }
+            }
+        }
     }
     Ok(total_enriched)
+}
+
+/// One-shot IMAP re-fetch for any indexed emails whose raw HTML body hit the 16k truncation limit
+/// prior to the HTML-only MIME fix. Returns `Ok(0)` immediately without connecting if none exist.
+pub async fn refetch_truncated_html_emails_account(
+    cfg: &EmailConnectorConfig,
+    creds: &EmailCredentials,
+    db: &Mutex<IndexDb>,
+) -> Result<usize, String> {
+    if !cfg.enabled {
+        return Ok(0);
+    }
+    let mut target_ids = {
+        let db_guard = db.lock().map_err(|e| e.to_string())?;
+        db_guard.list_truncated_raw_html_email_ids(&cfg.account_name)?
+    };
+    if target_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut session = connect_imap_session(
+        &cfg.imap_host,
+        cfg.imap_port,
+        cfg.imap_username(),
+        &creds.imap_password,
+    )
+    .await?;
+
+    let server_folders: Vec<String> = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        session.list(None, Some("*")),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            stream.try_collect::<Vec<_>>(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|v| v.into_iter().map(|f| f.name().to_string()).collect())
+        .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    // Scan active folders (INBOX, Sent) first so recent newsletters are found immediately.
+    let mut target_folders =
+        build_archive_folder_candidates(&cfg.sync_folders, &server_folders, cfg.sync_archived);
+    target_folders.reverse();
+
+    let mut total_repaired = 0usize;
+    for folder in &target_folders {
+        if target_ids.is_empty() {
+            break;
+        }
+        let Ok(Ok(mailbox)) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), session.select(folder)).await
+        else {
+            continue;
+        };
+        if mailbox.exists == 0 {
+            continue;
+        }
+        let Ok(Ok(uid_set)) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), session.uid_search("ALL"))
+                .await
+        else {
+            continue;
+        };
+        let mut uids: Vec<u32> = uid_set.into_iter().collect();
+        uids.sort_unstable();
+        if uids.len() > 6_000 {
+            uids = uids[uids.len() - 6_000..].to_vec();
+        }
+
+        let mut matched_uids: Vec<u32> = Vec::new();
+        for chunk in uids.chunks(HEADER_ENRICH_BATCH).rev() {
+            if target_ids.is_empty() {
+                break;
+            }
+            let seq_set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            let Ok(Ok(stream)) = tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                session.uid_fetch(&seq_set, "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"),
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(Ok(fetches)) = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                stream.try_collect::<Vec<_>>(),
+            )
+            .await
+            else {
+                continue;
+            };
+            for f in fetches {
+                let uid = f.uid.unwrap_or(0);
+                if uid == 0 {
+                    continue;
+                }
+                if let Some(hdr) = f.header() {
+                    if let Some((canon_id, _)) = parse_headers_only_envelope(
+                        &cfg.account_name,
+                        folder,
+                        uid,
+                        hdr,
+                        ImapFlags::default(),
+                        cfg,
+                    ) {
+                        if target_ids.remove(&canon_id) {
+                            matched_uids.push(uid);
+                        }
+                    }
+                }
+            }
+        }
+
+        for rchunk in matched_uids.chunks(META_BATCH_SIZE) {
+            if let Ok((parsed, _, _)) =
+                fetch_uid_batch_size_aware(&mut session, folder, rchunk, cfg).await
+            {
+                if let Ok(n) = persist_parsed_batch(db, &parsed) {
+                    total_repaired += n;
+                }
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
+    Ok(total_repaired)
 }
 
 #[cfg(test)]

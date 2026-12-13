@@ -46,12 +46,13 @@ impl IndexDb {
                 let (id, sender, subject, body) = row_res.map_err(|e| e.to_string())?;
                 let clean_sender = redact_secrets(&sender);
                 let clean_subject = redact_secrets(&subject);
-                let clean_body = redact_secrets(&body)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let html_cleaned = if crate::email_html::looks_like_raw_html(&body) {
+                    crate::email_html::html_to_text(&body)
+                } else {
+                    body.clone()
+                };
+                let clean_body =
+                    crate::email_html::normalize_whitespace(&redact_secrets(&html_cleaned));
                 if clean_sender != sender || clean_subject != subject || clean_body != body {
                     out.push((id, clean_sender, clean_subject, clean_body));
                 }
@@ -73,6 +74,97 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             for (id, s, subj, b) in &dirty {
                 upd.execute(params![s, subj, b, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(dirty.len())
+    }
+
+    /// Returns email message IDs for `account_name` whose stored `body_text` is raw HTML that hit
+    /// the 16,000-character truncation cap during an earlier sync and should be re-fetched cleanly
+    /// from IMAP to recover the full article text.
+    pub fn list_truncated_raw_html_email_ids(
+        &self,
+        account_name: &str,
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let prefix = format!("email:{account_name}:%");
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, body_text FROM messages
+                 WHERE connector = 'email'
+                   AND id LIKE ?1
+                   AND length(body_text) >= 15900
+                   AND body_text LIKE '%...'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![&prefix], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut ids = std::collections::HashSet::new();
+        for row_res in rows {
+            let (id, body) = row_res.map_err(|e| e.to_string())?;
+            if crate::email_html::looks_like_raw_html(&body) {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Sanitizes any already-indexed email rows whose `body_text` contains raw HTML/CSS, clears
+    /// their stale embeddings so semantic search re-indexes clean prose, and rebuilds `messages_fts`.
+    pub fn repair_raw_html_email_bodies(&mut self) -> Result<usize, String> {
+        let dirty: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, body_text FROM messages
+                     WHERE connector = 'email'
+                       AND (body_text LIKE '%<!DOCTYPE%'
+                            OR body_text LIKE '%<html%'
+                            OR body_text LIKE '%<HTML%'
+                            OR body_text LIKE '%<style%'
+                            OR body_text LIKE '%<STYLE%'
+                            OR body_text LIKE '%<head%'
+                            OR body_text LIKE '%<table%'
+                            OR body_text LIKE '%<div %')",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row_res in rows {
+                let (id, body) = row_res.map_err(|e| e.to_string())?;
+                if crate::email_html::looks_like_raw_html(&body) {
+                    let cleaned = redact_secrets(&crate::email_html::html_to_text(&body));
+                    if cleaned != body {
+                        out.push((id, cleaned));
+                    }
+                }
+            }
+            out
+        };
+        if dirty.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        {
+            let mut upd = tx
+                .prepare("UPDATE messages SET body_text = ?1, embedding = NULL WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (id, cleaned) in &dirty {
+                upd.execute(params![cleaned, id])
                     .map_err(|e| e.to_string())?;
             }
         }
