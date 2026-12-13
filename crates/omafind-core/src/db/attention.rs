@@ -802,6 +802,232 @@ pub(crate) fn collect_whatsapp_highlights(
     Ok(mmr_select_diverse(cands, limit, 0.72))
 }
 
+const REPLY_CLOCK_SKEW_SECS: i64 = 120;
+
+fn normalize_thread_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Extracts the bare RFC 5322 Message-ID from an indexed email row `id` (`email:<acct>:<msg_id>`).
+fn extract_email_msg_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("email:")?;
+    let (_, raw_msg_id) = rest.split_once(':')?;
+    let norm = normalize_thread_key(raw_msg_id);
+    if norm.is_empty() || norm.starts_with("imap:") {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+/// Verified per-user reply index built from Sent messages and sent `drafts` so awaiting-reply
+/// views never surface emails the user has already answered — even when IMAP clients split
+/// `thread_id` (`subj:...` vs RFC 5322 `In-Reply-To`), alter `Re:`/`RE :` prefixes, or reply
+/// via a corporate team alias.
+#[derive(Default)]
+struct UserReplyIndex {
+    latest_by_thread: HashMap<String, i64>,
+    latest_by_recip_subj: HashMap<(String, String), i64>,
+    latest_by_domain_subj: HashMap<(String, String), i64>,
+    latest_by_bare_subj: HashMap<String, i64>,
+    sent_draft_reply_ids: HashSet<String>,
+}
+
+impl UserReplyIndex {
+    fn bump(map: &mut HashMap<String, i64>, key: String, ts: i64) {
+        if key.is_empty() {
+            return;
+        }
+        map.entry(key)
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+
+    fn bump_pair(map: &mut HashMap<(String, String), i64>, k1: String, k2: String, ts: i64) {
+        if k1.is_empty() || k2.is_empty() {
+            return;
+        }
+        map.entry((k1, k2))
+            .and_modify(|prev| *prev = (*prev).max(ts))
+            .or_insert(ts);
+    }
+
+    fn record_sent_email(
+        &mut self,
+        msg_id: &str,
+        thread_id: &str,
+        subject: &str,
+        recip_addrs: &[String],
+        sent_at: i64,
+    ) {
+        let tid_k = normalize_thread_key(thread_id);
+        Self::bump(&mut self.latest_by_thread, tid_k, sent_at);
+        if let Some(raw_id) = extract_email_msg_id(msg_id) {
+            Self::bump(&mut self.latest_by_thread, raw_id, sent_at);
+        }
+
+        let norm_subj = super::mail_triage::normalize_email_subject_core(subject);
+        if norm_subj.is_empty() {
+            return;
+        }
+        if recip_addrs.is_empty() {
+            if norm_subj.len() >= 8 {
+                Self::bump(&mut self.latest_by_bare_subj, norm_subj, sent_at);
+            }
+            return;
+        }
+        for addr in recip_addrs {
+            Self::bump_pair(
+                &mut self.latest_by_recip_subj,
+                addr.clone(),
+                norm_subj.clone(),
+                sent_at,
+            );
+            let dom = super::mail_triage::email_domain_of(addr);
+            if norm_subj.len() >= 8
+                && !dom.is_empty()
+                && !super::mail_triage::is_shared_webmail_domain(dom)
+            {
+                Self::bump_pair(
+                    &mut self.latest_by_domain_subj,
+                    dom.to_string(),
+                    norm_subj.clone(),
+                    sent_at,
+                );
+            }
+        }
+    }
+
+    fn record_sent_draft(
+        &mut self,
+        reply_to_message_id: Option<&str>,
+        subject: &str,
+        recip_addrs: &[String],
+        sent_at: i64,
+    ) {
+        if let Some(rid) = reply_to_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.sent_draft_reply_ids.insert(rid.to_ascii_lowercase());
+            if let Some(raw_id) = extract_email_msg_id(rid) {
+                self.sent_draft_reply_ids.insert(raw_id.clone());
+                Self::bump(&mut self.latest_by_thread, raw_id, sent_at);
+            } else {
+                Self::bump(&mut self.latest_by_thread, normalize_thread_key(rid), sent_at);
+            }
+        }
+        let norm_subj = super::mail_triage::normalize_email_subject_core(subject);
+        if norm_subj.is_empty() {
+            return;
+        }
+        for addr in recip_addrs {
+            Self::bump_pair(
+                &mut self.latest_by_recip_subj,
+                addr.clone(),
+                norm_subj.clone(),
+                sent_at,
+            );
+            let dom = super::mail_triage::email_domain_of(addr);
+            if norm_subj.len() >= 8
+                && !dom.is_empty()
+                && !super::mail_triage::is_shared_webmail_domain(dom)
+            {
+                Self::bump_pair(
+                    &mut self.latest_by_domain_subj,
+                    dom.to_string(),
+                    norm_subj.clone(),
+                    sent_at,
+                );
+            }
+        }
+    }
+
+    /// Returns `true` if the user has already sent a verified reply to this inbound email
+    /// (at or after `incoming_sent_at`, within `REPLY_CLOCK_SKEW_SECS` clock-skew tolerance).
+    fn has_user_replied(
+        &self,
+        msg_id: &str,
+        thread_id: &str,
+        sender_addr: &str,
+        sender_dom: &str,
+        norm_subj: &str,
+        incoming_sent_at: i64,
+    ) -> bool {
+        let threshold = incoming_sent_at.saturating_sub(REPLY_CLOCK_SKEW_SECS);
+        if self.sent_draft_reply_ids.contains(&msg_id.to_ascii_lowercase()) {
+            return true;
+        }
+        let tid_k = normalize_thread_key(thread_id);
+        if self
+            .latest_by_thread
+            .get(&tid_k)
+            .is_some_and(|&ts| ts >= threshold)
+        {
+            return true;
+        }
+        if let Some(raw_id) = extract_email_msg_id(msg_id) {
+            if self.sent_draft_reply_ids.contains(&raw_id)
+                || self
+                    .latest_by_thread
+                    .get(&raw_id)
+                    .is_some_and(|&ts| ts >= threshold)
+            {
+                return true;
+            }
+        }
+        if !norm_subj.is_empty() {
+            if !sender_addr.is_empty()
+                && self
+                    .latest_by_recip_subj
+                    .get(&(sender_addr.to_string(), norm_subj.to_string()))
+                    .is_some_and(|&ts| ts >= threshold)
+            {
+                return true;
+            }
+            if norm_subj.len() >= 8
+                && !sender_dom.is_empty()
+                && !super::mail_triage::is_shared_webmail_domain(sender_dom)
+                && self
+                    .latest_by_domain_subj
+                    .get(&(sender_dom.to_string(), norm_subj.to_string()))
+                    .is_some_and(|&ts| ts >= threshold)
+            {
+                return true;
+            }
+            if norm_subj.len() >= 8
+                && self
+                    .latest_by_bare_subj
+                    .get(norm_subj)
+                    .is_some_and(|&ts| ts >= threshold)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if the user participated in this conversation earlier (even if a newer inbound email
+    /// has since arrived and reopened the thread).
+    fn has_prior_user_participation(
+        &self,
+        thread_id: &str,
+        sender_addr: &str,
+        norm_subj: &str,
+    ) -> bool {
+        let tid_k = normalize_thread_key(thread_id);
+        if self.latest_by_thread.contains_key(&tid_k) {
+            return true;
+        }
+        !sender_addr.is_empty()
+            && !norm_subj.is_empty()
+            && self
+                .latest_by_recip_subj
+                .contains_key(&(sender_addr.to_string(), norm_subj.to_string()))
+    }
+}
+
 impl IndexDb {
     /// Unified cross-channel attention ranking (`Email + WhatsApp`), fusing behavioral
     /// reciprocity, Hawkes temporal bursts, speech-act reply obligation, contextual UCB
@@ -817,10 +1043,10 @@ impl IndexDb {
         let cutoff = now.saturating_sub((days as i64) * 86_400);
         let user_email_l = user_email.trim().to_ascii_lowercase();
 
-        // 1. Build cross-channel reciprocity graph (Email Sent + Drafts + Inbound).
+        // 1. Build cross-channel reciprocity graph + verified reply index (Email Sent + Drafts + Inbound).
         let mut replied_addrs: HashSet<String> = HashSet::new();
         let mut replied_domains: HashSet<String> = HashSet::new();
-        let mut bilateral_threads: HashSet<String> = HashSet::new();
+        let mut reply_index = UserReplyIndex::default();
         let mut inbound_addr_counts: HashMap<String, usize> = HashMap::new();
         let mut outbound_addr_counts: HashMap<String, usize> = HashMap::new();
         let mut inbound_dom_counts: HashMap<String, usize> = HashMap::new();
@@ -830,7 +1056,7 @@ impl IndexDb {
             let mut graph_stmt = self
                 .conn
                 .prepare(
-                    "SELECT thread_id, chat_or_folder, sender, recipients_json, sent_at
+                    "SELECT id, thread_id, chat_or_folder, sender, recipients_json, subject, sent_at
                      FROM messages WHERE connector = 'email'",
                 )
                 .map_err(|e| e.to_string())?;
@@ -841,12 +1067,15 @@ impl IndexDb {
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             for r in grows {
-                let (tid, folder, sender, recips_json, sent_at) = r.map_err(|e| e.to_string())?;
+                let (id, tid, folder, sender, recips_json, subject, sent_at) =
+                    r.map_err(|e| e.to_string())?;
                 if sent_at >= cutoff {
                     thread_timestamps.entry(tid.clone()).or_default().push(sent_at);
                 }
@@ -855,12 +1084,13 @@ impl IndexDb {
                 let is_user_msg = folder_l.contains("sent")
                     || (!user_email_l.is_empty() && s_id.email_addr == user_email_l);
                 if is_user_msg {
-                    bilateral_threads.insert(tid);
+                    let mut parsed_recips = Vec::new();
                     if let Ok(recips) = serde_json::from_str::<Vec<String>>(&recips_json) {
                         for rec in recips {
                             let rid = parse_identity(&rec);
                             if !rid.email_addr.is_empty() && rid.email_addr != user_email_l {
                                 let dom = super::mail_triage::email_domain_of(&rid.email_addr).to_string();
+                                parsed_recips.push(rid.email_addr.clone());
                                 replied_addrs.insert(rid.email_addr.clone());
                                 *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
                                 if !dom.is_empty()
@@ -871,6 +1101,7 @@ impl IndexDb {
                             }
                         }
                     }
+                    reply_index.record_sent_email(&id, &tid, &subject, &parsed_recips, sent_at);
                 } else if !s_id.email_addr.is_empty() {
                     let dom = super::mail_triage::email_domain_of(&s_id.email_addr).to_string();
                     *inbound_addr_counts.entry(s_id.email_addr).or_insert(0) += 1;
@@ -881,17 +1112,27 @@ impl IndexDb {
             }
         }
 
-        if let Ok(mut dstmt) = self
-            .conn
-            .prepare("SELECT to_json FROM drafts WHERE connector = 'email'")
-        {
-            if let Ok(drows) = dstmt.query_map([], |r| r.get::<_, String>(0)) {
-                for raw in drows.flatten() {
-                    if let Ok(tos) = serde_json::from_str::<Vec<String>>(&raw) {
+        if let Ok(mut dstmt) = self.conn.prepare(
+            "SELECT to_json, subject, status, reply_to_message_id, created_at
+             FROM drafts WHERE connector = 'email'",
+        ) {
+            if let Ok(drows) = dstmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (raw_to, subject, status, reply_to_id, created_at) in drows.flatten() {
+                    let mut draft_recips = Vec::new();
+                    if let Ok(tos) = serde_json::from_str::<Vec<String>>(&raw_to) {
                         for to in tos {
                             let rid = parse_identity(&to);
                             if !rid.email_addr.is_empty() {
                                 let dom = super::mail_triage::email_domain_of(&rid.email_addr).to_string();
+                                draft_recips.push(rid.email_addr.clone());
                                 replied_addrs.insert(rid.email_addr.clone());
                                 *outbound_addr_counts.entry(rid.email_addr).or_insert(0) += 1;
                                 if !dom.is_empty()
@@ -902,6 +1143,15 @@ impl IndexDb {
                             }
                         }
                     }
+                    if status.eq_ignore_ascii_case("sent") {
+                        let ts = if created_at > 0 { created_at } else { now };
+                        reply_index.record_sent_draft(
+                            reply_to_id.as_deref(),
+                            &subject,
+                            &draft_recips,
+                            ts,
+                        );
+                    }
                 }
             }
         }
@@ -910,11 +1160,12 @@ impl IndexDb {
         let cross_contacts =
             load_cross_channel_contact_map(&self.conn, &replied_addrs, &affinities);
 
-        // 2. Gather Email attention candidates.
+        // 2. Gather Email attention candidates, strictly excluding any thread/email the user has
+        //    already replied to across Sent folders, split Message-ID threads, or sent drafts.
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category
+                "SELECT id, thread_id, chat_or_folder, sender, subject, sent_at, body_text, mail_category
                  FROM messages
                  WHERE connector = 'email' AND sent_at >= ?1
                  ORDER BY sent_at DESC, rowid DESC
@@ -928,17 +1179,19 @@ impl IndexDb {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
 
         let mut seen_threads = HashSet::new();
+        let mut seen_sender_subjects: HashSet<(String, String)> = HashSet::new();
         let mut all_candidates: Vec<MmrCandidate<MailAwaitReplyItem>> = Vec::new();
         for row in rows {
-            let (thread_id, folder, sender, subject, sent_at, body, cat) =
+            let (msg_id, thread_id, folder, sender, subject, sent_at, body, cat) =
                 row.map_err(|e| e.to_string())?;
             if !seen_threads.insert(thread_id.clone()) {
                 continue;
@@ -959,6 +1212,23 @@ impl IndexDb {
             }
 
             let dom = super::mail_triage::email_domain_of(&sender_id.email_addr);
+            let norm_subj = super::mail_triage::normalize_email_subject_core(&subject);
+            if !norm_subj.is_empty()
+                && !sender_id.email_addr.is_empty()
+                && !seen_sender_subjects.insert((sender_id.email_addr.clone(), norm_subj.clone()))
+            {
+                continue;
+            }
+            if reply_index.has_user_replied(
+                &msg_id,
+                &thread_id,
+                &sender_id.email_addr,
+                dom,
+                &norm_subj,
+                sent_at,
+            ) {
+                continue;
+            }
             let (addr_aff, addr_forced) = affinities
                 .get(&format!("addr:{}", sender_id.email_addr))
                 .cloned()
@@ -998,7 +1268,8 @@ impl IndexDb {
             let inbound_dom = inbound_dom_counts.get(dom).copied().unwrap_or(1);
             let replied_addr = outbound_addr > 0 || replied_addrs.contains(&sender_id.email_addr);
             let replied_dom = !dom.is_empty() && replied_domains.contains(dom);
-            let is_bilateral = bilateral_threads.contains(&thread_id);
+            let is_bilateral =
+                reply_index.has_prior_user_participation(&thread_id, &sender_id.email_addr, &norm_subj);
 
             let subj_l = subject.trim().to_ascii_lowercase();
             let is_re_thread = subj_l.starts_with("re:")
@@ -1512,5 +1783,181 @@ mod tests {
             "expected archived clinic [Image] in wa_highlights: {:?}",
             digest.wa_highlights
         );
+    }
+
+    #[test]
+    fn verifies_email_replies_across_split_threads_subject_prefixes_clock_skew_and_sent_drafts() {
+        use crate::db::{DraftInput, MessageInput};
+        use crate::policy::Sensitivity;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut db = IndexDb::open_with_key(&tmp.path().join("idx.db"), None).expect("open db");
+        let now = unix_secs();
+
+        db.upsert_messages_batch(&[
+            // 1. Legacy `subj:icf` incoming message whose RFC Message-ID is referenced by Sent `thread_id`.
+            MessageInput {
+                id: "email:primary:OSNPR04MB9449@outlook.com".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:icf".into(),
+                sender: "Kiran <kiran@clinic.org>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "icf".into(),
+                sent_at: now - 7200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Please share the infusion confirmation form urgently.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:primary:REPLY-ICF@icloud.com".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent Messages".into(),
+                thread_id: "OSNPR04MB9449@outlook.com".into(),
+                sender: "Me <me@acme.org>".into(),
+                recipients: vec!["kiran@clinic.org".into()],
+                subject: "Re: icf".into(),
+                sent_at: now - 3600,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Attached the filled form.".into(),
+                attachments: vec!["scan.pdf".into()],
+                archived: false,
+            },
+            // 2. Ticketing subject with `RE : [Ticket No:380] Re:` replied to (with slight clock skew),
+            //    so the answered message is excluded.
+            MessageInput {
+                id: "email:primary:TICKET-OLD@outlook.com".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "subj:re : [ticket no:380] re: order details".into(),
+                sender: "Kiran <kiran@clinic.org>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "RE : [Ticket No:380] Re: Order Details".into(),
+                sent_at: now - 5400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Can you confirm the order details today?".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:primary:TICKET-REPLY@icloud.com".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent Messages".into(),
+                thread_id: "DIFFERENT-THREAD-ID@icloud.com".into(),
+                sender: "Me <me@acme.org>".into(),
+                recipients: vec!["kiran@clinic.org".into()],
+                subject: "Re: [Ticket No:380] Order Details".into(),
+                // 30s clock skew earlier than inbound Date header — still counts as replied!
+                sent_at: now - 5430,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Confirmed!".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            // 3. Thread that WAS replied to earlier, then received a BRAND-NEW follow-up hours later
+            //    -> MUST re-open and appear in awaiting_reply!
+            MessageInput {
+                id: "email:primary:REOPEN-1@partner.org".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-reopen".into(),
+                sender: "Priya <priya@partner.org>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Q4 Budget Review".into(),
+                sent_at: now - 10_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Sending the draft budget.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:primary:REOPEN-MY-REPLY@icloud.com".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent Messages".into(),
+                thread_id: "t-reopen".into(),
+                sender: "Me <me@acme.org>".into(),
+                recipients: vec!["priya@partner.org".into()],
+                subject: "Re: Q4 Budget Review".into(),
+                sent_at: now - 8000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Looks good, one question on Q4 travel.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "email:primary:REOPEN-2@partner.org".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-reopen".into(),
+                sender: "Priya <priya@partner.org>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Re: Q4 Budget Review".into(),
+                sent_at: now - 1200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Could you approve the updated travel line by EOD?".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            // 4. Inbound email answered via a sent omafind draft before IMAP Sent sync arrives.
+            MessageInput {
+                id: "email:primary:DRAFT-ANSWERED@partner.org".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t-draft-answered".into(),
+                sender: "Sam <sam@partner.org>".into(),
+                recipients: vec!["me@acme.org".into()],
+                subject: "Contract Signature Needed".into(),
+                sent_at: now - 2400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "Please confirm once signed.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .expect("upsert");
+
+        let draft = db
+            .create_draft(
+                &DraftInput {
+                    connector: "email".into(),
+                    to: vec!["sam@partner.org".into()],
+                    cc: vec![],
+                    subject: "Re: Contract Signature Needed".into(),
+                    body: "Signed and attached.".into(),
+                    attachments: vec![],
+                    reply_to_message_id: Some("email:primary:DRAFT-ANSWERED@partner.org".into()),
+                },
+                3600,
+            )
+            .expect("create draft");
+        db.mark_draft_sent(&draft.draft_id, "smtp-id-1")
+            .expect("mark sent");
+
+        let await_items = db
+            .mail_awaiting_reply("me@acme.org", 14, 10)
+            .expect("awaiting_reply");
+        let digest = db.mail_digest("me@acme.org", 14, 10).expect("digest");
+
+        for (label, list) in [("await_reply", &await_items), ("digest", &digest.awaiting_reply)] {
+            assert!(
+                !list.iter().any(|x| x.thread_id == "subj:icf"),
+                "{label}: split-thread replied 'icf' must be excluded: {list:?}"
+            );
+            assert!(
+                !list
+                    .iter()
+                    .any(|x| x.thread_id == "subj:re : [ticket no:380] re: order details"),
+                "{label}: RE :-prefixed replied ticket must be excluded: {list:?}"
+            );
+            assert!(
+                !list.iter().any(|x| x.thread_id == "t-draft-answered"),
+                "{label}: email answered via sent omafind draft must be excluded: {list:?}"
+            );
+            assert!(
+                list.iter().any(|x| x.thread_id == "t-reopen"),
+                "{label}: reopened thread with newer inbound follow-up must surface: {list:?}"
+            );
+        }
     }
 }

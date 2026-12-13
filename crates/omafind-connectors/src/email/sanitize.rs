@@ -221,21 +221,12 @@ pub(crate) fn normalize_whitespace(text: &str) -> String {
 }
 
 pub(crate) fn normalize_subject_for_thread(subject: &str) -> String {
-    let mut s = subject.trim();
-    loop {
-        let lower = s.to_ascii_lowercase();
-        if let Some(pos) = lower
-            .strip_prefix("re:")
-            .or_else(|| lower.strip_prefix("fwd:"))
-            .or_else(|| lower.strip_prefix("fw:"))
-        {
-            let offset = lower.len() - pos.len();
-            s = s[offset..].trim_start();
-        } else {
-            break;
-        }
+    let core = omafind_core::db::normalize_email_subject_core(subject);
+    if core.is_empty() {
+        subject.trim().to_ascii_lowercase()
+    } else {
+        core
     }
-    s.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -265,6 +256,10 @@ mod tests {
         assert_eq!(
             normalize_subject_for_thread("Re: Fwd: Re: Q4 Pricing Proposal"),
             "q4 pricing proposal"
+        );
+        assert_eq!(
+            normalize_subject_for_thread("RE : [Ticket No:380] Re: SPS1861314 Keytruda InJ PAP Order Details"),
+            "[ticket no:380] sps1861314 keytruda inj pap order details"
         );
     }
 }

@@ -26,8 +26,9 @@ pub use documents::DocumentUpsert;
 pub use drafts::DRAFT_TTL_SECS;
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
 pub use mail_triage::{
-    classify_email_message, normalize_affinity_key, MailAffinityRecord, MailAwaitReplyItem,
-    MailCategory, MailDigest, MailPruneResult, MailSenderStat, MailTriageStats,
+    classify_email_message, normalize_affinity_key, normalize_email_subject_core,
+    MailAffinityRecord, MailAwaitReplyItem, MailCategory, MailDigest, MailPruneResult,
+    MailSenderStat, MailTriageStats,
 };
 pub use messages::MessageFilter;
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};

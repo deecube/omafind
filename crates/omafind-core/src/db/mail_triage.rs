@@ -640,6 +640,65 @@ pub(crate) fn extract_interest_topics(text: &str) -> Vec<String> {
     out
 }
 
+/// Normalizes an email subject down to its core conversation topic for reliable thread/reply
+/// verification across clients and ticketing systems.
+///
+/// Strips repeated leading `Re:`, `RE :`, `Fwd:`, `FW :`, `Aw:`, `Sv:` prefixes (including
+/// spaces before `:`) as well as nested reply prefixes immediately following a leading bracketed
+/// ticket/list tag (e.g. `"RE : [Ticket No:380] Re: Order Details"` -> `"[ticket no:380] order details"`).
+pub fn normalize_email_subject_core(subject: &str) -> String {
+    fn strip_reply_prefixes(mut s: &str) -> &str {
+        loop {
+            let trimmed = s.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            let mut stripped = None;
+            for pfx in ["re", "fwd", "fw", "aw", "sv", "antw", "rv"] {
+                if let Some(rest) = lower.strip_prefix(pfx) {
+                    let ws_len = rest.len() - rest.trim_start().len();
+                    if rest[ws_len..].starts_with(':') {
+                        let cut = pfx.len() + ws_len + 1;
+                        stripped = Some(trimmed[cut..].trim_start());
+                        break;
+                    }
+                }
+            }
+            if let Some(next) = stripped {
+                s = next;
+            } else {
+                return trimmed;
+            }
+        }
+    }
+
+    let first = strip_reply_prefixes(subject.trim());
+    let cleaned = if first.starts_with('[') {
+        if let Some(close) = first.find(']') {
+            let tag = &first[..=close];
+            let tail = strip_reply_prefixes(&first[close + 1..]);
+            if tail.is_empty() {
+                tag.to_string()
+            } else {
+                format!("{tag} {tail}")
+            }
+        } else {
+            first.to_string()
+        }
+    } else {
+        first.to_string()
+    };
+
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed.is_empty() || collapsed == "(no subject)" || collapsed == "no subject" {
+        String::new()
+    } else {
+        collapsed
+    }
+}
+
 pub(crate) fn email_domain_of(addr: &str) -> &str {
     addr.rsplit_once('@').map(|(_, d)| d).unwrap_or("")
 }

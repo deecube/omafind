@@ -52,7 +52,10 @@ pub async fn run_email_idle_listener(
         _ = &mut shutdown_rx => return,
     }
 
-    let idle_keepalive = Duration::from_secs(15 * 60);
+    // Keep IDLE responsive to INBOX push while also re-syncing `Sent Messages` on the user's
+    // configured interval (2–5 min) so replies sent from external mail clients clear awaiting-reply
+    // promptly without waiting 15 minutes.
+    let idle_keepalive = Duration::from_secs(cfg.sync_interval_secs.clamp(120, 300));
     let fallback_secs = cfg.sync_interval_secs.max(60);
     let mut backoff_secs = 5u64;
     let mut logged_idle_active = false;
