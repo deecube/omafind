@@ -68,8 +68,17 @@ enum Commands {
         #[arg(long)]
         non_interactive: bool,
     },
-    /// Run a live search latency, contact-graph, and precision benchmark against omafind-d
+    /// Run a retrieval quality (Recall@K / MRR / leaks) and latency benchmark
     Eval {
+        /// Run the deterministic offline synthetic SQLCipher + semantic vector eval suite
+        #[arg(long)]
+        offline: bool,
+        /// Evaluate a labeled JSON dataset (`Vec<EvalCase>`) against live omafind-d
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Output machine-readable JSON eval report
+        #[arg(long)]
+        json: bool,
         /// Optional custom queries to benchmark (defaults to built-in contact/group/doc smoke checks)
         queries: Vec<String>,
     },
@@ -710,9 +719,112 @@ async fn launch_tui_session(opts: LaunchOptions) -> Result<(), String> {
     }
 }
 
-async fn cmd_eval(custom_queries: Vec<String>) -> Result<(), String> {
+fn print_eval_report(
+    report: &omafind_core::eval::EvalReport,
+    thresholds: &omafind_core::eval::EvalThresholds,
+    as_json: bool,
+) -> Result<(), String> {
     use crate::output::{bold, dim, green, yellow};
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "{} {}",
+            bold("omafind Retrieval Eval"),
+            dim(&format!("({})", report.corpus_label))
+        );
+        for c in &report.cases {
+            let ok = c.recall_at_5 >= 1.0 && c.leak_count == 0;
+            let mark = if ok { green("✓") } else { yellow("✗") };
+            let rank = c
+                .matched_rank
+                .map(|r| format!("#{r}"))
+                .unwrap_or_else(|| "—".into());
+            println!(
+                "  {mark} {:>5.1}ms  R@5={:.2}  MRR={:.2}  rank={:<3} leaks={}  {}",
+                c.latency_ms, c.recall_at_5, c.mrr_at_10, rank, c.leak_count, c.name
+            );
+        }
+        println!(
+            "\n{}",
+            dim(&format!(
+                "Summary: {} cases · R@1={:.2} · R@5={:.2} · R@10={:.2} · MRR@10={:.2} · leaks={} · p50={:.1}ms · p95={:.1}ms · p99={:.1}ms",
+                report.case_count,
+                report.mean_recall_at_1,
+                report.mean_recall_at_5,
+                report.mean_recall_at_10,
+                report.mean_mrr_at_10,
+                report.total_leaks,
+                report.p50_ms,
+                report.p95_ms,
+                report.p99_ms
+            ))
+        );
+    }
+    report
+        .check_thresholds(thresholds)
+        .map_err(|errs| format!("Eval thresholds failed: {}", errs.join("; ")))
+}
+
+async fn cmd_eval(
+    offline: bool,
+    dataset: Option<String>,
+    as_json: bool,
+    custom_queries: Vec<String>,
+) -> Result<(), String> {
+    use crate::output::{bold, dim, green, yellow};
+    use omafind_core::eval::{
+        run_offline_eval_suite, score_eval_case, EvalCase, EvalReport, EvalThresholds,
+    };
     use std::time::Instant;
+
+    if offline {
+        let report = run_offline_eval_suite()?;
+        return print_eval_report(&report, &EvalThresholds::default(), as_json);
+    }
+
+    if let Some(ds_path) = dataset {
+        let raw = std::fs::read_to_string(&ds_path)
+            .map_err(|e| format!("Failed reading eval dataset `{ds_path}`: {e}"))?;
+        let cases: Vec<EvalCase> = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid eval dataset JSON `{ds_path}`: {e}"))?;
+        let mut results = Vec::with_capacity(cases.len());
+        for case in &cases {
+            let t0 = Instant::now();
+            let resp = send_ipc_request(&DaemonRequest::UnifiedQuery {
+                query: case.query.clone(),
+                limit: case.k.max(10),
+            })
+            .await?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut returned = Vec::new();
+            match resp {
+                DaemonResponse::UnifiedResults(u) => {
+                    if case.scope == "docs" || case.scope == "all" {
+                        returned.extend(u.docs.into_iter().map(|d| d.path));
+                    }
+                    if case.scope == "messages" || case.scope == "all" {
+                        returned.extend(u.messages.into_iter().map(|m| m.id));
+                    }
+                }
+                DaemonResponse::Error { message } => {
+                    return Err(format!("Daemon error on `{}`: {message}", case.name));
+                }
+                _ => {}
+            }
+            results.push(score_eval_case(case, returned, ms));
+        }
+        let report = EvalReport::from_cases(ds_path, results);
+        let thresholds = EvalThresholds {
+            max_p95_ms: 500.0,
+            ..EvalThresholds::default()
+        };
+        return print_eval_report(&report, &thresholds, as_json);
+    }
 
     let mut queries = custom_queries;
     if queries.is_empty() {
@@ -725,14 +837,21 @@ async fn cmd_eval(custom_queries: Vec<String>) -> Result<(), String> {
         .await
         {
             for c in contacts.into_iter().take(2) {
-                queries.push(format!("can you find the latest message from {}?", c.display_name));
+                queries.push(format!(
+                    "can you find the latest message from {}?",
+                    c.display_name
+                ));
             }
         }
         queries.push("who was the first president of united states?".into());
     }
 
-    println!("{}", bold("omafind Live Retrieval & Latency Eval"));
+    if !as_json {
+        println!("{}", bold("omafind Live Retrieval & Latency Eval"));
+    }
     let mut latencies_ms: Vec<u128> = Vec::new();
+    let mut json_rows = Vec::new();
+    let mut errors = 0usize;
     for q in &queries {
         let t0 = Instant::now();
         let resp = send_ipc_request(&DaemonRequest::UnifiedQuery {
@@ -757,39 +876,74 @@ async fn cmd_eval(custom_queries: Vec<String>) -> Result<(), String> {
                     })
                     .or_else(|| u.docs.first().map(|d| format!("[doc] {}", d.title)))
                     .unwrap_or_else(|| "—".into());
-                let top_short: String = top.chars().take(54).collect();
-                println!(
-                    "  {} {:>4}ms  {:>2}m/{:>2}d  {:<13}  {}  {}",
-                    green("✓"),
-                    ms,
-                    u.messages.len(),
-                    u.docs.len(),
-                    dim(&u.max_sensitivity),
-                    q,
-                    dim(&format!("→ {top_short}"))
-                );
+                if as_json {
+                    json_rows.push(json!({
+                        "query": q,
+                        "latency_ms": ms,
+                        "messages": u.messages.len(),
+                        "docs": u.docs.len(),
+                        "max_sensitivity": u.max_sensitivity,
+                        "top": top,
+                    }));
+                } else {
+                    let top_short: String = top.chars().take(54).collect();
+                    println!(
+                        "  {} {:>4}ms  {:>2}m/{:>2}d  {:<13}  {}  {}",
+                        green("✓"),
+                        ms,
+                        u.messages.len(),
+                        u.docs.len(),
+                        dim(&u.max_sensitivity),
+                        q,
+                        dim(&format!("→ {top_short}"))
+                    );
+                }
             }
             DaemonResponse::Error { message } => {
-                println!("  {} {:>4}ms  ERROR: {message}  ({q})", yellow("✗"), ms);
+                errors += 1;
+                if as_json {
+                    json_rows.push(json!({ "query": q, "latency_ms": ms, "error": message }));
+                } else {
+                    println!("  {} {:>4}ms  ERROR: {message}  ({q})", yellow("✗"), ms);
+                }
             }
             _ => {}
         }
     }
     latencies_ms.sort_unstable();
-    if !latencies_ms.is_empty() {
-        let p50 = latencies_ms[latencies_ms.len() / 2];
-        let p95 = latencies_ms[(latencies_ms.len() * 95 / 100).min(latencies_ms.len() - 1)];
+    let p50 = latencies_ms.get(latencies_ms.len() / 2).copied().unwrap_or(0);
+    let p95 = if latencies_ms.is_empty() {
+        0
+    } else {
+        latencies_ms[(latencies_ms.len() * 95 / 100).min(latencies_ms.len() - 1)]
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "queries": json_rows,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "errors": errors,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else if !latencies_ms.is_empty() {
         println!(
             "\n{}",
             dim(&format!(
-                "Summary: {} queries · p50={}ms · p95={}ms",
+                "Summary: {} queries · p50={}ms · p95={}ms (tip: run `omafind eval --offline` for Recall@K/MRR CI gate)",
                 latencies_ms.len(),
                 p50,
                 p95
             ))
         );
     }
-    Ok(())
+    if errors > 0 {
+        Err(format!("{errors} eval query error(s)"))
+    } else {
+        Ok(())
+    }
 }
 
 fn load_and_consume_screen_snapshot() -> (Option<String>, Option<String>) {
@@ -951,7 +1105,12 @@ async fn dispatch_async_command(command: Option<Commands>) -> Result<(), String>
         None => launch_tui_session(LaunchOptions::default()).await,
         Some(Commands::Status { json }) => cmd_status(json).await,
         Some(Commands::Doctor) => cmd_doctor().await,
-        Some(Commands::Eval { queries }) => cmd_eval(queries).await,
+        Some(Commands::Eval {
+            offline,
+            dataset,
+            json,
+            queries,
+        }) => cmd_eval(offline, dataset, json, queries).await,
         Some(Commands::Reindex { messages, json }) => cmd_reindex(messages, json).await,
         Some(Commands::Sync { json }) => cmd_sync(json).await,
         Some(Commands::Search {

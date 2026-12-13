@@ -1,0 +1,32 @@
+
+   omafind  ·   All   Apps   Docs   Images   Mail   WA   Drafts                                         local  ·  web
+   ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   ▎  ❯ Filter docs, mail, WhatsApp & drafts…
+
+   MAIL · 1 total · All Accounts          1 / 1      EMAIL · Q4 Architecture Review  ·  1 message
+  All Core Reply Rcpt Updates News Promo         │
+                                                 │     Q4 Architecture Review  [CORE]
+   ▎                                             │     To me@example.org  ·  direct
+   ▎ CORE Q4 Architecture Review        Dec 10   │     ──────────────────────────────────────────────────────────────
+   ▎      Alice Chen · Can you confirm the       │
+   ▎      timeline before Thursday?              │   ▎ Alice Chen  <alice@example.org>  ·  Dec 10 · --:--
+   ▎                                             │
+                                                 │     Hi,
+                                                 │
+                                                 │     Can you confirm the timeline before Thursday?
+                                                 │
+                                                 │     Thanks,
+                                                 │     Alice
+                                                 │
+                                                 │     ◻ spec.pdf
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+                                                 │
+
+
+   Enter open   ↑↓ nav   Tab scope   ←→/Ctrl+B tab   Alt+A acct   Alt+C move   Alt+Q quotes   Esc back    Alt+H hints
+

@@ -1,0 +1,32 @@
+
+   omafind                                                                                   local qwen3.5:2b  ·  web
+   ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+   INDEX
+   5,959 docs   ·   41,731 mail (4,363 core)   ·   1,466 WhatsApp
+   /home/user/Work/omafind
+
+
+   ATTENTION
+   REPLY  1 awaiting reply · Alice Chen (1d) — Q4 Architecture Review [direct question]
+
+
+   JUMP
+   /apps        Launch desktop & web apps            /mail        Mail & reply queue
+   /digest      Cross-channel digest                 /protocols   Composable TOML recipes
+   /screen      Capture active window                /audit       WhatsApp Command Centre
+   /drafts      Review & send drafts                 /agy         Antigravity handoff
+
+
+
+
+
+
+
+   ▎
+   ▎  ❯ Search files, emails & WhatsApp — or ask anything…
+   ▎
+
+   Enter ask   / commands   Ctrl+F browse   Ctrl+O health   Esc quit                                      Alt+H hints
+

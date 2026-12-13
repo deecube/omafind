@@ -1,0 +1,30 @@
+
+   omafind                                                               local qwen3.5:2b  ·  web
+   ──────────────────────────────────────────────────────────────────────────────────────────────
+
+            ┌──────────────────────────────────────────────────────────────────────────┐
+   INDEX    │                                                                          │
+   5,959 doc│  omafind  ·  Observability & Health                                      │
+   /home/use│  ──────────────────────────────────────────────────────────────────────  │
+            │                                                                          │
+            │  Daemon       running (pid 0)                                            │
+   ATTENTION│  Index        5,959 docs · 51,966 chunks · 0 drafts                      │
+   REPLY  1 │  Vectors      ░░░░░░░░░░  9% (4,935/51,966)                              │
+            │  Messages     43,197 total (41,731 mail: 4,363 core · 27,026 promo · …   │
+            │  Storage      44 artifacts · 535,452 KiB SQLCipher                       │
+   JUMP     │  Ollama       online · chat qwen3.5:2b (ready) · embed nomic-embed-te…   │
+   /apps    │  Cloud AI     local only                                                 │
+   /digest  │  Tavily Web   enabled                                                    │
+   /screen  │  Connectors   email: off · whatsapp: off                                 │
+   /drafts  │  Roots        /home/user/Work/omafind                                    │
+            │                                                                          │
+            │                                                                          │
+            │                                                                          │
+            │                                                                          │
+            │                                                                          │
+   ▎        │                                                                          │
+   ▎  ❯ Sear└──────────────────────────────────────────────────────────────────────────┘
+   ▎
+
+   Enter ask   / commands   Ctrl+F browse   Ctrl+O health   Esc quit                  Alt+H hints
+

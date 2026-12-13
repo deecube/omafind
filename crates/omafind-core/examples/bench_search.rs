@@ -7,6 +7,7 @@
 //! Opens `index.db` read-only with the same keyring-backed SQLCipher key the daemon uses, embeds the
 //! probe queries once via Ollama, then reports min / p50 / max per stage over several iterations.
 
+use omafind_core::config::load_or_init_config;
 use omafind_core::db::{IndexDb, MessageFilter};
 use omafind_core::ollama::OllamaClient;
 use omafind_core::paths::db_path;
@@ -87,13 +88,26 @@ fn main() -> Result<(), String> {
         });
     }
 
-    println!("\n# triage");
+    let owner_email = std::env::var("BENCH_EMAIL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            load_or_init_config()
+                .ok()
+                .map(|c| c.connectors.email.email_address)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| "user@example.com".to_string());
+
+    println!("\n# triage ({owner_email})");
     time("mail_digest(7d)", || {
-        db.mail_digest("debdeepdey@icloud.com", 7, 6).map(|d| d.awaiting_reply.len())
+        db.mail_digest(&owner_email, 7, 6)
+            .map(|d| d.awaiting_reply.len())
     });
     time("mail_triage_stats", || db.mail_triage_stats().map(|s| s.total_emails));
     time("  unified_awaiting_reply", || {
-        db.unified_awaiting_reply("debdeepdey@icloud.com", 7, 6).map(|v| v.len())
+        db.unified_awaiting_reply(&owner_email, 7, 6)
+            .map(|v| v.len())
     });
     time("  mail_receipts", || db.mail_receipts(Some(7), 6).map(|v| v.len()));
     time("  search_emails_by_category(personal)", || {

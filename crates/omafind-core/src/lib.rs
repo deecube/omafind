@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod dialogue;
 pub mod email_html;
+pub mod eval;
 pub mod extract;
 pub mod ipc;
 pub mod ollama;
