@@ -473,6 +473,7 @@ pub(crate) fn parse_raw_email_with_flags(
 /// Synthesizes a minimal RFC 5322 multipart message from raw IMAP `BODY.PEEK[HEADER]` plus
 /// selectively fetched `text/plain` / `text/html` MIME sections (decoded cleanly by `mail-parser`),
 /// avoiding downloading 25 MB binary attachments over IMAP.
+#[cfg(test)]
 pub(crate) fn synthesize_partial_mime_email(
     raw_headers: &[u8],
     plain_part: Option<(&[u8], &str, &str)>, // (bytes, transfer_encoding, charset)

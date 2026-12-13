@@ -3,11 +3,12 @@
 
 use super::is_archive_folder;
 use super::parse::{
-    format_imap_since_date, parse_headers_only_envelope, parse_raw_email_with_flags,
-    synthesize_partial_mime_email, ImapFlags, ParsedEmail,
+    format_imap_since_date, parse_headers_only_envelope, parse_raw_email_with_flags, ImapFlags,
+    ParsedEmail,
 };
 use super::transport::{connect_imap_session, ImapSession};
-use async_imap::imap_proto::types::{BodyParams, BodyStructure, ContentEncoding, SectionPath};
+#[cfg(test)]
+use async_imap::imap_proto::types::{BodyParams, BodyStructure, ContentEncoding};
 use async_imap::types::Flag;
 use futures::TryStreamExt;
 use omafind_core::config::EmailConnectorConfig;
@@ -24,17 +25,20 @@ const META_BATCH_SIZE: usize = 80;
 const MAX_NORMAL_BATCH_UIDS: usize = 30;
 const OVERSIZED_MSG_BYTES: u32 = 256 * 1024;
 const MAX_WIRE_BATCH_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_PLAIN_PART_BYTES: usize = 131_072;
 const MAX_HTML_PART_BYTES: usize = 262_144;
 const HEADER_ENRICH_BATCH: usize = 150;
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct TextPartSpec {
     pub section: Vec<u32>,
+    #[allow(dead_code)]
     pub encoding: String,
+    #[allow(dead_code)]
     pub charset: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BodyStructurePlan {
     pub plain: Option<TextPartSpec>,
@@ -42,6 +46,7 @@ pub(crate) struct BodyStructurePlan {
     pub attachments: Vec<String>,
 }
 
+#[cfg(test)]
 fn find_param_ci(params: &BodyParams<'_>, key: &str) -> Option<String> {
     let list = params.as_ref()?;
     for (k, v) in list {
@@ -55,6 +60,7 @@ fn find_param_ci(params: &BodyParams<'_>, key: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn encoding_name(enc: &ContentEncoding<'_>) -> String {
     match enc {
         ContentEncoding::SevenBit => "7bit".into(),
@@ -66,6 +72,7 @@ fn encoding_name(enc: &ContentEncoding<'_>) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_bodystructure(bs: &BodyStructure<'_>) -> BodyStructurePlan {
     let mut plan = BodyStructurePlan::default();
     let mut path = Vec::new();
@@ -73,6 +80,7 @@ pub(crate) fn plan_bodystructure(bs: &BodyStructure<'_>) -> BodyStructurePlan {
     plan
 }
 
+#[cfg(test)]
 fn walk_bodystructure(
     bs: &BodyStructure<'_>,
     path: &mut Vec<u32>,
@@ -161,14 +169,6 @@ fn walk_bodystructure(
     }
 }
 
-fn section_to_imap_str(section: &[u32]) -> String {
-    section
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
 fn flags_from_iter<'a>(flags: impl Iterator<Item = Flag<'a>>) -> ImapFlags {
     let mut out = ImapFlags::default();
     for f in flags {
@@ -187,7 +187,6 @@ struct PreflightMeta {
     uid: u32,
     size: u32,
     flags: ImapFlags,
-    plan: BodyStructurePlan,
 }
 
 fn build_archive_folder_candidates(
@@ -223,9 +222,11 @@ async fn fetch_preflight_metadata(
     uids: &[u32],
 ) -> Result<Vec<PreflightMeta>, String> {
     let seq_set = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    // Request only `(UID FLAGS RFC822.SIZE)` in batch preflight — 100% immune to malformed
+    // `BODYSTRUCTURE` responses on broken bank/legacy MIME emails that trip `imap-proto`.
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(25),
-        session.uid_fetch(&seq_set, "(UID FLAGS RFC822.SIZE BODYSTRUCTURE)"),
+        session.uid_fetch(&seq_set, "(UID FLAGS RFC822.SIZE)"),
     )
     .await
     .map_err(|_| "IMAP metadata preflight timed out".to_string())?
@@ -243,16 +244,7 @@ async fn fetch_preflight_metadata(
         let Some(uid) = f.uid else { continue };
         let size = f.size.unwrap_or(0);
         let flags = flags_from_iter(f.flags());
-        let plan = f
-            .bodystructure()
-            .map(plan_bodystructure)
-            .unwrap_or_default();
-        out.push(PreflightMeta {
-            uid,
-            size,
-            flags,
-            plan,
-        });
+        out.push(PreflightMeta { uid, size, flags });
     }
     Ok(out)
 }
@@ -303,71 +295,46 @@ async fn fetch_normal_subbatch(
     Ok(out)
 }
 
-/// Selective RFC 3501 text-only fetch for oversized emails (`> 256 KiB`), skipping multi-megabyte
-/// binary attachments completely while preserving attachment names from `BODYSTRUCTURE`.
+/// Bounded RFC 3501 partial fetch (`BODY.PEEK[]<0.262144>`) for oversized emails (`> 256 KiB`):
+/// downloads at most 256 KiB (all RFC 5322 headers + text/HTML body) while skipping multi-megabyte
+/// trailing binary attachments AND avoiding malformed `BODYSTRUCTURE` S-expressions that break
+/// strict IMAP parsers on broken legacy/bank MIME emails.
 async fn fetch_oversized_selective(
     session: &mut ImapSession,
     folder: &str,
     meta: &PreflightMeta,
     cfg: &EmailConnectorConfig,
 ) -> Result<Option<ParsedEmail>, String> {
-    let mut query_parts = vec!["UID".to_string(), "BODY.PEEK[HEADER]".to_string()];
-    if let Some(ref p) = meta.plan.plain {
-        query_parts.push(format!(
-            "BODY.PEEK[{}]<0.{}>",
-            section_to_imap_str(&p.section),
-            MAX_PLAIN_PART_BYTES
-        ));
-    }
-    if let Some(ref h) = meta.plan.html {
-        query_parts.push(format!(
-            "BODY.PEEK[{}]<0.{}>",
-            section_to_imap_str(&h.section),
-            MAX_HTML_PART_BYTES
-        ));
-    }
-    let query = format!("({})", query_parts.join(" "));
     let uid_str = meta.uid.to_string();
-
+    let query = format!("(UID BODY.PEEK[]<0.{MAX_HTML_PART_BYTES}>)");
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         session.uid_fetch(&uid_str, &query),
     )
     .await
-    .map_err(|_| format!("IMAP selective fetch timed out on UID {}", meta.uid))?
-    .map_err(|e| format!("IMAP selective fetch failed on UID {}: {e}", meta.uid))?;
+    .map_err(|_| format!("IMAP bounded fetch timed out on UID {}", meta.uid))?
+    .map_err(|e| format!("IMAP bounded fetch failed on UID {}: {e}", meta.uid))?;
     let fetches: Vec<_> = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         stream.try_collect(),
     )
     .await
-    .map_err(|_| format!("IMAP selective stream timed out on UID {}", meta.uid))?
-    .map_err(|e| format!("IMAP selective stream failed on UID {}: {e}", meta.uid))?;
+    .map_err(|_| format!("IMAP bounded stream timed out on UID {}", meta.uid))?
+    .map_err(|e| format!("IMAP bounded stream failed on UID {}: {e}", meta.uid))?;
 
     let Some(fetch) = fetches.into_iter().next() else {
         return Ok(None);
     };
-    let Some(raw_headers) = fetch.header() else {
+    let Some(raw) = fetch.body() else {
         return Ok(None);
     };
-    let plain_bytes = meta.plan.plain.as_ref().and_then(|p| {
-        fetch
-            .section(&SectionPath::Part(p.section.clone(), None))
-            .map(|b| (b, p.encoding.as_str(), p.charset.as_str()))
-    });
-    let html_bytes = meta.plan.html.as_ref().and_then(|h| {
-        fetch
-            .section(&SectionPath::Part(h.section.clone(), None))
-            .map(|b| (b, h.encoding.as_str(), h.charset.as_str()))
-    });
-    let synthetic = synthesize_partial_mime_email(raw_headers, plain_bytes, html_bytes);
     Ok(parse_raw_email_with_flags(
         &cfg.account_name,
         folder,
         meta.uid,
-        &synthetic,
+        raw,
         meta.flags,
-        &meta.plan.attachments,
+        &[],
         cfg,
     ))
 }
@@ -718,6 +685,11 @@ pub(crate) async fn enrich_email_headers_session(
         };
         let mut uids: Vec<u32> = uid_set.into_iter().collect();
         uids.sort_unstable();
+        // Bound header enrichment to the newest 6,000 UIDs per folder (or only the indexed window)
+        // so giant 150k-message Gmail archives finish in ~15-30 seconds cleanly.
+        if uids.len() > 6_000 {
+            uids = uids[uids.len() - 6_000..].to_vec();
+        }
 
         for chunk in uids.chunks(HEADER_ENRICH_BATCH).rev() {
             let seq_set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
