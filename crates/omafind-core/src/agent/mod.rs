@@ -1246,6 +1246,7 @@ where
                 blueprint: plan.synthesis_blueprint.clone(),
                 synth_model: cfg.ollama.chat_model.clone(),
                 synth_status: PlanStepStatus::Pending,
+                synth_ms: None,
             }));
 
             let dag_out = execute_plan_dag(
@@ -1385,6 +1386,7 @@ where
                         let m_lbl = format!("planned · {short_src}");
                         on_event(AgentEvent::PlanSynthesisUpdated {
                             status: PlanStepStatus::Completed,
+                            elapsed_ms: Some(0),
                         });
                         on_event(AgentEvent::RouteSelected {
                             route_label: r_lbl.clone(),
@@ -1699,9 +1701,11 @@ where
     }
 
     // Standard grounded local synthesis (1 fast Ollama pass + schema-constrained drafts).
+    let synth_t0 = Instant::now();
     if ran_dag_plan {
         on_event(AgentEvent::PlanSynthesisUpdated {
             status: PlanStepStatus::Running,
+            elapsed_ms: None,
         });
     }
     on_event(AgentEvent::RouteSelected {
@@ -1800,6 +1804,7 @@ where
                 if ran_dag_plan {
                     on_event(AgentEvent::PlanSynthesisUpdated {
                         status: PlanStepStatus::Completed,
+                        elapsed_ms: Some(synth_t0.elapsed().as_millis() as u64),
                     });
                 }
                 on_event(AgentEvent::Token(answer.clone()));
@@ -1920,6 +1925,7 @@ where
                 if ran_dag_plan {
                     on_event(AgentEvent::PlanSynthesisUpdated {
                         status: PlanStepStatus::Completed,
+                        elapsed_ms: Some(synth_t0.elapsed().as_millis() as u64),
                     });
                 }
                 on_event(AgentEvent::Token(answer.clone()));
@@ -1958,7 +1964,7 @@ where
         user_prompt.push_str(&note);
     }
     if !dag_extra_evidence.is_empty() {
-        let joined = truncate_chars(&dag_extra_evidence.join("\n\n"), 1400);
+        let joined = truncate_chars(&dag_extra_evidence.join("\n\n"), 1000);
         user_prompt.push_str(&format!(
             "\n\nAdditional retrieved evidence from executed plan steps:\n{}",
             wrap_untrusted("plan_evidence", "local_dag", &joined)
@@ -1966,7 +1972,7 @@ where
     }
     if !active_blueprint.is_empty() {
         let mut bp = String::from(
-            "\n\nEXECUTION BLUEPRINT (follow each point concisely in clean natural prose/markdown; cite retrieved sources using their exact bracketed IDs like [M1], [D1], [W1] alongside sender/title, never invent missing facts, and do NOT echo leading bullet numbers like '- 1.'):\n",
+            "\n\nEXECUTION BLUEPRINT (follow each point concisely and directly in clean markdown without filler; cite ONLY bracketed IDs like [D1], [M1], [W1] that actually appear in the retrieved sections above, never invent missing facts or citation IDs, and do NOT echo leading bullet numbers like '- 1.'):\n",
         );
         for line in active_blueprint.iter().take(5) {
             bp.push_str("- ");
@@ -1991,6 +1997,7 @@ where
             if ran_dag_plan {
                 on_event(AgentEvent::PlanSynthesisUpdated {
                     status: PlanStepStatus::Completed,
+                    elapsed_ms: Some(synth_t0.elapsed().as_millis() as u64),
                 });
             }
             text
@@ -1999,6 +2006,7 @@ where
             if ran_dag_plan {
                 on_event(AgentEvent::PlanSynthesisUpdated {
                     status: PlanStepStatus::Failed,
+                    elapsed_ms: Some(synth_t0.elapsed().as_millis() as u64),
                 });
             }
             return Err(e);

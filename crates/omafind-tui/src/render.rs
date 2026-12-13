@@ -2272,6 +2272,14 @@ fn render_plan_progress_card(
                 Style::default().fg(t.fg_dim),
             ));
             srow.push(Span::styled(synth_label, Style::default().fg(t.fg)));
+            if let Some(ms) = plan.synth_ms.filter(|&m| m > 0) {
+                let dur = if ms >= 1000 {
+                    format!("  {:.1}s", ms as f64 / 1000.0)
+                } else {
+                    format!("  {ms}ms")
+                };
+                srow.push(Span::styled(dur, Style::default().fg(t.border_muted)));
+            }
         }
         PlanStepStatus::Skipped => {
             srow.push(Span::styled("–  ", Style::default().fg(t.border_muted)));
@@ -8498,6 +8506,7 @@ mod tests {
             ],
             synth_model: "qwen2.5:3b".into(),
             synth_status: PlanStepStatus::Pending,
+            synth_ms: None,
             fallback_note: None,
         };
 

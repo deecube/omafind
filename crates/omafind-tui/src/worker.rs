@@ -97,6 +97,7 @@ pub enum WorkerEvent {
     AiPlanSynthesisUpdated {
         gen: u64,
         status: PlanStepStatus,
+        elapsed_ms: Option<u64>,
     },
     AiStarted {
         gen: u64,
@@ -928,8 +929,12 @@ pub fn spawn_ai_turn(
                         elapsed_ms,
                     });
                 }
-                AgentEvent::PlanSynthesisUpdated { status } => {
-                    let _ = tx_ev.send(WorkerEvent::AiPlanSynthesisUpdated { gen, status });
+                AgentEvent::PlanSynthesisUpdated { status, elapsed_ms } => {
+                    let _ = tx_ev.send(WorkerEvent::AiPlanSynthesisUpdated {
+                        gen,
+                        status,
+                        elapsed_ms,
+                    });
                 }
                 AgentEvent::RouteSelected {
                     route_label,

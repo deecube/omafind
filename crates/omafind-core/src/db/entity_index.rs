@@ -63,15 +63,86 @@ pub struct EntityIndex {
 }
 
 /// Entity-linking-only generic nouns not stripped from FTS5 search (`query.rs`), so single words
-/// like `"contact"` or `"first"` still work in document search while never linking as person names.
+/// like `"contact"`, `"design"`, or `"agent"` still work in document search while never linking
+/// as standalone person/organization names.
 const ENTITY_ONLY_STOPWORDS: &[&str] = &[
     "old", "older", "previous", "earlier", "first", "group", "groups", "team", "teams", "pdf",
     "paper", "papers", "project", "projects", "desktop", "downloads", "home", "today", "yesterday",
     "week", "month", "year", "contact", "contacts", "phone", "number", "numbers", "address",
     "addresses", "website", "link", "links", "patient", "assistance", "eligibility", "official",
     "program", "status", "question", "answer", "work", "personal", "core", "architecture",
-    "architectural", "principles", "principle", "code", "app", "test",
+    "architectural", "principles", "principle", "code", "app", "test", "design", "designs",
+    "school", "academy", "studio", "loop", "agent", "agents", "agentic", "model", "models",
+    "system", "systems", "error", "errors", "recovery", "pattern", "patterns", "practice",
+    "practices", "standard", "compare", "check", "latest", "recent", "best", "guide", "guides",
+    "report", "reports", "review", "reviews", "update", "updates", "alert", "alerts", "order",
+    "orders", "daily", "weekly", "monthly", "digest", "edition", "newsletter", "newsletters",
+    "news", "media", "press", "blog", "journal", "magazine", "insights", "research", "product",
+    "products", "service", "services", "support", "help", "care", "sales", "marketing", "growth",
+    "community", "events", "event", "offers", "offer", "deals", "deal", "promo", "store", "shop",
+    "billing", "payment", "payments", "invoice", "invoices", "receipt", "receipts", "statement",
+    "statements", "account", "accounts", "finance", "legal", "privacy", "security", "careers",
+    "jobs", "editorial", "editors", "founders", "partner", "partners", "feedback", "hello",
+    "rust", "tokio", "python", "linux", "server", "client", "cloud", "local", "data", "file",
+    "files", "document", "documents", "plan", "task", "tasks", "build", "release", "issue",
+    "issues", "branch", "commit", "feature", "draft", "drafts", "reply", "inbox", "mail", "email",
+    "message", "messages", "thread", "chat", "chats", "note", "notes", "summary", "search",
+    "query",
 ];
+
+/// Generic email local-parts (`design@canva.com`, `editorial@foo.com`, `noreply@...`) that identify
+/// a role/department rather than an individual person and must never become standalone `exact_map`
+/// contact aliases.
+fn is_generic_email_local_part(lp: &str) -> bool {
+    let low = lp.trim().to_ascii_lowercase();
+    if low.len() < 4 || is_single_token_stop(&low) {
+        return true;
+    }
+    matches!(
+        low.as_str(),
+        "noreply"
+            | "no-reply"
+            | "donotreply"
+            | "do-not-reply"
+            | "no_reply"
+            | "mailer"
+            | "mailer-daemon"
+            | "postmaster"
+            | "webmaster"
+            | "bounce"
+            | "bounces"
+            | "info"
+            | "admin"
+            | "notifications"
+            | "notification"
+            | "notify"
+            | "customercare"
+            | "customerservice"
+            | "customer-service"
+            | "communications"
+            | "enquiries"
+            | "enquiry"
+            | "membership"
+            | "members"
+            | "subscriptions"
+            | "subscribe"
+            | "unsubscribe"
+            | "newsroom"
+            | "morning"
+            | "desk"
+            | "hi"
+            | "hey"
+            | "bookings"
+            | "booking"
+            | "tickets"
+            | "delivery"
+            | "shipping"
+            | "returns"
+            | "rewards"
+            | "travel"
+            | "concierge"
+    )
+}
 
 fn normalize_words(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric() && c != '@' && c != '.')
@@ -155,6 +226,7 @@ impl EntityIndex {
                 }
             };
 
+            let display_word_count = normalize_words(&c.display_name).len();
             add_phrase(&c.display_name);
             for h in &c.handles {
                 add_phrase(h);
@@ -162,7 +234,20 @@ impl EntityIndex {
             for e in &c.emails {
                 add_phrase(e);
                 if let Some((lp, _)) = e.split_once('@') {
-                    if lp.len() >= 4 && !matches!(lp, "noreply" | "no-reply" | "info" | "support" | "hello" | "admin" | "team" | "contact" | "billing" | "notifications" | "newsletter") {
+                    // Skip generic role/department local-parts (`design@canva.com`, `info@...`,
+                    // `editorial@...`). For multi-word org/brand senders (e.g. `Canva Design School`),
+                    // only register a single-word local-part if it carries personal handle markers
+                    // (`.`, `_`, digits) or matches the first word of the display name.
+                    let lp_low = lp.trim().to_ascii_lowercase();
+                    let has_handle_shape = lp_low.contains('.')
+                        || lp_low.contains('_')
+                        || lp_low.chars().any(|ch| ch.is_ascii_digit());
+                    let matches_first_name = normalize_words(&c.display_name)
+                        .first()
+                        .is_some_and(|w| w == &lp_low);
+                    if !is_generic_email_local_part(&lp_low)
+                        && (display_word_count <= 1 || has_handle_shape || matches_first_name)
+                    {
                         add_phrase(lp);
                     }
                 }
@@ -239,6 +324,19 @@ impl EntityIndex {
     fn idf_bonus(&self, tok: &str) -> f64 {
         let df = self.contact_df(tok).max(1) as f64;
         0.8 / (1.0 + df).ln()
+    }
+
+    /// Returns `true` when `lower_tok` is registered directly as an exact single-word contact,
+    /// alias, or WhatsApp chat name (e.g. `"father"`, `"alexrivera99"`), excluding project roots.
+    pub fn is_exact_single_word_contact(&self, lower_tok: &str) -> bool {
+        self.exact_map.get(lower_tok).is_some_and(|ids| {
+            ids.iter().any(|&id| {
+                matches!(
+                    self.entries[id].kind,
+                    EntityKind::Contact | EntityKind::WhatsAppChat
+                )
+            })
+        })
     }
 
     /// Returns a lowercase token blocklist of indexed personal contact & WhatsApp names/handles
@@ -421,6 +519,8 @@ impl EntityIndex {
         // ONLY when Pass 1 found zero exact/compact entities.
         if linked.is_empty() {
             // 2a: Exact first-word match on multi-word contacts (e.g. `"anything new from alex?"` -> `"Alex Rivera"`).
+            // Only match the leading token (first name / primary brand), never arbitrary middle/suffix
+            // nouns (e.g. `"design"` or `"school"` inside `"Canva Design School"`).
             // High-DF generic vocabulary tokens appearing across >= 4 distinct senders (e.g. `"bank"`,
             // `"services"`, `"india"`) are automatically suppressed via Contact-DF without hardcoding.
             for w in &words {
@@ -432,9 +532,10 @@ impl EntityIndex {
                     if entry.kind == EntityKind::ProjectRoot {
                         continue;
                     }
-                    let word_hit = entry.normalized_keys.iter().any(|k| {
-                        k.split_whitespace().any(|kw| kw == w.as_str())
-                    });
+                    let word_hit = entry
+                        .normalized_keys
+                        .iter()
+                        .any(|k| k.split_whitespace().next().is_some_and(|kw| kw == w.as_str()));
                     if word_hit {
                         linked.push(LinkedEntity {
                             kind: entry.kind,
@@ -743,5 +844,37 @@ mod tests {
         let pii = idx.personal_pii_tokens(None);
         assert!(!pii.contains("ventures"));
         assert!(pii.contains("kiran"));
+    }
+
+    #[test]
+    fn generic_newsletter_role_email_never_links_common_nouns_like_design() {
+        let contacts = vec![ContactSummary {
+            display_name: "Canva Design School".into(),
+            channels: vec!["email".into()],
+            emails: vec!["design@canva.com".into()],
+            handles: vec![],
+            aliases: vec![],
+            raw_senders: vec!["Canva Design School <design@canva.com>".into()],
+            message_count: 5,
+            last_seen: 1_790_000_000,
+            match_score: 0.0,
+        }];
+        let idx = EntityIndex::from_contacts_and_roots(&contacts, &[]);
+        let hits = idx.link_query(
+            "compare the design of omafind's agent loop with standard ReAct error recovery",
+        );
+        assert!(
+            hits.is_empty(),
+            "generic word 'design' must never link to Canva Design School, got {hits:?}"
+        );
+        let pii = idx.personal_pii_tokens(None);
+        assert!(!pii.contains("design"));
+        assert!(!pii.contains("school"));
+        assert!(pii.contains("canva"));
+
+        // Explicit full-name mention still links cleanly.
+        let explicit = idx.link_query("latest email from Canva Design School");
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].canonical_name, "Canva Design School");
     }
 }

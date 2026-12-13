@@ -1,6 +1,6 @@
 //! RFC 2177 IMAP `IDLE` push listener with graceful periodic fallback.
 
-use super::sync::sync_email_session;
+use super::sync::sync_email_session_with_options;
 use super::transport::{connect_imap_session, ImapSession};
 use crate::{ChangeCallback, ConnectorHealthSlot};
 use async_imap::extensions::idle::IdleResponse;
@@ -8,8 +8,12 @@ use omafind_core::config::EmailConnectorConfig;
 use omafind_core::db::IndexDb;
 use omafind_core::vault::SecretVault;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+/// Minimum cooldown between background historical backfill passes during IDLE keepalive so large
+/// archives (e.g., 100k+ Gmail messages) catch up gently without saturating CPU or SQLite locks.
+const BACKFILL_COOLDOWN: Duration = Duration::from_secs(900);
 
 async fn run_sync_pass(
     session: &mut ImapSession,
@@ -18,9 +22,10 @@ async fn run_sync_pass(
     sync_lock: &AsyncMutex<()>,
     on_change: Option<&ChangeCallback>,
     label: &str,
+    allow_backfill: bool,
 ) -> Result<(), String> {
     let _guard = sync_lock.lock().await;
-    let summary = sync_email_session(session, cfg, db).await?;
+    let summary = sync_email_session_with_options(session, cfg, db, allow_backfill).await?;
     if summary.messages_upserted > 0 {
         eprintln!(
             "[omafind-d] {label} indexed {} message(s) across {} folder(s) ({}ms).",
@@ -79,6 +84,7 @@ pub async fn run_email_idle_listener(
     let push_label = format!("Email IDLE push ({acct_label})");
 
     let mut logged_idle_active = false;
+    let mut last_backfill_at: Option<Instant> = None;
     loop {
         let creds = match vault.load_email_credentials(&cfg.account_name).await {
             Ok(Some(c)) => c,
@@ -121,6 +127,9 @@ pub async fn run_email_idle_listener(
         };
 
         let session_started = std::time::Instant::now();
+        let initial_backfill = last_backfill_at
+            .map(|t| t.elapsed() >= BACKFILL_COOLDOWN)
+            .unwrap_or(true);
         if let Err(err) = run_sync_pass(
             &mut session,
             &cfg,
@@ -128,6 +137,7 @@ pub async fn run_email_idle_listener(
             &sync_lock,
             on_change.as_ref(),
             &sync_label,
+            initial_backfill,
         )
         .await
         {
@@ -140,6 +150,9 @@ pub async fn run_email_idle_listener(
             }
             backoff_secs = (backoff_secs * 2).min(120);
             continue;
+        }
+        if initial_backfill {
+            last_backfill_at = Some(Instant::now());
         }
         set_ok();
         backoff_secs = 5;
@@ -203,7 +216,8 @@ pub async fn run_email_idle_listener(
             };
 
             match idle_outcome {
-                Ok(IdleResponse::NewData(_)) | Ok(IdleResponse::Timeout) => {
+                Ok(IdleResponse::NewData(_)) => {
+                    // Real-time push: incremental-only (<1s) so live emails never wait on history backfill.
                     if let Err(err) = run_sync_pass(
                         &mut session,
                         &cfg,
@@ -211,6 +225,7 @@ pub async fn run_email_idle_listener(
                         &sync_lock,
                         on_change.as_ref(),
                         &push_label,
+                        false,
                     )
                     .await
                     {
@@ -220,6 +235,33 @@ pub async fn run_email_idle_listener(
                             tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
                         had_error = true;
                         break;
+                    }
+                    set_ok();
+                }
+                Ok(IdleResponse::Timeout) => {
+                    let do_backfill = last_backfill_at
+                        .map(|t| t.elapsed() >= BACKFILL_COOLDOWN)
+                        .unwrap_or(true);
+                    if let Err(err) = run_sync_pass(
+                        &mut session,
+                        &cfg,
+                        &db,
+                        &sync_lock,
+                        on_change.as_ref(),
+                        &push_label,
+                        do_backfill,
+                    )
+                    .await
+                    {
+                        eprintln!("[omafind-d] email IDLE sync notice: {err}");
+                        set_err(format!("sync failed: {err}"));
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+                        had_error = true;
+                        break;
+                    }
+                    if do_backfill {
+                        last_backfill_at = Some(Instant::now());
                     }
                     set_ok();
                 }

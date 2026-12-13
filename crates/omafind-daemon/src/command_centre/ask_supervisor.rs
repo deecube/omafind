@@ -413,10 +413,13 @@ pub(super) async fn handle_ask(
                     None
                 }
             }
-            AgentEvent::PlanSynthesisUpdated { status } => {
+            AgentEvent::PlanSynthesisUpdated { status, elapsed_ms } => {
                 if let Ok(mut slot) = captured_plan.lock() {
                     if let Some(ref mut plan) = *slot {
                         plan.synth_status = status;
+                        if elapsed_ms.is_some() {
+                            plan.synth_ms = elapsed_ms;
+                        }
                     }
                 }
                 None

@@ -816,12 +816,16 @@ pub fn build_user_context_prompt(
     }
 
     if !docs.is_empty() {
+        let tight = !web_sources.is_empty();
         let mut block = String::new();
         for (idx, d) in docs.iter().take(4).enumerate() {
-            let max_chars = match idx {
-                0 => 2600,
-                1 => 700,
-                _ => 360,
+            let max_chars = match (idx, tight) {
+                (0, true) => 1500,
+                (0, false) => 2600,
+                (1, true) => 480,
+                (1, false) => 700,
+                (_, true) => 260,
+                (_, false) => 360,
             };
             let excerpt: String = d.snippet.chars().take(max_chars).collect();
             block.push_str(&format!(
@@ -884,8 +888,12 @@ pub fn build_user_context_prompt(
 
     if !web_sources.is_empty() {
         let mut block = String::new();
-        for (idx, w) in web_sources.iter().take(4).enumerate() {
-            let excerpt: String = w.content.chars().take(340).collect();
+        // Interleaved multi-step web results: include up to 6 concise slots so 2 parallel
+        // `search_web` steps each contribute top evidence within the same ~1.4k-char budget.
+        let max_slots = if web_sources.len() > 4 { 6 } else { 4 };
+        let per_item_chars = if max_slots > 4 { 240 } else { 320 };
+        for (idx, w) in web_sources.iter().take(max_slots).enumerate() {
+            let excerpt: String = w.content.chars().take(per_item_chars).collect();
             block.push_str(&format!("[W{}] {} ({})\n{}\n\n", idx + 1, w.title, w.url, excerpt));
         }
         parts.push(wrap_untrusted("web_sources", "tavily", &block));

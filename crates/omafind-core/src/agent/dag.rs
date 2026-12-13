@@ -654,6 +654,7 @@ where
         }
         // Sort deterministically by step_id so wave merges are reproducible across runs.
         wave_results.sort_by(|a, b| a.step_id.cmp(&b.step_id));
+        let mut wave_web_buckets: Vec<Vec<WebSource>> = Vec::new();
         for res in wave_results {
             let is_skipped = res.summary.contains("skipped")
                 || res.summary.starts_with("no thread")
@@ -682,7 +683,9 @@ where
 
             output.docs.extend(res.docs);
             output.messages.extend(res.messages);
-            output.web_sources.extend(res.web_sources);
+            if !res.web_sources.is_empty() {
+                wave_web_buckets.push(res.web_sources);
+            }
             for img_u in res.web_images {
                 if output.web_images.len() < 3 && !output.web_images.contains(&img_u) {
                     output.web_images.push(img_u);
@@ -696,6 +699,18 @@ where
             }
             if let Some(hd) = res.hydrated_doc_path {
                 output.hydrated_docs.push(hd);
+            }
+        }
+        // Round-robin interleave web results across parallel `search_web` steps so downstream
+        // synthesis always sees top results from EVERY web step (not only the first step).
+        let max_bucket = wave_web_buckets.iter().map(Vec::len).max().unwrap_or(0);
+        for rank in 0..max_bucket {
+            for bucket in &wave_web_buckets {
+                if let Some(w) = bucket.get(rank) {
+                    if !output.web_sources.iter().any(|e| e.url == w.url) {
+                        output.web_sources.push(w.clone());
+                    }
+                }
             }
         }
     }

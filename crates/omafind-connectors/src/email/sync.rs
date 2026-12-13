@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const INITIAL_UID_CAP: usize = 200;
-const BACKFILL_UIDS_PER_PASS: usize = 400;
+const BACKFILL_UIDS_PER_PASS: usize = 160;
 const META_BATCH_SIZE: usize = 80;
 const MAX_NORMAL_BATCH_UIDS: usize = 30;
 const OVERSIZED_MSG_BYTES: u32 = 256 * 1024;
@@ -422,6 +422,15 @@ pub(crate) async fn sync_email_session(
     cfg: &EmailConnectorConfig,
     db: &Mutex<IndexDb>,
 ) -> Result<EmailSyncSummary, String> {
+    sync_email_session_with_options(session, cfg, db, true).await
+}
+
+pub(crate) async fn sync_email_session_with_options(
+    session: &mut ImapSession,
+    cfg: &EmailConnectorConfig,
+    db: &Mutex<IndexDb>,
+    allow_backfill: bool,
+) -> Result<EmailSyncSummary, String> {
     let start = Instant::now();
     let server_folders: Vec<String> = match tokio::time::timeout(
         std::time::Duration::from_secs(20),
@@ -445,6 +454,11 @@ pub(crate) async fn sync_email_session(
 
     let mut folders_synced = 0usize;
     let mut total_upserted = 0usize;
+    let mut backfill_budget = if allow_backfill {
+        BACKFILL_UIDS_PER_PASS
+    } else {
+        0
+    };
 
     for folder in &target_folders {
         let Ok(Ok(mailbox)) =
@@ -548,8 +562,8 @@ pub(crate) async fn sync_email_session(
             }
         }
 
-        // 2. Backfill older historical UIDs < lowest_fetched in bounded passes
-        if !backfill_done && lowest_fetched > 1 && lowest_fetched < u32::MAX {
+        // 2. Backfill older historical UIDs < lowest_fetched in bounded, throttled passes
+        if backfill_budget > 0 && !backfill_done && lowest_fetched > 1 && lowest_fetched < u32::MAX {
             let older_set = tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 session.uid_search(&search_expr),
@@ -566,17 +580,21 @@ pub(crate) async fn sync_email_session(
                 let db_guard = db.lock().map_err(|e| e.to_string())?;
                 let _ = db_guard.set_kv(&backfill_done_key, "1");
             } else {
-                let start_idx = older.len().saturating_sub(BACKFILL_UIDS_PER_PASS);
+                let take_n = backfill_budget.min(older.len());
+                let start_idx = older.len().saturating_sub(take_n);
                 let slice = &older[start_idx..];
                 for chunk in slice.chunks(META_BATCH_SIZE).rev() {
                     let (batch, chunk_min, _) =
                         fetch_uid_batch_size_aware(session, folder, chunk, cfg).await?;
                     total_upserted += persist_parsed_batch(db, &batch)?;
+                    backfill_budget = backfill_budget.saturating_sub(chunk.len());
                     if chunk_min < lowest_fetched {
                         lowest_fetched = chunk_min;
                         let db_guard = db.lock().map_err(|e| e.to_string())?;
                         db_guard.set_kv(&min_kv_key, &lowest_fetched.to_string())?;
                     }
+                    // Yield briefly between backfill chunks so SQLite & CPU stay responsive for chat/Ollama.
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 if start_idx == 0 {
                     let db_guard = db.lock().map_err(|e| e.to_string())?;

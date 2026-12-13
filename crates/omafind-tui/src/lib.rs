@@ -623,6 +623,7 @@ fn apply_worker_event(
                         blueprint: Vec::new(),
                         synth_model,
                         synth_status: omafind_core::agent::PlanStepStatus::Pending,
+                        synth_ms: None,
                         fallback_note,
                     });
                     turn.invalidate_cache();
@@ -697,11 +698,18 @@ fn apply_worker_event(
                 }
             }
         }
-        WorkerEvent::AiPlanSynthesisUpdated { gen, status } => {
+        WorkerEvent::AiPlanSynthesisUpdated {
+            gen,
+            status,
+            elapsed_ms,
+        } => {
             if gen == app.ai_gen {
                 if let Some(turn) = find_turn_mut(app, gen) {
                     if let Some(ref mut plan) = turn.plan {
                         plan.synth_status = status;
+                        if elapsed_ms.is_some() {
+                            plan.synth_ms = elapsed_ms;
+                        }
                     }
                 }
             }

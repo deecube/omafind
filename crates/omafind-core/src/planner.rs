@@ -887,7 +887,10 @@ pub fn pseudonymize_for_cloud_planner(
 
     // 6. Mask all entities linked by the live local `EntityIndex` (exact, compact, and fuzzy matches!)
     //    plus active working-memory contacts & doc basenames, longest phrase first.
-    let mut entity_candidates: Vec<(String, &'static str, String)> = Vec::new();
+    //    For linked query entities we ALWAYS rehydrate back to the exact matched substring from the
+    //    user's query (`None` override) so a 1-word noun can NEVER silently expand into an unrelated
+    //    multi-word brand/contact display name (e.g. `"design"` -> `"Canva Design School"`).
+    let mut entity_candidates: Vec<(String, &'static str, Option<String>)> = Vec::new();
     for le in entity_index.link_query(raw_query) {
         let tag_kind = match le.kind {
             EntityKind::WhatsAppChat => "GROUP",
@@ -895,24 +898,18 @@ pub fn pseudonymize_for_cloud_planner(
             EntityKind::ProjectRoot => "PROJECT",
         };
         if !le.matched_phrase.trim().is_empty() {
-            entity_candidates.push((
-                le.matched_phrase.clone(),
-                tag_kind,
-                le.canonical_name.clone(),
-            ));
+            entity_candidates.push((le.matched_phrase.clone(), tag_kind, None));
         }
-        if !le.canonical_name.trim().is_empty() {
-            entity_candidates.push((
-                le.canonical_name.clone(),
-                tag_kind,
-                le.canonical_name.clone(),
-            ));
+        if !le.canonical_name.trim().is_empty()
+            && !le.canonical_name.eq_ignore_ascii_case(&le.matched_phrase)
+        {
+            entity_candidates.push((le.canonical_name.clone(), tag_kind, None));
         }
     }
     for c in working_memory_contacts {
         let ct = c.trim();
         if ct.len() >= 2 {
-            entity_candidates.push((ct.to_string(), "PERSON", ct.to_string()));
+            entity_candidates.push((ct.to_string(), "PERSON", None));
         }
     }
     for d in working_memory_docs {
@@ -923,26 +920,28 @@ pub fn pseudonymize_for_cloud_planner(
                 .and_then(|n| n.to_str())
                 .unwrap_or(dt);
             if base.len() >= 3 {
-                entity_candidates.push((base.to_string(), "DOC", dt.to_string()));
+                entity_candidates.push((base.to_string(), "DOC", Some(dt.to_string())));
             }
             if dt.len() >= 3 {
-                entity_candidates.push((dt.to_string(), "DOC", dt.to_string()));
+                entity_candidates.push((dt.to_string(), "DOC", Some(dt.to_string())));
             }
         }
     }
     // Sort longest first so `"Alex Rivera"` masks before `"Alex"`.
     entity_candidates.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    for (needle, tag_kind, canonical) in entity_candidates {
-        text = replace_case_insensitive_word_span(&text, &needle, || {
-            state.alloc(tag_kind, &canonical)
+    for (needle, tag_kind, canonical_override) in entity_candidates {
+        text = replace_case_insensitive_word_span(&text, &needle, |matched| {
+            let rehydrate_val = canonical_override.as_deref().unwrap_or(matched);
+            state.alloc(tag_kind, rehydrate_val)
         });
     }
 
     // 7. Mask any remaining indexed personal PII tokens (first/last names or handles in `EntityIndex`)
-    //    that appeared standalone in the query.
+    //    that appeared standalone in the query, while protecting ordinary lowercase English words
+    //    that only happen to appear inside multi-word newsletter/brand names.
     let pii_tokens = entity_index.personal_pii_tokens(None);
     if !pii_tokens.is_empty() {
-        text = mask_known_pii_words(&text, &pii_tokens, &mut state);
+        text = mask_known_pii_words(&text, &pii_tokens, entity_index, &mut state);
     }
 
     // 8. Conservative fallback guard: mask unknown handles (`user1994`, `@handle`) or unknown
@@ -1239,7 +1238,7 @@ fn find_placeholder_spans(text: &str) -> Vec<(usize, usize)> {
 
 fn replace_case_insensitive_word_span<F>(text: &str, needle: &str, mut replacement: F) -> String
 where
-    F: FnMut() -> String,
+    F: FnMut(&str) -> String,
 {
     let needle_trimmed = needle.trim();
     if needle_trimmed.len() < 2 {
@@ -1273,7 +1272,7 @@ where
                     .is_some_and(|c| c.is_alphanumeric() || c == '_');
             if !inside_placeholder && left_ok && right_ok {
                 out.push_str(&text[pos..start]);
-                out.push_str(&replacement());
+                out.push_str(&replacement(&text[start..end]));
                 pos = end;
             } else {
                 out.push_str(&text[pos..end]);
@@ -1287,15 +1286,25 @@ where
     out
 }
 
-fn mask_known_pii_words(input: &str, pii_tokens: &HashSet<String>, state: &mut MaskState) -> String {
+fn mask_known_pii_words(
+    input: &str,
+    pii_tokens: &HashSet<String>,
+    entity_index: &EntityIndex,
+    state: &mut MaskState,
+) -> String {
     let mut out = String::with_capacity(input.len());
     let mut tok = String::new();
-    let flush = |tok: &mut String, out: &mut String, state: &mut MaskState| {
+    let mut prev_lower = String::new();
+    let flush = |tok: &mut String,
+                 out: &mut String,
+                 prev_lower: &mut String,
+                 state: &mut MaskState| {
         if tok.is_empty() {
             return;
         }
         if tok.starts_with('[') && tok.ends_with(']') {
             out.push_str(tok);
+            prev_lower.clear();
             tok.clear();
             return;
         }
@@ -1308,7 +1317,36 @@ fn mask_known_pii_words(input: &str, pii_tokens: &HashSet<String>, state: &mut M
             .unwrap_or(cleaned)
             .trim_matches(|c: char| !c.is_alphanumeric());
         let lw = base.to_ascii_lowercase();
-        if lw.len() >= 3 && pii_tokens.contains(&lw) {
+        let is_capitalized = base.chars().next().is_some_and(|c| c.is_uppercase());
+        let has_handle_shape = base.chars().any(|c| c.is_ascii_digit()) || base.contains('_');
+        let after_contact_cue = matches!(
+            prev_lower.as_str(),
+            "from"
+                | "to"
+                | "with"
+                | "email"
+                | "emails"
+                | "mail"
+                | "message"
+                | "messages"
+                | "whatsapp"
+                | "wa"
+                | "chat"
+                | "group"
+                | "reply"
+                | "contact"
+                | "about"
+                | "ask"
+                | "call"
+                | "ping"
+                | "tell"
+                | "by"
+        );
+        let is_direct_single = entity_index.is_exact_single_word_contact(&lw);
+        if lw.len() >= 3
+            && pii_tokens.contains(&lw)
+            && (is_capitalized || has_handle_shape || after_contact_cue || is_direct_single)
+        {
             let lead = &tok[..tok.find(base).unwrap_or(0)];
             let trail = &tok[lead.len() + base.len()..];
             out.push_str(lead);
@@ -1317,17 +1355,18 @@ fn mask_known_pii_words(input: &str, pii_tokens: &HashSet<String>, state: &mut M
         } else {
             out.push_str(tok);
         }
+        *prev_lower = lw;
         tok.clear();
     };
     for ch in input.chars() {
         if ch.is_whitespace() {
-            flush(&mut tok, &mut out, state);
+            flush(&mut tok, &mut out, &mut prev_lower, state);
             out.push(ch);
         } else {
             tok.push(ch);
         }
     }
-    flush(&mut tok, &mut out, state);
+    flush(&mut tok, &mut out, &mut prev_lower, state);
     out
 }
 
@@ -1681,5 +1720,61 @@ mod tests {
         );
         assert!(out.contains("[PHONE_1]"), "Expected spaced phone mask: {out}");
         assert!(out.contains("[EMAIL_1]"), "Expected email mask after unclosed '[': {out}");
+    }
+
+    #[test]
+    fn pseudonymizer_never_mutates_common_nouns_into_newsletter_sender_names() {
+        let contacts = vec![
+            ContactSummary {
+                display_name: "Canva Design School".into(),
+                channels: vec!["email".into()],
+                emails: vec!["design@canva.com".into()],
+                handles: vec![],
+                aliases: vec![],
+                raw_senders: vec!["Canva Design School <design@canva.com>".into()],
+                message_count: 8,
+                last_seen: 1_790_000_000,
+                match_score: 0.0,
+            },
+            ContactSummary {
+                display_name: "Acme Horizon Labs".into(),
+                channels: vec!["email".into()],
+                emails: vec!["hello@acmehorizon.example".into()],
+                handles: vec![],
+                aliases: vec![],
+                raw_senders: vec!["Acme Horizon Labs <hello@acmehorizon.example>".into()],
+                message_count: 2,
+                last_seen: 1_790_000_000,
+                match_score: 0.0,
+            },
+        ];
+        let idx = EntityIndex::from_contacts_and_roots(&contacts, &[]);
+        let query = "compare the design of omafind's agent loop and event horizon with standard ReAct error recovery";
+        let pseudo = pseudonymize_for_cloud_planner(query, &idx, &[], &[]);
+        assert!(
+            pseudo.sanitized_query.contains("design"),
+            "lowercase 'design' must not be masked: {}",
+            pseudo.sanitized_query
+        );
+        assert!(
+            pseudo.sanitized_query.contains("horizon"),
+            "lowercase 'horizon' from 3-word brand must not be masked: {}",
+            pseudo.sanitized_query
+        );
+        assert!(
+            !pseudo.reverse_map.iter().any(|(_, v)| v.contains("Canva")),
+            "Canva Design School must never enter reverse_map: {:?}",
+            pseudo.reverse_map
+        );
+
+        // Explicit contact mention still masks and rehydrates losslessly without distortion.
+        let explicit = pseudonymize_for_cloud_planner(
+            "check my latest email from Horizon Labs about design",
+            &idx,
+            &[],
+            &[],
+        );
+        assert!(!explicit.sanitized_query.contains("Horizon"));
+        assert!(explicit.sanitized_query.contains("design"));
     }
 }

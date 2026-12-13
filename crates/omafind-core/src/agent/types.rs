@@ -70,6 +70,8 @@ pub struct PlanSnapshot {
     pub synth_model: String,
     #[serde(default)]
     pub synth_status: PlanStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synth_ms: Option<u64>,
     /// Set when the secondary cloud planner (e.g. Claude Opus 5.5 Low) produced this plan because
     /// the primary failed, e.g. `neon-low quota exhausted`. Rendered as a `↻ fallback` chip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +110,7 @@ pub enum AgentEvent {
     },
     PlanSynthesisUpdated {
         status: PlanStepStatus,
+        elapsed_ms: Option<u64>,
     },
     RouteSelected {
         route_label: String,

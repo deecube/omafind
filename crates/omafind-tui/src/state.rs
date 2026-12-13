@@ -2477,6 +2477,7 @@ mod tests {
             blueprint: vec!["Compare email facts against online eligibility.".into()],
             synth_model: "qwen2.5:3b".into(),
             synth_status: PlanStepStatus::Completed,
+            synth_ms: Some(4200),
             fallback_note: Some("neon-low quota exhausted".into()),
         });
         st.turns.push(turn);
