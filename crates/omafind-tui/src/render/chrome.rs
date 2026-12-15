@@ -708,13 +708,23 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             }
             UiMode::Chat => {
                 let mut v = Vec::new();
-                if app.chat_max_scroll > 0 {
-                    v.push(("↑↓", "scroll"));
-                }
+                let has_pending_draft = app.turns.iter().rev().any(|t| {
+                    t.created_draft
+                        .as_ref()
+                        .is_some_and(|d| matches!(d.status.as_str(), "pending" | "awaiting_ui"))
+                });
                 let has_sources = app.turns.iter().any(|turn| {
                     let is_zero = turn.route_label.contains("zero-llm");
                     !turn.web_sources.is_empty() || (!is_zero && !turn.local_sources.is_empty())
                 });
+                if has_pending_draft {
+                    v.push((if has_sources { "Alt+S" } else { "Ctrl+S" }, "send"));
+                    v.push(("Ctrl+E", "edit"));
+                    v.push(("Ctrl+X", "discard"));
+                }
+                if app.chat_max_scroll > 0 {
+                    v.push(("↑↓", "scroll"));
+                }
                 if has_sources {
                     v.push((
                         "Ctrl+S",
@@ -842,6 +852,17 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Esc", "back"),
             ],
         };
+        if app.confirm_send_draft_id.is_some() {
+            let confirm = Line::from(vec![
+                Span::raw("   "),
+                Span::styled(
+                    "Press Ctrl+S (or Alt+S) again to send this draft, or Esc to cancel.",
+                    Style::default().fg(t.red).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            frame.render_widget(Paragraph::new(confirm), area);
+            return;
+        }
         if app.mode == UiMode::History && app.confirm_delete_chat_id.is_some() {
             let confirm = Line::from(vec![
                 Span::raw("   "),

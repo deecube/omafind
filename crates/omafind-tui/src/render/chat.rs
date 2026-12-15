@@ -669,7 +669,7 @@ fn append_turn_lines(
             out.push(Line::from(vec![
                 Span::styled("▎ ", Style::default().fg(rail_col)),
                 Span::styled(
-                    "Ctrl+E edit in $EDITOR  ·  /drafts review & send",
+                    "Alt+S send  ·  Ctrl+E edit  ·  Ctrl+X discard  ·  /drafts",
                     Style::default().fg(t.accent),
                 ),
             ]));

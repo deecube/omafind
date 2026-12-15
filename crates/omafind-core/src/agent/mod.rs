@@ -983,7 +983,7 @@ where
                         on_event(AgentEvent::DraftCreated(draft.clone()));
                         let answer = format!(
                             "Prepared a WhatsApp note to **Me (Self)**:\n\n> {}\n\n\
-                             Review below — press **Ctrl+S** to send, **Ctrl+E** to edit, or **Ctrl+X** to discard.",
+                             Review below — press **Ctrl+S** (or **Alt+S**) to send, **Ctrl+E** to edit, or **Ctrl+X** to discard.",
                             final_body.replace('\n', "\n> ")
                         );
                         on_event(AgentEvent::Token(answer.clone()));

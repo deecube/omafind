@@ -538,6 +538,69 @@ pub fn maybe_load_selected_contact_messages(
     ));
 }
 
+fn latest_pending_chat_draft(app: &AppState) -> Option<omafind_core::db::DraftRecord> {
+    app.turns
+        .iter()
+        .rev()
+        .find_map(|t| t.created_draft.clone())
+        .filter(|d| matches!(d.status.as_str(), "pending" | "awaiting_ui"))
+}
+
+fn chat_has_sources(app: &AppState) -> bool {
+    app.turns.iter().any(|turn| {
+        let is_zero = turn.route_label.contains("zero-llm");
+        !turn.web_sources.is_empty() || (!is_zero && !turn.local_sources.is_empty())
+    })
+}
+
+fn handle_inline_chat_draft_shortcut(
+    app: &mut AppState,
+    code: KeyCode,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+) -> bool {
+    let Some(draft) = latest_pending_chat_draft(app) else {
+        return false;
+    };
+    let id = draft.draft_id.clone();
+    match code {
+        KeyCode::Char('s') => {
+            if draft.status == "awaiting_ui" {
+                app.status_banner = Some(
+                    "Open /drafts to approve this external awaiting_ui draft.".into(),
+                );
+                return true;
+            }
+            if app.confirm_send_draft_id.as_deref() == Some(id.as_str()) {
+                app.confirm_send_draft_id = None;
+                spawn_resolve_draft(tx.clone(), id, true, None);
+                app.status_banner = Some(if draft.connector == "whatsapp" {
+                    "Sending WhatsApp message...".into()
+                } else {
+                    "Sending email via SMTP...".into()
+                });
+            } else {
+                app.confirm_send_draft_id = Some(id);
+                let target = if draft.connector == "whatsapp" {
+                    format!("WhatsApp message to {}", draft.display_title())
+                } else {
+                    format!("email to {}", draft.to.join(", "))
+                };
+                app.status_banner = Some(format!(
+                    "Press Alt+S or Ctrl+S again to send {target} (Esc to cancel)."
+                ));
+            }
+            true
+        }
+        KeyCode::Char('x') => {
+            app.confirm_send_draft_id = None;
+            spawn_resolve_draft(tx.clone(), id, false, None);
+            app.status_banner = Some("Discarding draft...".into());
+            true
+        }
+        _ => false,
+    }
+}
+
 fn handle_draft_shortcut(
     app: &mut AppState,
     code: KeyCode,
@@ -676,14 +739,14 @@ fn handle_chat_key(
                     return AppAction::EditDraftInEditor(Box::new(entry.draft.clone()));
                 }
             }
-            if let Some(draft) = app
-                .turns
-                .iter()
-                .rev()
-                .find_map(|t| t.created_draft.clone())
-                .filter(|d| matches!(d.status.as_str(), "pending" | "awaiting_ui"))
-            {
+            if let Some(draft) = latest_pending_chat_draft(app) {
                 return AppAction::EditDraftInEditor(Box::new(draft));
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('s'), KeyModifiers::ALT) => {
+            if handle_inline_chat_draft_shortcut(app, KeyCode::Char('s'), tx) {
+                return AppAction::None;
             }
             AppAction::None
         }
@@ -691,7 +754,16 @@ fn handle_chat_key(
             handle_draft_shortcut(app, KeyCode::Char(c), tx);
             AppAction::None
         }
+        (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
+            handle_inline_chat_draft_shortcut(app, KeyCode::Char('x'), tx);
+            AppAction::None
+        }
         (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
+            if (app.confirm_send_draft_id.is_some() || !chat_has_sources(app))
+                && handle_inline_chat_draft_shortcut(app, KeyCode::Char('s'), tx)
+            {
+                return AppAction::None;
+            }
             crate::sources_nav::toggle(app);
             AppAction::None
         }
@@ -3282,5 +3354,66 @@ dest = "~/Documents/KIRAN/{{date:%Y-%m-%d}}/"
         app.set_query_text("lattice_architecture_paper".into());
         trigger_search(&mut app, &tx);
         assert_eq!(app.scope, ScopeTab::All);
+    }
+
+    #[tokio::test]
+    async fn inline_chat_draft_supports_two_step_ctrl_s_and_alt_s_without_sources_conflict() {
+        let mut app = AppState::new(TuiLaunchOptions::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let draft = omafind_core::db::DraftRecord {
+            draft_id: "dr_test_self".into(),
+            connector: "whatsapp".into(),
+            to: vec!["917022252128@s.whatsapp.net".into()],
+            cc: Vec::new(),
+            subject: "Me (Self)".into(),
+            body: "https://example.com/article".into(),
+            attachments: Vec::new(),
+            reply_to_message_id: None,
+            status: "pending".into(),
+            sent_message_id: None,
+            created_at: 100,
+            expires_at: 1000,
+        };
+        let mut turn = crate::state::ChatTurn::pending(1, "save url to self".into());
+        turn.streaming = false;
+        turn.answer = "Prepared a WhatsApp note.".into();
+        turn.created_draft = Some(draft);
+        app.turns.push(turn);
+
+        // 1. With 0 sources, Ctrl+S arms 2-step draft send instead of failing with "No sources".
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert_eq!(app.confirm_send_draft_id.as_deref(), Some("dr_test_self"));
+        assert!(!app.show_sources);
+
+        // Esc cancels confirmation cleanly.
+        handle_key_event(&mut app, KeyEvent::from(KeyCode::Esc), &tx);
+        assert!(app.confirm_send_draft_id.is_none());
+
+        // 2. When sources exist on the turn, Ctrl+S still toggles Sources while Alt+S arms draft send.
+        app.turns[0].web_sources.push(omafind_core::ai::WebSource {
+            title: "Example".into(),
+            url: "https://example.com".into(),
+            content: "body".into(),
+            score: 0.9,
+        });
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(app.show_sources);
+        assert!(app.confirm_send_draft_id.is_none());
+
+        handle_key_event(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            &tx,
+        );
+        assert_eq!(app.confirm_send_draft_id.as_deref(), Some("dr_test_self"));
     }
 }
