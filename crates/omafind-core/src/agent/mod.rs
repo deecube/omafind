@@ -20,10 +20,11 @@ pub use types::{
 
 use crate::ai::{
     build_chat_messages, build_user_context_prompt, build_web_deidentify_clues,
-    classify_privacy_route, extract_inline_draft, filter_context_for_query, mentions_personal_data,
-    prefers_local_only, query_wants_images, resolve_reply_target_grounded, search_tavily,
-    strip_inline_draft, try_zero_llm_lookup, wants_email_draft, PrivacyRoute, ReplyTarget,
-    WebSource,
+    classify_privacy_route, extract_direct_self_note_spec, extract_inline_draft,
+    filter_context_for_query, mentions_personal_data, prefers_local_only,
+    query_explicitly_requests_whatsapp, query_targets_whatsapp_self_chat, query_wants_images,
+    resolve_reply_target_grounded, search_tavily, strip_inline_draft, try_zero_llm_lookup,
+    wants_email_draft, PrivacyRoute, ReplyTarget, WebSource,
 };
 use crate::config::{OmafindConfig, PlannerMode};
 use crate::db::{ArtifactHit, DocumentHit, DraftRecord, MessageHit};
@@ -610,6 +611,27 @@ where
     Ok((docs, messages, artifacts, max_sens, ollama_health))
 }
 
+/// Resolves the user's verified WhatsApp `Me (Self)` self-chat hit from the local daemon index.
+async fn resolve_whatsapp_self_chat_hit() -> Option<MessageHit> {
+    if let Ok(DaemonResponse::MessageResults { hits }) =
+        ipc_call_resilient(&DaemonRequest::SearchMessages {
+            query: String::new(),
+            connector: Some("whatsapp".into()),
+            sender: Some("Me (Self)".into()),
+            since_ts: None,
+            archived: None,
+            allow_private: true,
+            limit: 5,
+        })
+        .await
+    {
+        return hits
+            .into_iter()
+            .find(|m| m.connector == "whatsapp" && m.chat_or_folder.eq_ignore_ascii_case("Me (Self)"));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cloud_react_path<F>(
     cfg: &OmafindConfig,
@@ -862,6 +884,165 @@ where
                     route_label,
                     model_label,
                     local_sources,
+                    web_sources: Vec::new(),
+                    created_draft: None,
+                    memory,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    context_continuous: false,
+                });
+            }
+        }
+    }
+
+    // 1b. Tier-0 Direct WhatsApp Self-Note Fast Path (< 50ms, zero-LLM, zero-web, confirmed draft).
+    //     Handles explicit literal self-notes like `"save this url as a note to self on whatsapp?https://..."`
+    //     deterministically by resolving the verified `Me (Self)` JID and creating a confirmed draft.
+    if !opts.force_llm && !opts.force_plan && !opts.force_web {
+        if let Some(spec) = extract_direct_self_note_spec(&effective_query) {
+            let route_label = "local · self-note".to_string();
+            let model_label = "zero-LLM · Me (Self)".to_string();
+            if !cfg.connectors.whatsapp.can_send() {
+                let answer = format!(
+                    "WhatsApp sending is currently **read-only** in omafind, so I didn't create a draft.\n\n\
+                     Copy-ready note for **Me (Self)**:\n\n> {}\n\n\
+                     Enable confirmed WhatsApp drafts with `read_only = false` under `[connectors.whatsapp]` in `~/.config/omafind/config.toml`.",
+                    spec.body.replace('\n', "\n> ")
+                );
+                on_event(AgentEvent::RouteSelected {
+                    route_label: route_label.clone(),
+                    model_label: model_label.clone(),
+                    local_sources: Vec::new(),
+                    web_sources: Vec::new(),
+                });
+                on_event(AgentEvent::Token(answer.clone()));
+                memory.record_turn(&opts.query, &answer);
+                return Ok(AgentTurnOutcome {
+                    answer,
+                    route_label,
+                    model_label,
+                    local_sources: Vec::new(),
+                    web_sources: Vec::new(),
+                    created_draft: None,
+                    memory,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    context_continuous: false,
+                });
+            }
+
+            let tid = next_tool_id;
+            next_tool_id += 1;
+            let dt0 = Instant::now();
+            on_event(AgentEvent::ToolStarted {
+                id: tid,
+                tool: "create_whatsapp_draft".into(),
+                arg: "Me (Self)".into(),
+            });
+
+            let self_jid = resolve_whatsapp_self_chat_hit()
+                .await
+                .and_then(|m| {
+                    let jid = m
+                        .thread_id
+                        .trim()
+                        .strip_prefix("wa:")
+                        .unwrap_or(m.thread_id.trim())
+                        .to_string();
+                    jid.contains('@').then_some(jid)
+                });
+
+            if let Some(jid) = self_jid {
+                let final_body = crate::whatsapp_fmt::markdown_to_whatsapp(spec.body.trim());
+                match ipc_call_resilient(&DaemonRequest::CreateDraft {
+                    connector: "whatsapp".into(),
+                    to: vec![jid],
+                    cc: Vec::new(),
+                    subject: "Me (Self)".into(),
+                    body: final_body.clone(),
+                    attachments: Vec::new(),
+                    reply_to_message_id: None,
+                })
+                .await
+                {
+                    Ok(DaemonResponse::DraftCreated { draft }) => {
+                        memory.last_draft_id = Some(draft.draft_id.clone());
+                        memory.active_sensitivity =
+                            memory.active_sensitivity.max(Sensitivity::PrivateLocal);
+                        memory.ever_touched_private = true;
+                        on_event(AgentEvent::ToolFinished {
+                            id: tid,
+                            summary: format!("wa draft {} -> Me (Self)", draft.draft_id),
+                            elapsed_ms: dt0.elapsed().as_millis() as u64,
+                            ok: true,
+                        });
+                        on_event(AgentEvent::RouteSelected {
+                            route_label: route_label.clone(),
+                            model_label: model_label.clone(),
+                            local_sources: Vec::new(),
+                            web_sources: Vec::new(),
+                        });
+                        on_event(AgentEvent::DraftCreated(draft.clone()));
+                        let answer = format!(
+                            "Prepared a WhatsApp note to **Me (Self)**:\n\n> {}\n\n\
+                             Review below — press **Ctrl+S** to send, **Ctrl+E** to edit, or **Ctrl+X** to discard.",
+                            final_body.replace('\n', "\n> ")
+                        );
+                        on_event(AgentEvent::Token(answer.clone()));
+                        memory.record_turn(&opts.query, &answer);
+                        return Ok(AgentTurnOutcome {
+                            answer,
+                            route_label,
+                            model_label,
+                            local_sources: Vec::new(),
+                            web_sources: Vec::new(),
+                            created_draft: Some(draft),
+                            memory,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            context_continuous: false,
+                        });
+                    }
+                    Err(err) => {
+                        on_event(AgentEvent::ToolFinished {
+                            id: tid,
+                            summary: format!("draft save failed: {err}"),
+                            elapsed_ms: dt0.elapsed().as_millis() as u64,
+                            ok: false,
+                        });
+                    }
+                    _ => {
+                        on_event(AgentEvent::ToolFinished {
+                            id: tid,
+                            summary: "draft save failed".into(),
+                            elapsed_ms: dt0.elapsed().as_millis() as u64,
+                            ok: false,
+                        });
+                    }
+                }
+            } else {
+                on_event(AgentEvent::ToolFinished {
+                    id: tid,
+                    summary: "Me (Self) chat not indexed yet".into(),
+                    elapsed_ms: dt0.elapsed().as_millis() as u64,
+                    ok: false,
+                });
+                let answer = format!(
+                    "Could not find your indexed WhatsApp **Me (Self)** chat JID yet. \
+                     Send one quick message to yourself on WhatsApp (so omafind indexes `Me (Self)`), then try again.\n\n\
+                     Copy-ready note:\n\n> {}",
+                    spec.body.replace('\n', "\n> ")
+                );
+                on_event(AgentEvent::RouteSelected {
+                    route_label: route_label.clone(),
+                    model_label: model_label.clone(),
+                    local_sources: Vec::new(),
+                    web_sources: Vec::new(),
+                });
+                on_event(AgentEvent::Token(answer.clone()));
+                memory.record_turn(&opts.query, &answer);
+                return Ok(AgentTurnOutcome {
+                    answer,
+                    route_label,
+                    model_label,
+                    local_sources: Vec::new(),
                     web_sources: Vec::new(),
                     created_draft: None,
                     memory,
@@ -1155,7 +1336,7 @@ where
     } else {
         route.label().to_string()
     };
-    let allow_draft = wants_email_draft(&effective_query);
+    let mut allow_draft = wants_email_draft(&effective_query);
 
     let mut active_blueprint: Vec<String> = Vec::new();
     let mut dag_extra_evidence: Vec<String> = Vec::new();
@@ -1249,6 +1430,9 @@ where
                 model_label = format!("{} (plan: {short_m})", cfg.ollama.chat_model);
             }
             active_blueprint = plan.synthesis_blueprint.clone();
+            if matches!(plan.intent, PlanIntent::DraftEmail | PlanIntent::DraftWhatsapp) {
+                allow_draft = true;
+            }
 
             let intent_label = match plan.intent {
                 PlanIntent::Lookup => "lookup",
@@ -1757,6 +1941,20 @@ where
     emit_attached_images(&mut on_event, &local_imgs, &web_images);
 
     let scoped_history: &[(String, String)] = if is_continuous { &memory.turns } else { &[] };
+    // When drafting a WhatsApp `Me (Self)` note from retrieved docs/emails (e.g. "summarize my
+    // latest KIRAN email and save as a note to self on whatsapp"), resolve the verified `Me (Self)`
+    // chat hit if not already present in `messages`.
+    if allow_draft
+        && query_explicitly_requests_whatsapp(&effective_query)
+        && query_targets_whatsapp_self_chat(&effective_query)
+        && !messages
+            .iter()
+            .any(|m| m.connector == "whatsapp" && m.chat_or_folder.eq_ignore_ascii_case("Me (Self)"))
+    {
+        if let Some(self_hit) = resolve_whatsapp_self_chat_hit().await {
+            messages.push(self_hit);
+        }
+    }
     let reply_target = if allow_draft {
         resolve_reply_target_grounded(
             &effective_query,
@@ -1769,13 +1967,25 @@ where
     };
 
     if allow_draft && created_draft.is_none() {
-        if let ReplyTarget::WhatsAppReply {
-            message_id,
-            chat_jid,
-            chat_label,
-            index_1based,
-        } = &reply_target
-        {
+        let wa_target = match &reply_target {
+            ReplyTarget::WhatsAppReply {
+                message_id,
+                chat_jid,
+                chat_label,
+                index_1based,
+            } => Some((
+                Some(message_id.clone()),
+                chat_jid.clone(),
+                chat_label.clone(),
+                Some(*index_1based),
+            )),
+            ReplyTarget::WhatsAppCompose {
+                chat_jid,
+                chat_label,
+            } => Some((None, chat_jid.clone(), chat_label.clone(), None)),
+            _ => None,
+        };
+        if let Some((reply_msg_id, chat_jid, chat_label, target_idx)) = wa_target {
             let tid = next_tool_id;
             next_tool_id += 1;
             let dt0 = Instant::now();
@@ -1789,9 +1999,10 @@ where
                 &ollama,
                 cfg,
                 &effective_query,
+                &docs,
                 &messages,
-                chat_label,
-                *index_1based,
+                &chat_label,
+                target_idx,
                 scoped_history,
             )
             .await
@@ -1799,18 +2010,18 @@ where
                 let final_body = crate::whatsapp_fmt::markdown_to_whatsapp(structured.body.trim());
                 let mut answer = structured.summary.trim().to_string();
                 if answer.is_empty() {
-                    answer = format!("Drafted a WhatsApp reply to **{chat_label}**.");
+                    answer = format!("Drafted a WhatsApp message to **{chat_label}**.");
                 }
                 if !final_body.is_empty() {
                     if let Ok(DaemonResponse::DraftCreated { draft }) =
                         ipc_call_resilient(&DaemonRequest::CreateDraft {
                             connector: "whatsapp".into(),
-                            to: vec![chat_jid.clone()],
+                            to: vec![chat_jid],
                             cc: Vec::new(),
                             subject: chat_label.clone(),
                             body: final_body,
                             attachments: Vec::new(),
-                            reply_to_message_id: Some(message_id.clone()),
+                            reply_to_message_id: reply_msg_id,
                         })
                         .await
                     {

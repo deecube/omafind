@@ -456,6 +456,10 @@ pub fn should_plan_upfront(query: &str, force_plan: bool, mode: PlannerMode) -> 
     }
 
     // 2. Mentions BOTH messaging AND documents/web in a single prompt.
+    //    Exclude `"note to self"` / `"notes to self"` (a messaging self-chat phrase, not a local doc).
+    let lower_no_self_note = lower
+        .replace("notes to self", " ")
+        .replace("note to self", " ");
     let mentions_msg = ["email", "mail", "whatsapp", "wa ", "message", "chat", "thread"]
         .iter()
         .any(|k| lower.contains(k));
@@ -463,7 +467,7 @@ pub fn should_plan_upfront(query: &str, force_plan: bool, mode: PlannerMode) -> 
         "pdf", "file", "doc", "document", "note", "notes", "paper", "code", "readme", "script",
     ]
     .iter()
-    .any(|k| lower.contains(k));
+    .any(|k| lower_no_self_note.contains(k));
     let mentions_web = ["online", "web", "website", "current", "official", "latest guidelines"]
         .iter()
         .any(|k| lower.contains(k));
@@ -539,7 +543,7 @@ pub fn build_blind_planner_prompt(
         "- `search_web` is DISABLED for this turn (local-only mode); do NOT emit `search_web`."
     };
     let wa_rule = if can_send_whatsapp {
-        "- `draft_whatsapp` is enabled when user explicitly asks to draft/write/reply on WhatsApp."
+        "- `draft_whatsapp` is enabled when user asks to draft, compose, send, reply, or save a note to self (`Me (Self)`) on WhatsApp. omafind creates a confirmed WhatsApp draft automatically — NEVER tell the user you cannot access WhatsApp."
     } else {
         "- WhatsApp sending is read-only; never set intent to `draft_whatsapp`."
     };
@@ -554,14 +558,14 @@ pub fn build_blind_planner_prompt(
 You are an air-gapped JSON Execution Plan compiler for a local desktop assistant whose executor is a small 3B local model (qwen2.5:3b).
 CRITICAL: Do NOT call any tools, do NOT read any files, and do NOT emit prose or markdown fences. Output ONLY a single valid JSON object.
 
-All private names, groups, emails, phones, paths, and quoted message bodies in the user query have been replaced with opaque placeholders like [PERSON_1], [GROUP_1], [PROJECT_1], [DOC_1], [EMAIL_1], [PATH_1], [USER_TEXT_1], [ENTITY_1].
+All private names, groups, emails, phones, paths, URLs, and quoted message bodies in the user query have been replaced with opaque placeholders like [PERSON_1], [GROUP_1], [PROJECT_1], [DOC_1], [EMAIL_1], [PATH_1], [URL_1], [USER_TEXT_1], [ENTITY_1].
 Preserve those EXACT placeholder tokens verbatim in your step `args`, `label`, and `synthesis_blueprint` — the local daemon will re-hydrate them securely on-device.
 
 Available local DAG tools (max 5 steps total; independent steps share empty `depends_on: []` so they run in parallel):
 - `search_messages`: {{\"query\":\"keywords or empty\",\"sender\":\"optional placeholder or null\",\"connector\":\"email|whatsapp|null\",\"limit\":6}}
 - `get_thread`: {{\"thread_id\":\"$s1.top_thread_id\",\"max_messages\":5}} (depends_on the search_messages step id)
 - `search_documents`: {{\"query\":\"keywords\",\"path_prefix\":\"optional [PROJECT_n] or [PATH_n] or null\",\"limit\":6}}
-- `read_document`: {{\"path\":\"$s2.top_path\",\"start_line\":1}} (depends_on a search_documents step id, or pass [PATH_1] directly)
+- `read_document`: {{\"path\":\"$s2.top_path\",\"start_line\":1}} (depends_on a search_documents step id, or pass [PATH_1] directly; NEVER pass [URL_n] to `read_document` — [URL_n] is a web URL, not a local file)
 - `search_contacts`: {{\"query\":\"[PERSON_1]\"}}
 - `mail_triage`: {{\"mode\":\"digest|await_reply|receipts|stats\",\"since_days\":7,\"limit\":6}} (zero-LLM inbox digest, emails awaiting reply, or recent receipts)
 {web_rule}
@@ -587,7 +591,7 @@ Output JSON schema:
 
 Rules:
 - Emit minimal, non-redundant steps (1-4 steps; NEVER emit duplicate local or web searches).
-- Only set `intent` to `draft_email` or `draft_whatsapp` if the user EXPLICITLY asked to draft, compose, write, or reply. Verification/lookup queries MUST NOT draft.
+- Only set `intent` to `draft_email` or `draft_whatsapp` if the user EXPLICITLY asked to draft, compose, write, send, reply, or save a note to self on email/WhatsApp. Verification/lookup queries MUST NOT draft.
 {wa_rule}
 - If the user wants the latest message from a contact/group, emit `search_messages` (with empty `query` and `sender` set to the placeholder) followed by `get_thread` (`thread_id: \"$s1.top_thread_id\"`).
 - For `search_web` after a local message lookup, emit at most ONE `search_web` step (`\"query\": \"$s1.deidentified_query <public topic keywords>\"`, `depends_on: [\"s1\"]`).
@@ -902,6 +906,11 @@ pub fn pseudonymize_for_cloud_planner(
     // 3. Mask explicit email addresses (`alice.smith@corp.com` -> `[EMAIL_1]`).
     text = mask_emails(&text, &mut state);
 
+    // 3b. Mask explicit HTTP/HTTPS URLs (`https://...` -> `[URL_1]`) BEFORE path masking so
+    //     URLs (even when glued to trailing punctuation like `whatsapp?https://...`) are never
+    //     misclassified as local filesystem `[PATH_1]` and query tokens never leak to cloud planners.
+    text = mask_urls(&text, &mut state);
+
     // 4. Mask explicit filesystem paths (`~/Documents/tax.pdf`, `/home/user/file.md` -> `[PATH_1]`).
     text = mask_paths(&text, &mut state);
 
@@ -1088,6 +1097,61 @@ fn is_email_like(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
+fn mask_urls(input: &str, state: &mut MaskState) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next_pos = find_http_scheme(rest);
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let raw_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '<' | '`')
+            })
+            .unwrap_or(after.len());
+        let candidate = &after[..raw_end];
+        let trimmed = candidate.trim_end_matches(['.', ',', ';', '!']);
+        let trimmed = if trimmed.ends_with('?') && trimmed.matches('?').count() == 1 {
+            trimmed.trim_end_matches('?')
+        } else {
+            trimmed
+        };
+        if trimmed.len() > "https://".len()
+            || (trimmed.to_ascii_lowercase().starts_with("http://")
+                && trimmed.len() > "http://".len() + 2)
+        {
+            out.push_str(&state.alloc("URL", trimmed));
+            let consumed = trimmed.len();
+            rest = &after[consumed..];
+        } else {
+            let step = after.chars().next().map_or(1, char::len_utf8);
+            out.push_str(&after[..step]);
+            rest = &after[step..];
+        }
+    }
+    out
+}
+
+fn find_http_scheme(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if !s.is_char_boundary(i) {
+            continue;
+        }
+        let tail = &s[i..];
+        if (tail.len() >= 8 && tail[..8].eq_ignore_ascii_case("https://"))
+            || (tail.len() >= 7 && tail[..7].eq_ignore_ascii_case("http://"))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn mask_paths(input: &str, state: &mut MaskState) -> String {
     let mut out = String::with_capacity(input.len());
     let mut tok = String::new();
@@ -1096,16 +1160,21 @@ fn mask_paths(input: &str, state: &mut MaskState) -> String {
             return;
         }
         let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '(' | '?' | '!'));
-        let looks_like_path = cleaned.starts_with("~/")
-            || cleaned.starts_with("/home/")
-            || cleaned.starts_with("/Users/")
-            || cleaned.starts_with("/tmp/")
-            || cleaned.starts_with("./")
-            || (cleaned.contains('/')
-                && cleaned.len() >= 5
-                && !cleaned.starts_with("http://")
-                && !cleaned.starts_with("https://")
-                && !cleaned.starts_with('['));
+        let has_url_or_tag = cleaned.contains("://")
+            || cleaned.contains("[URL_")
+            || cleaned.contains("[EMAIL_")
+            || cleaned.contains("[USER_TEXT_");
+        let looks_like_path = !has_url_or_tag
+            && (cleaned.starts_with("~/")
+                || cleaned.starts_with("/home/")
+                || cleaned.starts_with("/Users/")
+                || cleaned.starts_with("/tmp/")
+                || cleaned.starts_with("./")
+                || cleaned.starts_with("../")
+                || (cleaned.contains('/')
+                    && cleaned.len() >= 5
+                    && !cleaned.contains('?')
+                    && !cleaned.starts_with('[')));
         if looks_like_path {
             let lead = &tok[..tok.find(cleaned).unwrap_or(0)];
             let trail = &tok[lead.len() + cleaned.len()..];
@@ -1932,5 +2001,32 @@ mod tests {
                 "trial {trial}: lossless PII rehydration mismatch"
             );
         }
+    }
+
+    #[test]
+    fn glued_url_after_punctuation_masks_as_url_not_path_and_preserves_channel() {
+        let idx = EntityIndex::default();
+        let q = "can you save this url as a note to self on whatsapp?https://takshashila.org.in/content/publications/20260807-why-is-china-giving-away-its-ai-models.html";
+        let pq = pseudonymize_for_cloud_planner(q, &idx, &[], &[]);
+        assert!(
+            pq.sanitized_query.contains("whatsapp?[URL_1]"),
+            "Expected glued URL to mask as [URL_1] while preserving `whatsapp?`, got: {}",
+            pq.sanitized_query
+        );
+        assert!(
+            !pq.sanitized_query.contains("[PATH_"),
+            "URL must NEVER be misclassified as a local [PATH_1], got: {}",
+            pq.sanitized_query
+        );
+        assert_eq!(pq.rehydrate(&pq.sanitized_query), q);
+        assert!(pq.verify_roundtrip_invariant(q).is_ok());
+
+        // `"note to self on whatsapp"` must NOT falsely trigger cross-source doc+msg upfront planning.
+        assert!(!should_plan_upfront(q, false, PlannerMode::Adaptive));
+
+        let prompt = build_blind_planner_prompt(&pq.sanitized_query, None, false, true);
+        assert!(prompt.contains("[URL_1]"));
+        assert!(prompt.contains("NEVER pass [URL_n] to `read_document`"));
+        assert!(prompt.contains("Me (Self)"));
     }
 }

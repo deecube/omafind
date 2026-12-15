@@ -121,7 +121,7 @@ fn contains_word(haystack_lower: &str, word: &str) -> bool {
 /// Prevents unrequested Tavily web searches when local documents or messages already answer a query.
 pub fn wants_web_enrichment(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
-    [
+    let explicit_research = [
         "web",
         "online",
         "internet",
@@ -136,12 +136,21 @@ pub fn wants_web_enrichment(query: &str) -> bool {
         "release",
         "current",
         "official",
-        "website",
-        "url",
         "guidelines",
     ]
     .iter()
-    .any(|w| contains_word(&lower, w))
+    .any(|w| contains_word(&lower, w));
+    if explicit_research {
+        return true;
+    }
+    // `"website"` or `"url"` alone should NOT trigger a Tavily web search when the user is
+    // asking to save, draft, forward, or send a URL they already provided.
+    if wants_email_draft(query) || lower.contains("http://") || lower.contains("https://") {
+        return false;
+    }
+    ["website", "url"]
+        .iter()
+        .any(|w| contains_word(&lower, w))
 }
 
 /// True when the query references personal/local data sources (emails, WhatsApp, files, etc.).
@@ -588,6 +597,83 @@ pub fn classify_privacy_route(
     }
 }
 
+fn query_is_past_or_lookup_question(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    let has_imperative_action_clause = [
+        "and draft",
+        "and compose",
+        "and reply",
+        "and write",
+        "and save",
+        "and send",
+        "then draft",
+        "then save",
+        "then send",
+    ]
+    .iter()
+    .any(|p| trimmed.contains(p));
+    if has_imperative_action_clause {
+        return false;
+    }
+    [
+        "what ",
+        "which ",
+        "when ",
+        "where ",
+        "who ",
+        "did i ",
+        "have i ",
+        "show ",
+        "find ",
+        "search ",
+        "list ",
+        "get ",
+        "read ",
+        "check ",
+        "look up ",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p))
+}
+
+pub fn query_explicitly_requests_whatsapp(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "whatsapp" | "wa"))
+}
+
+pub fn query_targets_whatsapp_self_chat(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let explicit_self_phrase = [
+        "note to self",
+        "notes to self",
+        "to myself",
+        "for myself",
+        "message myself",
+        "text myself",
+        "send myself",
+        "me (self)",
+        "saved messages",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+        || (contains_word(&lower, "myself") && query_explicitly_requests_whatsapp(query))
+        || (contains_word(&lower, "self")
+            && (contains_word(&lower, "note") || contains_word(&lower, "save"))
+            && query_explicitly_requests_whatsapp(query));
+    if explicit_self_phrase {
+        return true;
+    }
+    // `"save <url/note> on whatsapp"` / `"save ... to whatsapp"` implicitly targets `Me (Self)`.
+    let has_save_verb = ["save", "bookmark", "jot", "store"]
+        .iter()
+        .any(|w| contains_word(&lower, w));
+    has_save_verb
+        && query_explicitly_requests_whatsapp(query)
+        && !query_is_past_or_lookup_question(&lower)
+}
+
 pub fn wants_email_draft(query: &str) -> bool {
     let lower = query.to_ascii_lowercase();
     let has_action = ["draft", "reply", "compose", "respond", "write"]
@@ -599,7 +685,184 @@ pub fn wants_email_draft(query: &str) -> bool {
     ]
     .iter()
     .any(|w| contains_word(&lower, w));
-    has_action && has_channel
+    if has_action && has_channel {
+        return true;
+    }
+    if query_is_past_or_lookup_question(&lower) {
+        return false;
+    }
+    // Explicit outbound self-note / save-to-WhatsApp / imperative send requests.
+    let has_outbound_verb = [
+        "save", "note", "bookmark", "drop", "send", "post", "put", "add", "message", "text",
+        "ping", "forward",
+    ]
+    .iter()
+    .any(|w| contains_word(&lower, w));
+    if !has_outbound_verb {
+        return false;
+    }
+    if query_targets_whatsapp_self_chat(query) && query_explicitly_requests_whatsapp(query) {
+        return true;
+    }
+    let imperative_wa_send = [
+        "send a whatsapp",
+        "send whatsapp",
+        "send on whatsapp",
+        "send via whatsapp",
+        "message on whatsapp",
+        "text on whatsapp",
+        "whatsapp message to ",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let imperative_email_send = [
+        "send an email",
+        "send email",
+        "send a mail",
+        "email to ",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    imperative_wa_send || imperative_email_send
+}
+
+/// Extracted deterministic payload when the user asks to save/send a literal note or URL
+/// directly to their WhatsApp `Me (Self)` chat without needing LLM retrieval or synthesis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectSelfNoteSpec {
+    pub body: String,
+}
+
+fn extract_literal_http_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let pos = {
+            let bytes = rest.as_bytes();
+            (0..bytes.len()).find(|&i| {
+                rest.is_char_boundary(i)
+                    && ((rest[i..].len() >= 8 && rest[i..i + 8].eq_ignore_ascii_case("https://"))
+                        || (rest[i..].len() >= 7 && rest[i..i + 7].eq_ignore_ascii_case("http://")))
+            })
+        };
+        let Some(p) = pos else { break };
+        let after = &rest[p..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '<' | '`')
+            })
+            .unwrap_or(after.len());
+        let raw = after[..end].trim_end_matches(['.', ',', ';', '!']);
+        let raw = if raw.ends_with('?') && raw.matches('?').count() == 1 {
+            raw.trim_end_matches('?')
+        } else {
+            raw
+        };
+        if raw.len() > "https://".len()
+            || (raw.to_ascii_lowercase().starts_with("http://") && raw.len() > "http://".len() + 2)
+        {
+            if !urls.iter().any(|u| u == raw) {
+                urls.push(raw.to_string());
+            }
+            rest = &after[raw.len()..];
+        } else {
+            let step = after.chars().next().map_or(1, char::len_utf8);
+            rest = &after[step..];
+        }
+    }
+    urls
+}
+
+fn extract_first_quoted_payload(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        let close = match ch {
+            '"' => Some('"'),
+            '\u{201C}' => Some('\u{201D}'),
+            _ => None,
+        };
+        if let Some(cl) = close {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == cl) {
+                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
+                let t = inner.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Recognizes direct, zero-LLM WhatsApp self-notes (`Me (Self)`) where the user supplies the
+/// literal URL or note text directly in the prompt (no retrieval, research, or summarization needed).
+pub fn extract_direct_self_note_spec(query: &str) -> Option<DirectSelfNoteSpec> {
+    if !query_explicitly_requests_whatsapp(query) || !query_targets_whatsapp_self_chat(query) {
+        return None;
+    }
+    let lower = query.to_ascii_lowercase();
+    if query_is_past_or_lookup_question(&lower) {
+        return None;
+    }
+    // If the user is asking to summarize/compare/research/pull from emails or docs first,
+    // let the full retrieval + grounded draft pipeline handle it instead of Tier-0.
+    let needs_retrieval_or_llm = [
+        "summarize",
+        "summarise",
+        "summary of",
+        "compare",
+        "analyze",
+        "analyse",
+        "explain",
+        "verify",
+        "research",
+        "check online",
+        "from my email",
+        "from my emails",
+        "from my mail",
+        "from my doc",
+        "from my docs",
+        "from my notes",
+        "from the email",
+        "from that email",
+        "from the paper",
+        "latest email",
+        "latest message",
+        "about ",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if needs_retrieval_or_llm {
+        return None;
+    }
+
+    let urls = extract_literal_http_urls(query);
+    let quoted = extract_first_quoted_payload(query);
+    if !urls.is_empty() {
+        let mut lines = Vec::new();
+        if let Some(q) = quoted.filter(|q| !urls.iter().any(|u| q.contains(u.as_str()))) {
+            lines.push(q);
+        }
+        lines.extend(urls);
+        return Some(DirectSelfNoteSpec {
+            body: lines.join("\n"),
+        });
+    }
+    if let Some(q) = quoted {
+        return Some(DirectSelfNoteSpec { body: q });
+    }
+    // Support explicit colon/saying payloads: `"note to self on whatsapp: buy coffee beans"`
+    for sep in [": ", ":\n", " saying "] {
+        if let Some(pos) = lower.find(sep) {
+            let tail = query[pos + sep.len()..].trim();
+            if tail.len() >= 2 {
+                return Some(DirectSelfNoteSpec {
+                    body: tail.to_string(),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Builds concise, high-signal clues for local web-query de-identification (keeping organization
@@ -678,6 +941,12 @@ pub enum ReplyTarget {
         chat_jid: String,
         chat_label: String,
         index_1based: usize,
+    },
+    /// Compose a new WhatsApp message / note to a verified chat JID (e.g. `Me (Self)`)
+    /// when `connectors.whatsapp.read_only == false`.
+    WhatsAppCompose {
+        chat_jid: String,
+        chat_label: String,
     },
     /// The target message is on a read-only connector (e.g. WhatsApp with `read_only = true`):
     /// generate a copy-ready reply in prose rather than creating a draft.
@@ -761,6 +1030,33 @@ pub fn resolve_reply_target_grounded(
     }
 
     let wants_email_channel = query_explicitly_requests_email(query);
+    let wants_wa_self = query_explicitly_requests_whatsapp(query)
+        && query_targets_whatsapp_self_chat(query);
+
+    // 1b. Explicit WhatsApp `Me (Self)` note/compose target always binds to the verified self chat
+    //     even when other emails or docs were retrieved to supply content for the note.
+    if wants_wa_self {
+        if let Some(m) = messages.iter().find(|m| {
+            m.connector == "whatsapp" && m.chat_or_folder.eq_ignore_ascii_case("Me (Self)")
+        }) {
+            let clean_jid = m
+                .thread_id
+                .trim()
+                .strip_prefix("wa:")
+                .unwrap_or(m.thread_id.trim());
+            if wa_can_send && clean_jid.contains('@') {
+                return ReplyTarget::WhatsAppCompose {
+                    chat_jid: clean_jid.to_string(),
+                    chat_label: "Me (Self)".to_string(),
+                };
+            }
+            return ReplyTarget::ReadOnlyChannel {
+                connector: "whatsapp".into(),
+                sender_label: "Me (Self)".into(),
+                fallback_email: None,
+            };
+        }
+    }
 
     // 2. If user explicitly asked for an email reply, target the newest non-self email message hit.
     if wants_email_channel {
@@ -994,7 +1290,9 @@ pub fn build_user_context_prompt(
                 }
                 parts.push(note);
             }
-            ReplyTarget::WhatsAppReply { .. } | ReplyTarget::None => {}
+            ReplyTarget::WhatsAppReply { .. }
+            | ReplyTarget::WhatsAppCompose { .. }
+            | ReplyTarget::None => {}
         }
     }
 
@@ -1726,5 +2024,90 @@ mod tests {
         assert_eq!(ocfg.synth_model_for(true, &["qwen3.5:2b".into()]), "qwen3.5:2b");
         ocfg.deep_chat_model = None;
         assert_eq!(ocfg.synth_model_for(true, &avail), "qwen3.5:2b");
+    }
+
+    #[test]
+    fn whatsapp_self_note_intent_extraction_and_routing_work_without_false_web_search() {
+        let q = "can you save this url as a note to self on whatsapp?https://takshashila.org.in/content/publications/20260807-why-is-china-giving-away-its-ai-models.html";
+        assert!(wants_email_draft(q));
+        assert!(query_targets_whatsapp_self_chat(q));
+        assert!(!wants_web_enrichment(q));
+
+        let spec = extract_direct_self_note_spec(q).expect("direct self-note must extract URL");
+        assert_eq!(
+            spec.body,
+            "https://takshashila.org.in/content/publications/20260807-why-is-china-giving-away-its-ai-models.html"
+        );
+
+        // Quoted/colon literal notes extract cleanly.
+        let colon = extract_direct_self_note_spec("note to self on whatsapp: pick up coffee beans")
+            .expect("colon self-note should extract");
+        assert_eq!(colon.body, "pick up coffee beans");
+
+        // Retrieval/summarization self-notes bypass Tier-0 so full synthesis runs instead.
+        assert!(extract_direct_self_note_spec(
+            "summarize my latest email from KIRAN and save as a note to self on whatsapp"
+        )
+        .is_none());
+
+        // Past-tense lookup questions must NEVER trigger outbound draft/self-note.
+        for lookup in [
+            "what note did i save on whatsapp?",
+            "show the url i saved to myself on whatsapp",
+            "did i send a message to myself on whatsapp?",
+        ] {
+            assert!(!wants_email_draft(lookup), "false positive draft on `{lookup}`");
+            assert!(extract_direct_self_note_spec(lookup).is_none());
+        }
+
+        // Legitimate web verification queries still trigger web enrichment.
+        assert!(wants_web_enrichment(
+            "check the official website for KIRAN patient assistance eligibility"
+        ));
+
+        // Grounded target resolution binds `Me (Self)` even when an email hit is [M1].
+        let email_m1 = MessageHit {
+            id: "email:1".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t1".into(),
+            sender: "KIRAN <kiran@example.org>".into(),
+            subject: "PAP Update".into(),
+            sent_at: 100,
+            sensitivity: "private_local".into(),
+            snippet: "Your order is confirmed.".into(),
+            attachments: Vec::new(),
+            score: 10.0,
+            archived: false,
+            mail_category: "personal".into(),
+        };
+        let self_wa = MessageHit {
+            id: "wa:self:1".into(),
+            connector: "whatsapp".into(),
+            chat_or_folder: "Me (Self)".into(),
+            thread_id: "wa:917022252128@s.whatsapp.net".into(),
+            sender: "Me".into(),
+            subject: String::new(),
+            sent_at: 90,
+            sensitivity: "private_local".into(),
+            snippet: "note".into(),
+            attachments: Vec::new(),
+            score: 1.0,
+            archived: false,
+            mail_category: String::new(),
+        };
+        let target = resolve_reply_target_grounded(
+            "summarize my latest KIRAN email and save it as a note to self on whatsapp",
+            &[email_m1, self_wa],
+            true,
+            Some("me@example.com"),
+        );
+        assert_eq!(
+            target,
+            ReplyTarget::WhatsAppCompose {
+                chat_jid: "917022252128@s.whatsapp.net".into(),
+                chat_label: "Me (Self)".into(),
+            }
+        );
     }
 }
