@@ -36,6 +36,9 @@ pub(crate) struct DagExecutionOutput {
 struct DagStepRecord {
     top_thread_id: Option<String>,
     top_path: Option<String>,
+    /// Matched chunk `start_line` for `top_path` (and sibling paths) so `ReadDocument` can jump
+    /// directly to the relevant section instead of always reading line 1 frontmatter.
+    path_start_lines: HashMap<String, usize>,
     clues: Vec<String>,
 }
 
@@ -151,9 +154,18 @@ async fn run_single_dag_step(
                 .unwrap_or(6)
                 .clamp(1, 8) as usize;
 
-            let hits = search_messages_with_recovery(q, sender, connector, limit, &original_query)
-                .await
-                .unwrap_or_default();
+            let hits = match search_messages_with_recovery(
+                q,
+                sender,
+                connector,
+                limit,
+                &original_query,
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(err) => return empty_out(&truncate_chars(&err, 48), false),
+            };
             let count = hits.len();
             let top_thread_id = hits.first().map(|m| m.thread_id.clone());
             let clues = build_web_deidentify_clues(&[], &hits);
@@ -166,6 +178,7 @@ async fn run_single_dag_step(
                     top_thread_id,
                     top_path: None,
                     clues,
+                    ..Default::default()
                 },
                 messages: hits,
                 ..Default::default()
@@ -230,6 +243,7 @@ async fn run_single_dag_step(
                             top_thread_id: Some(thread_id.clone()),
                             top_path: None,
                             clues,
+                            ..Default::default()
                         },
                         messages: vec![synth_hit],
                         hydrated_thread_id: Some(thread_id),
@@ -264,6 +278,12 @@ async fn run_single_dag_step(
                 .unwrap_or_default();
             let count = hits.len();
             let top_path = hits.first().map(|d| d.path.clone());
+            let mut path_start_lines = HashMap::new();
+            for d in &hits {
+                path_start_lines
+                    .entry(d.path.clone())
+                    .or_insert(d.start_line.max(1));
+            }
             let clues = build_web_deidentify_clues(&hits, &[]);
             DagStepOutcome {
                 step_id: step.id,
@@ -273,6 +293,7 @@ async fn run_single_dag_step(
                 record: DagStepRecord {
                     top_thread_id: None,
                     top_path,
+                    path_start_lines,
                     clues,
                 },
                 docs: hits,
@@ -295,11 +316,20 @@ async fn run_single_dag_step(
             .filter(|s| !s.is_empty()) else {
                 return empty_out("no file to read", true);
             };
-            let start_line = step
+            let explicit_start = step
                 .args
                 .get("start_line")
                 .and_then(Value::as_u64)
                 .map(|n| n.max(1) as usize);
+            let matched_start = records
+                .values()
+                .find_map(|rec| rec.path_start_lines.get(&path).copied())
+                .filter(|&line| line > 1);
+            let start_line = match (explicit_start, matched_start) {
+                (Some(s), _) if s > 1 => Some(s),
+                (_, Some(m)) => Some(m.saturating_sub(4).max(1)),
+                (other, None) => other,
+            };
             match ipc_call_resilient(&DaemonRequest::ReadDocument {
                 path: path.clone(),
                 start_line,
@@ -312,10 +342,6 @@ async fn run_single_dag_step(
                 Ok(DaemonResponse::DocumentContent(doc)) => {
                     let normalized = normalize_doc_body_for_llm(&doc.source_type, &doc.content);
                     let excerpt = truncate_chars(&normalized, 2600);
-                    let evidence = format!(
-                        "[Step {} · {} L{}-{}]\n{}",
-                        step.id, doc.path, doc.start_line, doc.end_line, excerpt
-                    );
                     let hit = DocumentHit {
                         path: doc.path.clone(),
                         title: std::path::Path::new(&doc.path)
@@ -340,9 +366,9 @@ async fn run_single_dag_step(
                             top_thread_id: None,
                             top_path: Some(doc.path),
                             clues: Vec::new(),
+                            ..Default::default()
                         },
                         docs: vec![hit],
-                        extra_evidence: Some(evidence),
                         hydrated_doc_path: Some(hydrated_path),
                         ..Default::default()
                     }
@@ -594,6 +620,7 @@ where
             break;
         }
 
+        let mut running_steps: HashMap<String, Instant> = HashMap::new();
         let mut join_set = JoinSet::new();
         for step in ready {
             if step.tool == PlanTool::SearchWeb && has_pre_web {
@@ -609,6 +636,7 @@ where
             if step.tool == PlanTool::SearchWeb {
                 output.attempted_web = true;
             }
+            running_steps.insert(step.id.clone(), Instant::now());
             on_event(AgentEvent::PlanStepUpdated {
                 step_id: step.id.clone(),
                 status: PlanStepStatus::Running,
@@ -627,7 +655,8 @@ where
 
             let step_id_timeout = step.id.clone();
             let step_timeout = if step.tool == PlanTool::SearchWeb {
-                std::time::Duration::from_secs(25)
+                // Allow enough headroom for `DeidentifyForWeb` + up to 2 Tavily calls.
+                std::time::Duration::from_secs(45)
             } else {
                 std::time::Duration::from_secs(18)
             };
@@ -666,8 +695,20 @@ where
         let mut wave_results: Vec<DagStepOutcome> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             if let Ok(res) = joined {
+                running_steps.remove(&res.step_id);
                 wave_results.push(res);
             }
+        }
+        // Any task that panicked/aborted still gets a terminal Failed event + empty record so UI
+        // plan cards never spin forever and dependent waves don't deadlock.
+        for (step_id, started) in running_steps {
+            on_event(AgentEvent::PlanStepUpdated {
+                step_id: step_id.clone(),
+                status: PlanStepStatus::Failed,
+                summary: Some("step aborted".into()),
+                elapsed_ms: Some(started.elapsed().as_millis() as u64),
+            });
+            records.insert(step_id, DagStepRecord::default());
         }
         // Sort deterministically by step_id so wave merges are reproducible across runs.
         wave_results.sort_by(|a, b| a.step_id.cmp(&b.step_id));
@@ -735,6 +776,97 @@ where
             summary: Some("upstream step failed".into()),
             elapsed_ms: Some(0),
         });
+    }
+
+    // Axum-inspired External Goal-Holder + ESPA FusedSearch recovery gate:
+    // deterministically verify that every explicitly named filename in the user's query was
+    // retrieved AND hydrated; if any named file was missed or left unhydrated, fetch it in one
+    // bounded parallel batch before local synthesis.
+    let explicit_files = crate::planner::extract_explicit_filenames(original_query);
+    if !explicit_files.is_empty() {
+        let mut missing_files = Vec::new();
+        for fname in explicit_files {
+            let fl = fname.to_ascii_lowercase();
+            let already_hydrated = output.hydrated_docs.iter().any(|p| {
+                p.to_ascii_lowercase().ends_with(&fl)
+                    || std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&fname))
+            });
+            if !already_hydrated {
+                missing_files.push(fname);
+            }
+        }
+        if !missing_files.is_empty() {
+            let mut rec_set = JoinSet::new();
+            for fname in missing_files.into_iter().take(3) {
+                let existing_match = output
+                    .docs
+                    .iter()
+                    .find(|d| {
+                        std::path::Path::new(&d.path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&fname))
+                    })
+                    .map(|d| (d.path.clone(), d.start_line));
+                rec_set.spawn(async move {
+                    let target = if let Some(pair) = existing_match {
+                        Some(pair)
+                    } else {
+                        let hits = search_documents_with_recovery(&fname, None, true, 3)
+                            .await
+                            .unwrap_or_default();
+                        hits.into_iter()
+                            .find(|d| {
+                                std::path::Path::new(&d.path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&fname))
+                            })
+                            .map(|d| (d.path, d.start_line))
+                    };
+                    let (path, start_line) = target?;
+                    let read_start = Some(start_line.saturating_sub(4).max(1));
+                    let resp = ipc_call_resilient(&DaemonRequest::ReadDocument {
+                        path: path.clone(),
+                        start_line: read_start,
+                        max_chars: Some(3200),
+                        allow_private: true,
+                        wrap_untrusted: false,
+                    })
+                    .await
+                    .ok()?;
+                    let DaemonResponse::DocumentContent(doc) = resp else {
+                        return None;
+                    };
+                    let normalized = normalize_doc_body_for_llm(&doc.source_type, &doc.content);
+                    let excerpt = truncate_chars(&normalized, 2600);
+                    let title = std::path::Path::new(&doc.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&doc.path)
+                        .to_string();
+                    Some(DocumentHit {
+                        path: doc.path,
+                        title,
+                        source_type: doc.source_type,
+                        sensitivity: doc.sensitivity,
+                        start_line: doc.start_line,
+                        end_line: doc.end_line,
+                        snippet: excerpt,
+                        score: 99.0,
+                    })
+                });
+            }
+            while let Some(Ok(Some(hit))) = rec_set.join_next().await {
+                if !output.hydrated_docs.contains(&hit.path) {
+                    output.hydrated_docs.push(hit.path.clone());
+                }
+                output.docs.insert(0, hit);
+            }
+        }
     }
 
     output

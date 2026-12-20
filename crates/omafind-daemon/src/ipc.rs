@@ -320,6 +320,7 @@ async fn dispatch_request(
             archived,
             allow_private,
             limit,
+            prefer_recent,
         } => {
             let q_vec = if query.trim().is_empty() {
                 None
@@ -365,6 +366,11 @@ async fn dispatch_request(
                         archived,
                         allow_private,
                         limit,
+                        order: if prefer_recent {
+                            omafind_core::db::MessageOrder::NewestRelevant
+                        } else {
+                            omafind_core::db::MessageOrder::Relevance
+                        },
                     },
                 )?;
                 if hits.is_empty() {
@@ -993,6 +999,46 @@ async fn dispatch_request(
             .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::Ok)
         }
+        DaemonRequest::SearchMemoryFacts {
+            query,
+            allow_private,
+            limit,
+        } => {
+            let st = Arc::clone(&state);
+            let facts = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                db.search_memory_facts(&query, allow_private, limit)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MemoryFacts { facts })
+        }
+        DaemonRequest::ListMemoryFacts { limit } => {
+            let st = Arc::clone(&state);
+            let lim = limit.unwrap_or(40);
+            let facts = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                db.list_memory_facts(lim)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MemoryFacts { facts })
+        }
+        DaemonRequest::ConsolidateMemory { full_rescan } => {
+            let st = Arc::clone(&state);
+            let stats = tokio::task::spawn_blocking(move || {
+                let db = st.db.lock().map_err(|e| e.to_string())?;
+                let (m_cap, d_cap, t_cap) = if full_rescan {
+                    (2000, 8000, 50)
+                } else {
+                    (250, 120, 40)
+                };
+                db.consolidate_episodic_memory(m_cap, d_cap, t_cap, full_rescan)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::MemoryConsolidated(stats))
+        }
         DaemonRequest::ListRemoteAudit { limit, status } => {
             let st = Arc::clone(&state);
             let lim = limit.unwrap_or(100);
@@ -1048,6 +1094,16 @@ async fn dispatch_request(
                 &state, &spec, ctx, None, 0,
             )
             .await;
+            Ok(DaemonResponse::ProtocolRunOutcome { run })
+        }
+        DaemonRequest::ResumeProtocol { run_id } => {
+            let run = crate::command_centre::protocol_executor::resume_protocol_run(
+                &state,
+                run_id.as_deref(),
+                None,
+                None,
+            )
+            .await?;
             Ok(DaemonResponse::ProtocolRunOutcome { run })
         }
         DaemonRequest::MailStats => {

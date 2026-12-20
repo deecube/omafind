@@ -8,8 +8,8 @@ use super::ask_supervisor::{handle_ask, handle_ask_clean, handle_ask_sessions, A
 use super::gate::{PendingAction, PendingChallenge};
 use super::parser::{extract_code_from_quoted_reply, RemoteCommand};
 use super::protocol_executor::{
-    handle_protocol_draft_revision, handle_protocol_list_wa, handle_protocol_run_wa,
-    handle_tray_command,
+    handle_protocol_draft_revision, handle_protocol_list_wa, handle_protocol_resume_wa,
+    handle_protocol_run_wa, handle_tray_command,
 };
 use super::save_executor::{execute_save_media, handle_save_media_request};
 use super::{
@@ -18,6 +18,7 @@ use super::{
 use crate::agy_planner::{find_agy_binary, scrub_sensitive_child_env};
 use crate::approvals::{
     draft_content_digest, lookup_pending_approval_challenge, resolve_draft,
+    resolve_draft_with_digest,
 };
 use crate::full_scan;
 use crate::ipc::sync_email_now;
@@ -97,6 +98,40 @@ pub(super) async fn drain_pipe_bounded<R: AsyncRead + Unpin>(
 
     if !overflowed {
         return head;
+    }
+    // Trim partial trailing UTF-8 multibyte sequence on `head` and leading continuation bytes
+    // (`10xxxxxx`) on `tail` so the middle-omitted splice never corrupts UTF-8 characters.
+    let mut head_end = head.len();
+    for back in 1..=3 {
+        if head_end < back {
+            break;
+        }
+        let b = head[head_end - back];
+        if (b & 0b1100_0000) != 0b1000_0000 {
+            let expected = if b < 0x80 {
+                1
+            } else if (b & 0b1110_0000) == 0b1100_0000 {
+                2
+            } else if (b & 0b1111_0000) == 0b1110_0000 {
+                3
+            } else if (b & 0b1111_1000) == 0b1111_0000 {
+                4
+            } else {
+                1
+            };
+            if back < expected {
+                head_end -= back;
+            }
+            break;
+        }
+    }
+    head.truncate(head_end);
+    while let Some(&front) = tail.front() {
+        if (front & 0b1100_0000) == 0b1000_0000 {
+            tail.pop_front();
+        } else {
+            break;
+        }
     }
     let marker = b"\n... [output middle omitted] ...\n";
     let mut combined = Vec::with_capacity(head.len() + marker.len() + tail.len());
@@ -323,6 +358,7 @@ pub(super) async fn dispatch_command(
         RemoteCommand::ProtocolList => "/p list",
         RemoteCommand::ProtocolRun { .. } => "/p",
         RemoteCommand::ProtocolRevise { .. } => "/p revise",
+        RemoteCommand::ProtocolResume { .. } => "/p resume",
         RemoteCommand::Unknown { .. } => "/unknown",
     };
 
@@ -573,6 +609,9 @@ pub(super) async fn dispatch_command(
         } => {
             handle_protocol_run_wa(&state, &env, &name, note, dry_run, started).await;
         }
+        RemoteCommand::ProtocolResume { run_id } => {
+            handle_protocol_resume_wa(&state, &env, run_id, started).await;
+        }
         RemoteCommand::ProtocolRevise {
             run_id,
             instruction,
@@ -763,7 +802,7 @@ fn build_help_text(state: &DaemonState) -> String {
         "• Send/forward photos, PDFs or docs here to stage them automatically in your drop tray".to_string(),
         "• `/tray` · `/tray clear` — inspect or empty recently staged media before running a save/protocol".to_string(),
         "• `/save [folder]` (`/drop`) — save attached or swipe-replied files to disk + OCR & index immediately *(default `~/Downloads/omafind/`, add `--overwrite` to replace)*".to_string(),
-        "• `/p <name> [note]` or `implement protocol <name>` — run a multi-step TOML workflow over staged files, emails & drafts *(try `/p --dry-run <name>` first, `/p list` to see recipes)*".to_string(),
+        "• `/p <name> [note]` or `implement protocol <name>` — run a multi-step TOML workflow over staged files, emails & drafts *(try `/p --dry-run <name>` first, `/p list` to see recipes, `/p resume [run_id]` retries a failed run from its failed step)*".to_string(),
     ];
 
     if !protocols.is_empty() {
@@ -1438,7 +1477,17 @@ async fn execute_confirmed_challenge(
                 return;
             }
             let approval_challenge = lookup_pending_approval_challenge(state, &draft_id);
-            match resolve_draft(state, &draft_id, true, approval_challenge).await {
+            // Digest verification + claim happen atomically inside `claim_draft_for_send_checked`
+            // (zero TOCTOU window between `/ok` digest check and SMTP/WhatsApp dispatch).
+            match resolve_draft_with_digest(
+                state,
+                &draft_id,
+                true,
+                approval_challenge,
+                Some(content_digest.as_str()),
+            )
+            .await
+            {
                 Ok(out) => {
                     if let Ok(db) = state.db.lock() {
                         let _ = db.update_protocol_run_outcome_by_draft(
@@ -1684,8 +1733,10 @@ async fn execute_shell_command(
         }
     };
 
+    // Use non-login `bash -c` so `~/.bash_profile` / `~/.profile` cannot inject unexpected env
+    // state or stall non-interactive remote shell commands.
     let mut cmd = Command::new("/bin/bash");
-    cmd.args(["-lc", command])
+    cmd.args(["-c", command])
         .current_dir(&workdir)
         .env("HOME", home_dir());
 

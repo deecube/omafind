@@ -35,7 +35,7 @@ use omafind_core::whatsapp_fmt::markdown_to_whatsapp;
 use parser::{parse_quoted_daemon_followup, parse_remote_command};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -292,12 +292,17 @@ pub(super) fn notify_desktop(state: &DaemonState, urgency: &str, title: &str, bo
         return;
     }
     let clean_body = redact_secrets(body);
-    let _ = StdCommand::new("notify-send")
-        .args(["-a", "omafind", "-u", urgency, "--", title, &clean_body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let urg = urgency.to_string();
+    let title_owned = title.to_string();
+    tokio::spawn(async move {
+        let _ = tokio::process::Command::new("notify-send")
+            .args(["-a", "omafind", "-u", &urg, "--", &title_owned, &clean_body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    });
 }
 
 #[cfg(test)]

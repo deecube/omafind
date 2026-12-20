@@ -234,11 +234,13 @@ pub async fn resolve_dialogue_turn(
 
     let structural = resolve_structural_fallback(trimmed, memory, explicit_continue);
 
-    // Fast skip of LLM call when:
+    // Fast skip of the ~3.8s CPU LLM dialogue classifier when:
+    // - Structural rules already resolved an unambiguous PinDoc / PinThread / TransformPrevious, OR
     // - Ollama isn't enabled/passed, OR
     // - There are no prior Q&A turns yet (only pre-seeded unit-test memory), OR
     // - Structural guard already proved an unambiguous explicit entity switch (e.g. `from KIRAN` or `foo.py`).
-    if ollama.is_none()
+    if structural.mode != DialogueMode::FreshSearch
+        || ollama.is_none()
         || memory.turns.is_empty()
         || has_explicit_topic_switch(trimmed, &memory.active_docs)
     {
@@ -459,17 +461,45 @@ pub fn resolve_structural_fallback(
         return build_pin_thread_decision(trimmed, memory, needs_web);
     }
 
-    // 2. Pure answer transformation (`"make that shorter"`, `"in 3 bullet points"`, `"translate to Hindi"`)
+    // 2. Pure answer transformation (`"make that shorter"`, `"format that as a 2-bullet summary"`,
+    //    `"in 3 bullet points"`, `"as a table"`, `"translate to Hindi"`)
+    let mentions_format_target = lower.contains("bullet")
+        || lower.contains("table")
+        || lower.contains("markdown")
+        || lower.contains("json")
+        || lower.contains("csv")
+        || lower.contains("one sentence")
+        || lower.contains("one line")
+        || lower.contains("tldr")
+        || lower.contains("tl;dr");
+    let refers_to_prior = tokens
+        .iter()
+        .any(|t| matches!(*t, "that" | "it" | "this" | "above" | "previous" | "answer"));
     let is_pure_transform = !memory.turns.is_empty()
         && !has_doc_noun
+        && !pivots_to_messages(trimmed)
         && (lower.starts_with("make it ")
             || lower.starts_with("make that ")
-            || lower.starts_with("rewrite ")
+            || lower.starts_with("format it ")
+            || lower.starts_with("format that ")
+            || lower.starts_with("format this ")
+            || lower.starts_with("format as ")
             || lower.starts_with("reformat ")
+            || lower.starts_with("rewrite ")
             || lower.starts_with("translate ")
+            || lower.starts_with("condense ")
+            || lower.starts_with("shorten ")
+            || lower.starts_with("turn that into ")
+            || lower.starts_with("turn it into ")
+            || lower.starts_with("convert that ")
+            || lower.starts_with("convert it ")
+            || lower.starts_with("put that ")
+            || lower.starts_with("put it in ")
             || lower == "shorter"
+            || lower == "more concise"
             || lower == "summarize that"
-            || lower.contains("bullet points") && tokens.len() <= 7);
+            || lower == "summarize it"
+            || (mentions_format_target && tokens.len() <= 10 && (refers_to_prior || tokens.len() <= 6)));
     if is_pure_transform {
         return DialogueDecision {
             mode: DialogueMode::TransformPrevious,
@@ -499,8 +529,22 @@ pub fn resolve_structural_fallback(
         let explicit_swipe_doc_followup = explicit_continue
             && memory.active_threads.is_empty()
             && !is_general_trivia_switch(&lower);
+        // Content-overlap continuity for TUI follow-ups (where `explicit_continue` is false):
+        // e.g. Turn 1 "Summarize vendor_contacts.json" -> Turn 2 "Which vendor renews sooner and
+        // who is their account manager?" overlaps `vendor` (doc stem) and `account`/`manager`/`renew`
+        // (prior answer) while staying inside the same document session.
+        let content_overlap_doc_followup = memory.active_threads.is_empty()
+            && !memory.turns.is_empty()
+            && !is_general_trivia_switch(&lower)
+            && !needs_web
+            && overlaps_active_doc_or_last_turn(&tokens, &doc_stem, memory.turns.last());
 
-        if definite_doc_ref || pronoun_doc_ref || section_followup || explicit_swipe_doc_followup {
+        if definite_doc_ref
+            || pronoun_doc_ref
+            || section_followup
+            || explicit_swipe_doc_followup
+            || content_overlap_doc_followup
+        {
             let kw = clean_section_search_keywords(trimmed);
             return build_pin_doc_decision(trimmed, &doc_path, kw, needs_web);
         }
@@ -865,6 +909,56 @@ fn doc_extension_lower(path: &str) -> String {
         .unwrap_or_default()
 }
 
+fn overlaps_active_doc_or_last_turn(
+    query_tokens: &[&str],
+    doc_stem: &HashSet<String>,
+    last_turn: Option<&(String, String)>,
+) -> bool {
+    let q_distinctive: Vec<&str> = query_tokens
+        .iter()
+        .copied()
+        .filter(|t| {
+            t.len() >= 4
+                && !is_common_english_stopword(t)
+                && !CONVERSATIONAL_FRAMING_WORDS.contains(t)
+                && !DOC_CONTAINER_NOUNS.contains(t)
+        })
+        .collect();
+    if q_distinctive.is_empty() {
+        return false;
+    }
+    // 1. Direct match against the active document's filename stem (e.g. `vendor` <-> `vendor_contacts.json`).
+    let stem_hit = q_distinctive.iter().any(|qt| {
+        doc_stem.iter().any(|st| {
+            st.len() >= 4 && (st == qt || st.starts_with(qt) || qt.starts_with(st.as_str()))
+        })
+    });
+    if stem_hit {
+        return true;
+    }
+    // 2. Strong content overlap (>=2 distinctive terms) with the immediately preceding turn's Q&A.
+    if let Some((prev_q, prev_a)) = last_turn {
+        let prev_lower = format!("{prev_q} {prev_a}").to_ascii_lowercase();
+        let prev_tokens: HashSet<&str> = prev_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 4 && !is_common_english_stopword(t))
+            .collect();
+        let overlap = q_distinctive
+            .iter()
+            .filter(|qt| {
+                prev_tokens.iter().any(|pt| {
+                    *pt == **qt
+                        || (pt.len() >= 5 && qt.len() >= 5 && (pt.starts_with(*qt) || qt.starts_with(*pt)))
+                })
+            })
+            .count();
+        if overlap >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 fn filename_tokens(path: &str) -> HashSet<String> {
     doc_basename(path)
         .to_ascii_lowercase()
@@ -945,5 +1039,33 @@ mod tests {
         let mail = resolve_structural_fallback("check my latest KIRAN email", &mem, true);
         assert_eq!(mail.mode, DialogueMode::FreshSearch);
         assert_eq!(mail.pinned_doc_path, None);
+    }
+
+    #[test]
+    fn tui_multiturn_doc_followup_and_bullet_format_stay_pinned() {
+        let mut mem = ConversationMemory::default();
+        mem.active_docs
+            .push("/home/deecube/Documents/vendor_contacts.json".into());
+        mem.record_turn(
+            "Summarize vendor_contacts.json",
+            "CloudOne Hosting: Account manager Alex Rivera, SLA 99.95%, renewal 2026-12-15. Northstar Analytics: Account manager Priya Nair, SLA 99.90%, renewal 2027-01-31.",
+        );
+
+        // Turn 2 in TUI (`explicit_continue = false`): overlaps `vendor` + `account`/`manager`/`renew`.
+        let d2 = resolve_structural_fallback(
+            "Which vendor renews sooner and who is their account manager?",
+            &mem,
+            false,
+        );
+        assert_eq!(d2.mode, DialogueMode::PinDoc);
+        assert_eq!(
+            d2.pinned_doc_path.as_deref(),
+            Some("/home/deecube/Documents/vendor_contacts.json")
+        );
+
+        // Turn 3 in TUI: pure formatting transform must NEVER trigger FreshSearch!
+        let d3 = resolve_structural_fallback("Format that as a 2-bullet summary", &mem, false);
+        assert_eq!(d3.mode, DialogueMode::TransformPrevious);
+        assert_eq!(d3.trace_note.as_deref(), Some("context → prior answer"));
     }
 }

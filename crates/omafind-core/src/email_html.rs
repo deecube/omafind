@@ -176,7 +176,8 @@ fn is_hidden_preheader_tag(raw_tag: &str) -> bool {
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .map(|c| c.to_ascii_lowercase())
-        .collect();
+        .collect::<String>()
+        .replace("!important", "");
     compact.contains("display:none")
         || compact.contains("visibility:hidden")
         || compact.contains("mso-hide:all")
@@ -343,11 +344,15 @@ pub fn html_to_text(html: &str) -> String {
                      active_anchor_text: &mut String,
                      s: &str| {
         if active_href.is_some() {
-            active_anchor_text.push_str(s);
+            if active_anchor_text.len() < 4_096 {
+                active_anchor_text.push_str(s);
+            }
             return;
         }
         if in_cell {
-            current_cell.push_str(s);
+            if current_cell.len() < 8_192 {
+                current_cell.push_str(s);
+            }
             return;
         }
         for c in s.chars() {
@@ -584,7 +589,26 @@ pub fn html_to_text(html: &str) -> String {
                         if in_tr {
                             // Nested layout table inside a `<td>` — flush outer buffered cell text
                             // directly so we don't jam nested layout content into one pipe row.
-                            if in_cell && !current_cell.trim().is_empty() {
+                            // Flush any unclosed `<a>` label at EOF so trailing link prose is never dropped.
+    if active_href.is_some() && !active_anchor_text.trim().is_empty() {
+        let label = active_anchor_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        active_anchor_text.clear();
+        active_href = None;
+        push_text(
+            &mut out,
+            &mut out_chars,
+            in_cell,
+            &mut current_cell,
+            &active_href,
+            &mut active_anchor_text,
+            &label,
+        );
+    }
+
+    if in_cell && !current_cell.trim().is_empty() {
                                 tr_cells.push(std::mem::take(&mut current_cell));
                             }
                             flush_row(&mut out, &mut out_chars, &mut tr_cells);
@@ -600,7 +624,26 @@ pub fn html_to_text(html: &str) -> String {
                 "tr" => {
                     if !is_closing && !is_self_closing {
                         if in_tr {
-                            if in_cell && !current_cell.trim().is_empty() {
+                            // Flush any unclosed `<a>` label at EOF so trailing link prose is never dropped.
+    if active_href.is_some() && !active_anchor_text.trim().is_empty() {
+        let label = active_anchor_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        active_anchor_text.clear();
+        active_href = None;
+        push_text(
+            &mut out,
+            &mut out_chars,
+            in_cell,
+            &mut current_cell,
+            &active_href,
+            &mut active_anchor_text,
+            &label,
+        );
+    }
+
+    if in_cell && !current_cell.trim().is_empty() {
                                 tr_cells.push(std::mem::take(&mut current_cell));
                             }
                             flush_row(&mut out, &mut out_chars, &mut tr_cells);
@@ -765,6 +808,25 @@ pub fn html_to_text(html: &str) -> String {
             &active_href,
             &mut active_anchor_text,
             s,
+        );
+    }
+
+    // Flush any unclosed `<a>` label at EOF so trailing link prose is never dropped.
+    if active_href.is_some() && !active_anchor_text.trim().is_empty() {
+        let label = active_anchor_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        active_anchor_text.clear();
+        active_href = None;
+        push_text(
+            &mut out,
+            &mut out_chars,
+            in_cell,
+            &mut current_cell,
+            &active_href,
+            &mut active_anchor_text,
+            &label,
         );
     }
 

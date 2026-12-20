@@ -15,7 +15,7 @@ use omafind_core::audit::append_audit;
 use omafind_core::config::{PlannerConfig, PlannerMode};
 use omafind_core::paths::{ensure_secure_dir, home_dir, runtime_dir};
 use omafind_core::planner::{
-    build_blind_planner_prompt, execution_plan_from_local_query_plan,
+    build_blind_planner_prompt, compile_deterministic_plan, execution_plan_from_local_query_plan,
     parse_and_validate_execution_plan, plan_query_local, pseudonymize_for_cloud_planner,
     ExecutionPlan,
 };
@@ -62,8 +62,14 @@ struct WarmAgySession {
 
 impl WarmAgySession {
     async fn kill_quietly(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id().filter(|&p| p > 1) {
+            unsafe {
+                let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), self.child.wait()).await;
     }
 }
 
@@ -130,6 +136,9 @@ pub struct AgyPlannerWorker {
     fast_session: AsyncMutex<Option<WarmAgySession>>,
     deep_session: AsyncMutex<Option<WarmAgySession>>,
     fallback_session: AsyncMutex<Option<WarmAgySession>>,
+    /// Live warm-session PIDs tracked outside the async turn mutexes so `shutdown()` can kill
+    /// active process groups immediately without deadlocking on an in-flight planning turn.
+    active_pids: StdMutex<std::collections::HashSet<u32>>,
     /// Primary models currently in quota cooldown (`model -> skip until`).
     exhausted_until: StdMutex<HashMap<String, Instant>>,
     /// Account-compatible substitutes auto-discovered when `agy` rejects a model with
@@ -143,23 +152,67 @@ impl Default for AgyPlannerWorker {
     }
 }
 
+const OVERRIDE_KV_PREFIX: &str = "agy_planner_override:";
+
 impl AgyPlannerWorker {
     pub fn new() -> Self {
         Self {
             fast_session: AsyncMutex::new(None),
             deep_session: AsyncMutex::new(None),
             fallback_session: AsyncMutex::new(None),
+            active_pids: StdMutex::new(std::collections::HashSet::new()),
             exhausted_until: StdMutex::new(HashMap::new()),
             account_overrides: StdMutex::new(HashMap::new()),
         }
     }
 
-    pub async fn shutdown(&self) {
-        for slot in [&self.fast_session, &self.deep_session, &self.fallback_session] {
-            if let Some(mut sess) = slot.lock().await.take() {
-                sess.kill_quietly().await;
+    fn register_pid(&self, sess: &WarmAgySession) {
+        if let Some(pid) = sess.child.id().filter(|&p| p > 1) {
+            if let Ok(mut set) = self.active_pids.lock() {
+                set.insert(pid);
             }
         }
+    }
+
+    fn unregister_pid(&self, sess: &WarmAgySession) {
+        if let Some(pid) = sess.child.id() {
+            if let Ok(mut set) = self.active_pids.lock() {
+                set.remove(&pid);
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        // 1. Immediately SIGKILL every tracked `agy` process group without waiting on turn mutexes,
+        //    so an in-flight turn unblocks instantly instead of deadlocking shutdown.
+        let pids: Vec<u32> = self
+            .active_pids
+            .lock()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        #[cfg(unix)]
+        for pid in pids {
+            if pid > 1 {
+                unsafe {
+                    let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
+        // 2. Reap any idle or newly-unblocked session handles concurrently under a short budget.
+        async fn reap_slot(slot: &AsyncMutex<Option<WarmAgySession>>) {
+            if let Ok(mut guard) =
+                tokio::time::timeout(Duration::from_millis(400), slot.lock()).await
+            {
+                if let Some(mut sess) = guard.take() {
+                    sess.kill_quietly().await;
+                }
+            }
+        }
+        tokio::join!(
+            reap_slot(&self.fast_session),
+            reap_slot(&self.deep_session),
+            reap_slot(&self.fallback_session),
+        );
     }
 
     fn is_in_cooldown(&self, model: &str) -> bool {
@@ -209,9 +262,46 @@ impl AgyPlannerWorker {
         }
     }
 
+    /// Loads any previously discovered account-model overrides from SQLCipher `kv_state` so
+    /// `prewarm_if_enabled()` spawns the actual working model immediately after daemon restart
+    /// instead of wasting a cold fail+fallback cycle. Honors persisted timestamps so stale
+    /// overrides expire cleanly instead of sticking across restarts forever.
+    pub fn load_persisted_overrides(&self, db: &omafind_core::db::IndexDb, cfg: &PlannerConfig) {
+        let ttl_secs = cfg.quota_cooldown_secs.clamp(1800, 86_400);
+        let now = omafind_core::util::unix_secs();
+        for configured in [cfg.fast_model.trim(), cfg.model.trim()] {
+            if configured.is_empty() {
+                continue;
+            }
+            let key = format!("{OVERRIDE_KV_PREFIX}{configured}");
+            if let Ok(Some(raw)) = db.get_kv(&key) {
+                let raw_t = raw.trim();
+                if raw_t.is_empty() {
+                    continue;
+                }
+                let (resolved, remaining_secs) = match raw_t.rsplit_once('|') {
+                    Some((m, ts_s)) => match ts_s.parse::<i64>() {
+                        Ok(saved_ts) => {
+                            let age = now.saturating_sub(saved_ts).max(0) as u64;
+                            if age >= ttl_secs {
+                                continue;
+                            }
+                            (m.trim(), ttl_secs.saturating_sub(age))
+                        }
+                        Err(_) => (raw_t, ttl_secs),
+                    },
+                    None => (raw_t, ttl_secs),
+                };
+                if !resolved.is_empty() && !resolved.eq_ignore_ascii_case(configured) {
+                    self.set_override(configured, resolved, Duration::from_secs(remaining_secs.max(60)));
+                }
+            }
+        }
+    }
+
     /// Pre-spawns the fast `agy` language-server session in the background after daemon startup
-    /// so the user's very first planned query skips the ~6s cold-start penalty. If the fast model
-    /// is in quota cooldown, pre-warms the fallback model instead.
+    /// so the user's very first planned query skips the ~6s cold-start penalty. Honors any
+    /// persisted `account_override` or quota cooldown so we never pre-warm an invalid model.
     pub async fn prewarm_if_enabled(&self, cfg: &PlannerConfig) {
         if !matches!(cfg.mode, PlannerMode::Adaptive | PlannerMode::Always) {
             return;
@@ -221,17 +311,20 @@ impl AgyPlannerWorker {
         };
         let fast = cfg.fast_model.trim();
         let fallback = cfg.fallback_model.trim();
-        let (slot, model) = if !fast.is_empty() && self.is_in_cooldown(fast) && !fallback.is_empty() {
-            (&self.fallback_session, fallback)
+        let (slot, model) = if let Some(alt) = self.active_override(fast) {
+            (&self.fallback_session, alt)
+        } else if !fast.is_empty() && self.is_in_cooldown(fast) && !fallback.is_empty() {
+            (&self.fallback_session, fallback.to_string())
         } else {
-            (&self.fast_session, fast)
+            (&self.fast_session, fast.to_string())
         };
         if model.is_empty() {
             return;
         }
         let mut guard = slot.lock().await;
         if guard.is_none() {
-            if let Ok(fresh) = spawn_warm_session(&agy_bin, model) {
+            if let Ok(fresh) = spawn_warm_session(&agy_bin, &model) {
+                self.register_pid(&fresh);
                 *guard = Some(fresh);
             }
         }
@@ -249,6 +342,7 @@ impl AgyPlannerWorker {
                 .is_some_and(|s| s.last_used.elapsed() >= ttl);
             if expired {
                 if let Some(mut sess) = guard.take() {
+                    self.unregister_pid(&sess);
                     sess.kill_quietly().await;
                 }
             }
@@ -474,9 +568,11 @@ impl AgyPlannerWorker {
         };
         if needs_respawn {
             if let Some(mut old) = guard.take() {
+                self.unregister_pid(&old);
                 old.kill_quietly().await;
             }
             let fresh = spawn_warm_session(agy_bin, model).map_err(PlanTurnError::Spawn)?;
+            self.register_pid(&fresh);
             *guard = Some(fresh);
         }
 
@@ -494,12 +590,14 @@ impl AgyPlannerWorker {
             }
             Ok(Err(err)) => {
                 if let Some(mut broken) = guard.take() {
+                    self.unregister_pid(&broken);
                     broken.kill_quietly().await;
                 }
                 Err(err)
             }
             Err(_) => {
                 if let Some(mut stalled) = guard.take() {
+                    self.unregister_pid(&stalled);
                     stalled.kill_quietly().await;
                 }
                 Err(PlanTurnError::Timeout(format!(
@@ -600,10 +698,20 @@ pub(crate) fn scrub_sensitive_child_env(cmd: &mut Command) {
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "TAVILY_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HF_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
         "GITHUB_TOKEN",
         "GH_TOKEN",
+        "GITLAB_TOKEN",
     ] {
         cmd.env_remove(var);
     }
@@ -615,6 +723,8 @@ fn spawn_warm_session(agy_bin: &PathBuf, model: &str) -> Result<WarmAgySession, 
         .map_err(|e| format!("Failed preparing planner sandbox dir: {e}"))?;
 
     let mut cmd = Command::new(agy_bin);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args([
         "--model",
         model,
@@ -815,6 +925,12 @@ pub async fn handle_plan_query(
         return Err("Planner is disabled (`[planner] mode = \"off\"`).".into());
     }
 
+    // Tier-0 Deterministic Structural Plan Compiler (<0.5ms, zero cloud latency, zero PII):
+    // handles structurally unambiguous multi-file & cross-channel (inbox/WA + file) queries.
+    if let Some(plan) = compile_deterministic_plan(&query, allow_web, deep_plan) {
+        return Ok((plan, "deterministic".to_string()));
+    }
+
     let allow_cloud = !force_local && cfg.planner.mode != PlannerMode::LocalOnly;
 
     if allow_cloud {
@@ -860,6 +976,17 @@ pub async fn handle_plan_query(
         {
             Ok((raw_json, used_model, fallback)) => {
                 if let Some(ref fb) = fallback {
+                    if fb.kind == "unavailable" {
+                        let key = format!("{OVERRIDE_KV_PREFIX}{}", fb.from_model);
+                        let val = format!("{used_model}|{}", omafind_core::util::unix_secs());
+                        let st_kv = Arc::clone(&state);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(db) = st_kv.db.lock() {
+                                let _ = db.set_kv(&key, &val);
+                            }
+                        })
+                        .await;
+                    }
                     if cfg.privacy.audit_log {
                         append_audit(
                             "agy_plan_fallback",
@@ -869,6 +996,18 @@ pub async fn handle_plan_query(
                             ),
                         );
                     }
+                } else {
+                    // Primary model succeeded directly: clear any stale persisted override in DB.
+                    let key = format!("{OVERRIDE_KV_PREFIX}{used_model}");
+                    let st_kv = Arc::clone(&state);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = st_kv.db.lock() {
+                            if db.get_kv(&key).ok().flatten().is_some_and(|v| !v.is_empty()) {
+                                let _ = db.set_kv(&key, "");
+                            }
+                        }
+                    })
+                    .await;
                 }
                 let source = format!("agy:{used_model}");
                 match parse_and_validate_execution_plan(&raw_json, source) {

@@ -8,6 +8,7 @@ use omafind_core::policy::PolicyMatcher;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -17,9 +18,10 @@ fn register_non_excluded_dirs(
     watcher: &mut RecommendedWatcher,
     dir: &Path,
     policy: &PolicyMatcher,
+    cancel: &AtomicBool,
     depth: usize,
 ) {
-    if depth > 24 || policy.is_excluded(dir) {
+    if cancel.load(Ordering::Relaxed) || depth > 24 || policy.is_excluded(dir) {
         return;
     }
     let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
@@ -27,6 +29,9 @@ fn register_non_excluded_dirs(
         return;
     };
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -35,7 +40,7 @@ fn register_non_excluded_dirs(
         }
         let sub = entry.path();
         if !policy.is_excluded(&sub) {
-            register_non_excluded_dirs(watcher, &sub, policy, depth + 1);
+            register_non_excluded_dirs(watcher, &sub, policy, cancel, depth + 1);
         }
     }
 }
@@ -43,10 +48,14 @@ fn register_non_excluded_dirs(
 pub(crate) fn start_fs_watcher(
     state: Arc<DaemonState>,
     mut shutdown_rx: oneshot::Receiver<()>,
-) -> (Arc<Mutex<Option<RecommendedWatcher>>>, JoinHandle<()>) {
+) -> (
+    Arc<Mutex<Option<RecommendedWatcher>>>,
+    Arc<AtomicBool>,
+    JoinHandle<()>,
+) {
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<PathBuf>();
     let policy_cb = state.policy.clone();
-    let mut watcher: Option<RecommendedWatcher> =
+    let watcher: Option<RecommendedWatcher> =
         notify::recommended_watcher(move |res: Result<Event, _>| {
             if let Ok(ev) = res {
                 let is_remove = matches!(ev.kind, EventKind::Remove(_));
@@ -69,15 +78,29 @@ pub(crate) fn start_fs_watcher(
         })
         .ok();
 
-    if let Some(ref mut w) = watcher {
-        for (root, _) in state.policy.resolved_roots() {
+    let watcher_arc = Arc::new(Mutex::new(watcher));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let watcher_init = Arc::clone(&watcher_arc);
+    let cancel_init = Arc::clone(&cancel_flag);
+    let init_state = Arc::clone(&state);
+    // Register kernel inotify watches asynchronously on the blocking pool so `omafind-d` enters
+    // its IPC accept + SIGTERM loop immediately instead of stalling startup on large project trees.
+    tokio::task::spawn_blocking(move || {
+        for (root, _) in init_state.policy.resolved_roots() {
+            if cancel_init.load(Ordering::Relaxed) {
+                break;
+            }
             if root.exists() {
-                register_non_excluded_dirs(w, root, &state.policy, 0);
+                if let Ok(mut guard) = watcher_init.lock() {
+                    if let Some(ref mut w) = *guard {
+                        register_non_excluded_dirs(w, root, &init_state.policy, &cancel_init, 0);
+                    }
+                }
             }
         }
-    }
-    let watcher_arc = Arc::new(Mutex::new(watcher));
+    });
     let watcher_worker = Arc::clone(&watcher_arc);
+    let cancel_worker = Arc::clone(&cancel_flag);
 
     let handle = tokio::spawn(async move {
         let mut pending: HashSet<PathBuf> = HashSet::new();
@@ -102,13 +125,17 @@ pub(crate) fn start_fs_watcher(
             let batch: Vec<PathBuf> = pending.drain().collect();
             let st = Arc::clone(&state);
             let w_arc = Arc::clone(&watcher_worker);
+            let c_flag = Arc::clone(&cancel_worker);
             let changed_fs = tokio::task::spawn_blocking(move || {
                 let mut any_changed = false;
                 for path in batch {
+                    if c_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if path.is_dir() && !st.policy.is_excluded(&path) {
                         if let Ok(mut guard) = w_arc.lock() {
                             if let Some(ref mut w) = *guard {
-                                register_non_excluded_dirs(w, &path, &st.policy, 0);
+                                register_non_excluded_dirs(w, &path, &st.policy, &c_flag, 0);
                             }
                         }
                         let mut nested = Vec::new();
@@ -139,5 +166,5 @@ pub(crate) fn start_fs_watcher(
         }
     });
 
-    (watcher_arc, handle)
+    (watcher_arc, cancel_flag, handle)
 }

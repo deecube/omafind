@@ -12,8 +12,8 @@ use omafind_core::policy::PolicyMatcher;
 use omafind_core::vault::SecretVault;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 
@@ -31,13 +31,60 @@ pub(crate) struct PendingApprovalState {
     pub(crate) challenge: String,
 }
 
+/// Concurrent SQLite WAL read connection pool sharing one quantized in-memory `VectorCache`.
+/// Interactive search, MCP, and WhatsApp queries immediately acquire any idle WAL reader via
+/// non-blocking `try_lock` scan so background digest/stats refreshes never stall interactive turns.
+pub struct DbReadPool {
+    readers: Vec<Arc<Mutex<IndexDb>>>,
+    cursor: AtomicUsize,
+}
+
+impl DbReadPool {
+    pub fn new(readers: Vec<IndexDb>) -> Self {
+        assert!(!readers.is_empty(), "DbReadPool requires at least one reader");
+        Self {
+            readers: readers.into_iter().map(|r| Arc::new(Mutex::new(r))).collect(),
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn from_shared(shared: Arc<Mutex<IndexDb>>) -> Self {
+        Self {
+            readers: vec![shared],
+            cursor: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.readers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.readers.is_empty()
+    }
+
+    /// Acquires an idle WAL reader connection immediately when available, or blocks on the
+    /// round-robin slot if all connections are currently saturated.
+    pub fn lock(&self) -> Result<MutexGuard<'_, IndexDb>, String> {
+        let n = self.readers.len();
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        for off in 0..n {
+            let slot = &self.readers[(start + off) % n];
+            if let Ok(guard) = slot.try_lock() {
+                return Ok(guard);
+            }
+        }
+        self.readers[start].lock().map_err(|e| e.to_string())
+    }
+}
+
 pub struct DaemonState {
     pub config: OmafindConfig,
     pub policy: PolicyMatcher,
     pub db: Arc<Mutex<IndexDb>>,
-    /// Dedicated read-only SQLite WAL connection so interactive search/IPC reads never
-    /// stall behind background indexing, IMAP/WhatsApp sync, or embedding write locks.
-    pub db_reader: Arc<Mutex<IndexDb>>,
+    /// Concurrent read-only SQLite WAL connection pool sharing ONE in-memory vector cache so
+    /// interactive search, MCP, digest refresh, and embedder scans never serialize on one lock.
+    pub db_reader: Arc<DbReadPool>,
     pub db_file: PathBuf,
     pub vault: SecretVault,
     pub ollama: OllamaClient,
@@ -78,7 +125,8 @@ impl DaemonState {
         vault: SecretVault,
     ) -> Result<Self, String> {
         let db_arc = Arc::new(Mutex::new(db));
-        Self::new_inner(config, Arc::clone(&db_arc), db_arc, db_file, vault)
+        let pool = Arc::new(DbReadPool::from_shared(Arc::clone(&db_arc)));
+        Self::new_inner(config, db_arc, pool, db_file, vault)
     }
 
     pub fn new_with_reader(
@@ -88,10 +136,20 @@ impl DaemonState {
         db_file: PathBuf,
         vault: SecretVault,
     ) -> Result<Self, String> {
+        Self::new_with_readers(config, db, vec![db_reader], db_file, vault)
+    }
+
+    pub fn new_with_readers(
+        config: OmafindConfig,
+        db: IndexDb,
+        db_readers: Vec<IndexDb>,
+        db_file: PathBuf,
+        vault: SecretVault,
+    ) -> Result<Self, String> {
         Self::new_inner(
             config,
             Arc::new(Mutex::new(db)),
-            Arc::new(Mutex::new(db_reader)),
+            Arc::new(DbReadPool::new(db_readers)),
             db_file,
             vault,
         )
@@ -100,12 +158,16 @@ impl DaemonState {
     fn new_inner(
         config: OmafindConfig,
         db: Arc<Mutex<IndexDb>>,
-        db_reader: Arc<Mutex<IndexDb>>,
+        db_reader: Arc<DbReadPool>,
         db_file: PathBuf,
         vault: SecretVault,
     ) -> Result<Self, String> {
         let policy = PolicyMatcher::from_config(&config)?;
-        let ollama = OllamaClient::new(&config.ollama.url)?.with_thinking(config.ollama.thinking);
+        let ollama = OllamaClient::new(&config.ollama.url)?
+            .with_thinking(config.ollama.thinking)
+            .with_keep_alive(config.ollama.effective_keep_alive())
+            .with_embed_keep_alive(config.ollama.effective_embed_keep_alive())
+            .with_embed_threads(config.ollama.effective_embed_threads());
         let (update_tx, _) = watch::channel((1u64, "init".to_string()));
         Ok(Self {
             config,
@@ -488,5 +550,42 @@ pub(crate) struct ArcBusyFlagGuard(pub(crate) Arc<AtomicBool>);
 impl Drop for ArcBusyFlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn db_read_pool_serves_three_concurrent_readers_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pool_test.sqlite");
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (_writer, readers) =
+            IndexDb::open_writer_and_readers_with_key(&db_path, Some(key_hex), 3).unwrap();
+        assert_eq!(readers.len(), 3);
+        let pool = Arc::new(DbReadPool::new(readers));
+        assert_eq!(pool.len(), 3);
+
+        // All 3 worker threads must acquire distinct WAL reader guards simultaneously and meet at
+        // the barrier while holding their guards — if any two serialized on a single mutex, this
+        // barrier would deadlock.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let pool_c = Arc::clone(&pool);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let guard = pool_c.lock().expect("acquire reader slot");
+                bar_c.wait();
+                let stats = guard.stats(None).expect("stats on concurrent WAL reader");
+                stats.document_count
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), 0);
+        }
     }
 }

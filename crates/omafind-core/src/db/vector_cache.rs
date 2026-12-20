@@ -13,9 +13,8 @@
 //! a row the caller is not allowed to see.
 
 use rusqlite::{Connection, Row};
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const FULL_REFRESH_AFTER: Duration = Duration::from_secs(600);
@@ -300,8 +299,9 @@ fn sync_incremental<M: Clone>(
         // Metadata (e.g. `archived`, `sensitivity`, `id`, or in-place rowid reuse) changed on existing keys.
         return load_all(conn, src).map(Some);
     }
-    // Large deltas (first sync after a big embed batch) are cheaper as one sequential scan.
-    if added.len() > 512 {
+    // Whenever row metadata changed alongside key additions/removals, refresh metadata cleanly
+    // rather than copying stale `archived`/`sensitivity` flags onto retained keys.
+    if meta_sig != old.meta_sig || added.len() > 512 {
         return load_all(conn, src).map(Some);
     }
 
@@ -345,14 +345,19 @@ fn sync_incremental<M: Clone>(
 
 struct Snapshot<M> {
     index: Arc<FlatIndex<M>>,
-    version: (i64, u64),
+    /// Per-connection `(PRAGMA data_version, total_changes)` watermarks validated against this
+    /// shared snapshot so a pool of concurrent WAL readers shares ONE quantized RAM copy of the
+    /// vector index without false invalidations across connections.
+    conn_versions: HashMap<usize, (i64, u64)>,
     built: Instant,
 }
 
-#[derive(Default)]
-pub(crate) struct VectorCache {
-    docs: RefCell<Option<Snapshot<DocVecMeta>>>,
-    msgs: RefCell<Option<Snapshot<MsgVecMeta>>>,
+/// Thread-safe, `Clone`-able handle to the shared quantized vector cache.
+/// Cloning shares the same underlying `Arc<RwLock<...>>` across all pooled WAL read connections.
+#[derive(Clone, Default)]
+pub struct VectorCache {
+    docs: Arc<RwLock<Option<Snapshot<DocVecMeta>>>>,
+    msgs: Arc<RwLock<Option<Snapshot<MsgVecMeta>>>>,
 }
 
 fn version_key(conn: &Connection) -> Result<(i64, u64), String> {
@@ -363,27 +368,48 @@ fn version_key(conn: &Connection) -> Result<(i64, u64), String> {
 }
 
 fn current<M: Clone>(
-    slot: &RefCell<Option<Snapshot<M>>>,
+    slot: &RwLock<Option<Snapshot<M>>>,
     conn: &Connection,
     src: &VecSource<M>,
 ) -> Result<Arc<FlatIndex<M>>, String> {
     let version = version_key(conn)?;
-    let mut guard = slot.borrow_mut();
+    let conn_id = conn as *const Connection as usize;
+
+    // Fast path: concurrent read lock when this connection's watermark is already up-to-date.
+    if let Ok(guard) = slot.read() {
+        if let Some(snap) = guard.as_ref() {
+            if snap.built.elapsed() < FULL_REFRESH_AFTER
+                && snap.conn_versions.get(&conn_id) == Some(&version)
+            {
+                return Ok(Arc::clone(&snap.index));
+            }
+        }
+    }
+
+    // Slow path: acquire write lock, sync incrementally (or load all on cold/expired cache),
+    // and record this connection's watermark.
+    let mut guard = slot.write().map_err(|e| e.to_string())?;
     match guard.as_mut() {
         Some(snap) if snap.built.elapsed() < FULL_REFRESH_AFTER => {
-            if snap.version != version {
+            if snap.conn_versions.get(&conn_id) != Some(&version) {
                 if let Some(next) = sync_incremental(conn, src, &snap.index)? {
                     snap.index = Arc::new(next);
+                    snap.conn_versions.clear();
                 }
-                snap.version = version;
+                if snap.conn_versions.len() >= 64 {
+                    snap.conn_versions.clear();
+                }
+                snap.conn_versions.insert(conn_id, version);
             }
             Ok(Arc::clone(&snap.index))
         }
         _ => {
             let index = Arc::new(load_all(conn, src)?);
+            let mut conn_versions = HashMap::with_capacity(8);
+            conn_versions.insert(conn_id, version);
             *guard = Some(Snapshot {
                 index: Arc::clone(&index),
-                version,
+                conn_versions,
                 built: Instant::now(),
             });
             Ok(index)
@@ -500,5 +526,30 @@ mod tests {
             (score - exact).abs() < 0.002,
             "per-vector scaled int8 dot {score} drifted too far from exact {exact}"
         );
+    }
+
+    #[test]
+    fn shared_vector_cache_reuses_single_snapshot_across_wal_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal_pool.db");
+        let (writer, readers) =
+            crate::db::IndexDb::open_writer_and_readers_with_key(&db_path, None, 3).unwrap();
+        assert_eq!(readers.len(), 3);
+        let blob = encode_f32_blob(&unit(&[1.0, 0.5, 0.25, 0.1]));
+        writer
+            .conn
+            .execute(
+                "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, embedding, embed_version)
+                 VALUES ('m1', 'email', 'INBOX', 't1', 'a@b.c', '[]', 'Hello', 1000, 'private_local', 'body', '[]', 0, ?1, 2)",
+                rusqlite::params![blob],
+            )
+            .unwrap();
+
+        let snap0 = readers[0].vec_cache.msgs(&readers[0].conn).unwrap();
+        let snap1 = readers[1].vec_cache.msgs(&readers[1].conn).unwrap();
+        let snap2 = readers[2].vec_cache.msgs(&readers[2].conn).unwrap();
+        assert_eq!(snap0.len(), 1);
+        assert!(Arc::ptr_eq(&snap0, &snap1), "reader 1 must share reader 0's Arc<FlatIndex>");
+        assert!(Arc::ptr_eq(&snap0, &snap2), "reader 2 must share reader 0's Arc<FlatIndex>");
     }
 }

@@ -26,10 +26,23 @@ impl Sensitivity {
     }
 
     pub fn from_str_loose(s: &str) -> Self {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "public" => Self::Public,
-            "private_local" => Self::PrivateLocal,
+            "private_local" | "private" | "privatelocal" => Self::PrivateLocal,
             _ => Self::Workspace,
+        }
+    }
+
+    /// Strict parser for user-facing CLI commands (`roots add`, `setup`) so typos fail closed
+    /// instead of silently downgrading a private folder to `Workspace`.
+    pub fn parse_strict(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "public" => Ok(Self::Public),
+            "workspace" => Ok(Self::Workspace),
+            "private_local" | "private" => Ok(Self::PrivateLocal),
+            other => Err(format!(
+                "Invalid sensitivity `{other}`. Expected one of: public, workspace, private_local."
+            )),
         }
     }
 }
@@ -47,6 +60,8 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
                 ".ssh"
                     | ".gnupg"
                     | ".aws"
+                    | ".gcloud"
+                    | ".azure"
                     | ".kube"
                     | ".docker"
                     | ".git"
@@ -59,6 +74,7 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
                     | ".ruff_cache"
                     | "1password"
                     | "bitwarden"
+                    | "keyrings"
             ) {
                 return true;
             }
@@ -76,6 +92,9 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
                     ".netrc"
                         | ".npmrc"
                         | ".pypirc"
+                        | ".pgpass"
+                        | ".my.cnf"
+                        | ".git-credentials"
                         | ".bash_history"
                         | ".zsh_history"
                         | ".python_history"
@@ -102,8 +121,15 @@ pub fn is_hard_excluded_path(path: &Path) -> bool {
             || lower.ends_with(".key")
             || lower.ends_with(".p12")
             || lower.ends_with(".pfx")
+            || lower.ends_with(".kdbx")
+            || lower.ends_with(".ppk")
+            || lower.ends_with(".jks")
+            || lower.ends_with(".ovpn")
+            || lower.ends_with(".gpg")
             || lower == "id_rsa"
             || lower == "id_ed25519"
+            || lower == "id_ecdsa"
+            || lower == "id_dsa"
             || lower.contains("credentials.json")
             || lower.contains("credentials.toml")
         {
@@ -137,7 +163,7 @@ impl PolicyMatcher {
             .iter()
             .map(|r| {
                 let expanded = expand_home(&r.path);
-                let canon = fs::canonicalize(&expanded).unwrap_or(expanded);
+                let canon = canonicalize_with_existing_ancestor(&expanded);
                 (canon, r.sensitivity)
             })
             .collect();
@@ -192,7 +218,11 @@ pub fn validate_attachment_paths(
     raw_paths: &[String],
     max_file_size_mb: u64,
 ) -> Result<Vec<String>, String> {
-    let cap_mb = max_file_size_mb.min(25);
+    let cap_mb = if max_file_size_mb == 0 {
+        25
+    } else {
+        max_file_size_mb.min(25)
+    };
     let max_bytes = cap_mb.saturating_mul(1024 * 1024);
     let mut resolved = Vec::with_capacity(raw_paths.len());
 
@@ -229,6 +259,31 @@ pub fn validate_attachment_paths(
     }
 
     Ok(resolved)
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and re-appends the non-existent tail
+/// so a future `private_local` child root on a symlinked home (e.g. `/home -> /var/home`) still
+/// matches canonicalized paths cleanly instead of silently downgrading to a parent `workspace` root.
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(path) {
+        return c;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]

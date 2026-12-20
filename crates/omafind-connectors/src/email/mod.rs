@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod idle;
+pub mod mailbox;
 pub mod parse;
 mod sanitize;
 pub mod smtp;

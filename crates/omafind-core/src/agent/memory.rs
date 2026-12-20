@@ -22,6 +22,14 @@ pub struct ConversationMemory {
     /// Q&A can never leak to a cloud LLM after a topic shift resets `active_sensitivity`.
     #[serde(default)]
     pub ever_touched_private: bool,
+    /// Compaction-persistent user constraints & standing preferences (MiniMax Code §3.5/§4.1):
+    /// survives history window evictions and topic shifts (cleared only on explicit session reset).
+    #[serde(default)]
+    pub active_constraints: Vec<String>,
+    /// ESPA Log-Structured Context (Dec 2026): ephemeral `(context_signature, formatted_evidence)`
+    /// pinned at `messages[1..=2]` so multi-turn follow-ups on the same doc/thread hit 95%+ KV cache.
+    #[serde(skip)]
+    pub pinned_evidence_prefix: Option<(String, String)>,
 }
 
 fn default_private_sensitivity() -> Sensitivity {
@@ -47,6 +55,8 @@ impl ConversationMemory {
         self.turns.clear();
         self.active_sensitivity = Sensitivity::Public;
         self.ever_touched_private = false;
+        self.active_constraints.clear();
+        self.pinned_evidence_prefix = None;
     }
 
     /// Expands follow-up pronouns / demonstratives against active working memory so
@@ -121,6 +131,7 @@ impl ConversationMemory {
         self.active_docs.clear();
         self.last_draft_id = None;
         self.active_sensitivity = Sensitivity::Public;
+        self.pinned_evidence_prefix = None;
     }
 
     pub fn record_entities(
@@ -176,12 +187,60 @@ impl ConversationMemory {
         }
     }
 
+    /// Extracts explicit standing user constraints/preferences from a query into the
+    /// compaction-persistent working-state ledger (capped at 4 items, ≤120 chars each).
+    pub fn record_user_constraints(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.len() < 12 || trimmed.ends_with('?') {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        // Never treat interrogative questions ("why does it always fail", "did she never reply")
+        // as standing user instructions.
+        if [
+            "why ", "how ", "what ", "when ", "where ", "who ", "which ", "did ", "does ",
+            "do ", "is ", "are ", "was ", "were ", "has ", "have ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        {
+            return;
+        }
+        let triggers = [
+            "always ",
+            "never ",
+            "from now on",
+            "remember that ",
+            "keep answers ",
+            "keep responses ",
+            "respond in ",
+            "reply in ",
+            "only check ",
+            "only search ",
+            "prefer concise",
+            "use bullet",
+        ];
+        if triggers.iter().any(|t| lower.contains(t)) {
+            let entry = truncate_chars(trimmed, 120);
+            if !self
+                .active_constraints
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&entry))
+            {
+                push_front_unique(&mut self.active_constraints, entry, 4);
+            }
+        }
+    }
+
     pub fn record_turn(&mut self, query: &str, answer: &str) {
         if !query.trim().is_empty() && !answer.trim().is_empty() {
             self.turns.push((query.to_string(), answer.to_string()));
-            if self.turns.len() > 8 {
-                let drain = self.turns.len() - 8;
-                self.turns.drain(..drain);
+            // Evict in step-2 chunks aligned with `append_only_history_window(2, 4)` so Turn 9+
+            // never drifts back into per-turn sliding eviction (MiniMax Code §3.4).
+            if self.turns.len() > 12 {
+                let overflow = self.turns.len() - 12;
+                let drain = overflow.div_ceil(2) * 2;
+                self.turns.drain(..drain.min(self.turns.len()));
             }
         }
     }
@@ -190,10 +249,17 @@ impl ConversationMemory {
         if self.active_contacts.is_empty()
             && self.active_threads.is_empty()
             && self.active_docs.is_empty()
+            && self.active_constraints.is_empty()
         {
             return None;
         }
         let mut lines = vec!["Active session working memory:".to_string()];
+        if !self.active_constraints.is_empty() {
+            lines.push(format!(
+                "- Persistent user constraints: {}",
+                self.active_constraints.join(" | ")
+            ));
+        }
         if !self.active_contacts.is_empty() {
             lines.push(format!("- Contacts: {}", self.active_contacts.join(", ")));
         }
@@ -277,8 +343,45 @@ pub(crate) fn clean_contact_label(sender: &str) -> String {
     trimmed.to_string()
 }
 
+/// Strips a repeated leading line-prefix shared with `reference` (when at least 80 chars match)
+/// so sibling messages in a template-heavy thread surface what actually changed instead of
+/// burning the prompt budget on identical greeting/header boilerplate.
+pub(crate) fn strip_shared_leading_lines<'a>(reference: &str, candidate: &'a str) -> (&'a str, bool) {
+    let ref_lines: Vec<&str> = reference.lines().collect();
+    let mut matched_lines = 0usize;
+    let mut matched_chars = 0usize;
+    let mut byte_offset = 0usize;
+
+    for chunk in candidate.split_inclusive('\n') {
+        let line = chunk.trim_end_matches(&['\r', '\n'][..]);
+        let Some(&rline) = ref_lines.get(matched_lines) else {
+            break;
+        };
+        if line.trim_end() == rline.trim_end() {
+            matched_chars += line.chars().count() + 1;
+            byte_offset += chunk.len();
+            matched_lines += 1;
+        } else {
+            break;
+        }
+    }
+
+    if matched_chars >= 80 && matched_lines > 0 {
+        let tail = candidate[byte_offset..].trim_start();
+        if tail.is_empty() {
+            return ("", true);
+        }
+        return (tail, true);
+    }
+    (candidate, false)
+}
+
 /// Hydrates a top `MessageHit` from its chronological `GetThread` messages without ever
 /// overwriting the counterparty `sender` with `"Me"` or the user's own email address.
+///
+/// Formats newest-first, reserves the largest budget for the latest message, and strips
+/// repeated leading template lines from older sibling messages so downstream truncation
+/// never hides the newest message or its key payload behind identical boilerplate.
 pub(crate) fn hydrate_thread_into_hit(
     hit: &mut MessageHit,
     thread: &[MessageRecord],
@@ -310,21 +413,38 @@ pub(crate) fn hydrate_thread_into_hit(
         }
     }
 
-    let non_empty: Vec<&MessageRecord> = thread
+    let mut non_empty: Vec<&MessageRecord> = thread
         .iter()
         .filter(|m| !m.body_text.trim().is_empty())
         .collect();
+    non_empty.sort_by_key(|m| m.sent_at);
+
     if non_empty.len() == 1 {
         hit.snippet = non_empty[0].body_text.clone();
     } else if non_empty.len() > 1 {
+        let newest_first: Vec<&MessageRecord> = non_empty.into_iter().rev().take(4).collect();
+        let latest_body = newest_first[0].body_text.trim();
         let mut digest = String::new();
-        for m in non_empty.iter().rev().take(4).rev() {
+        for (idx, m) in newest_first.iter().enumerate() {
             if !digest.is_empty() {
                 digest.push_str("\n---\n");
             }
-            let body_excerpt = truncate_chars(m.body_text.trim(), 280);
+            let body = m.body_text.trim();
+            let (tag, body_excerpt) = if idx == 0 {
+                ("LATEST ", truncate_chars(body, 900))
+            } else {
+                let (diffed, stripped) = strip_shared_leading_lines(latest_body, body);
+                let excerpt = if stripped && diffed.is_empty() {
+                    "(identical to latest message)".to_string()
+                } else if stripped {
+                    format!("… {}", truncate_chars(diffed, 220))
+                } else {
+                    truncate_chars(body, 220)
+                };
+                ("OLDER ", excerpt)
+            };
             digest.push_str(&format!(
-                "[{}] {}: {}",
+                "[{tag}{}] {}: {}",
                 format_unix_local(m.sent_at),
                 m.sender.trim(),
                 body_excerpt

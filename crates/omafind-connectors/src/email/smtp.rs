@@ -9,51 +9,57 @@ use omafind_core::policy::{validate_attachment_paths, PolicyMatcher};
 use omafind_core::vault::EmailCredentials;
 use std::path::Path;
 
-pub async fn send_draft_via_smtp(
-    cfg: &EmailConnectorConfig,
-    creds: &EmailCredentials,
-    policy: &PolicyMatcher,
-    max_attachment_mb: u64,
-    draft: &DraftRecord,
-) -> Result<String, String> {
-    if !cfg.enabled {
-        return Err("Email connector is disabled in config.toml".into());
-    }
-    if !cfg.allow_send {
-        return Err("Email sending is disabled (connectors.email.allow_send = false)".into());
-    }
-    if cfg.smtp_host.trim().is_empty() || cfg.email_address.trim().is_empty() {
-        return Err("SMTP host or sender email address is not configured".into());
-    }
-    if draft.to.is_empty() {
-        return Err("Draft has no recipients".into());
-    }
+/// A fully rendered RFC 5322 message for a draft (shared by SMTP dispatch and IMAP mirroring,
+/// so the copy filed in Drafts/Sent is byte-for-byte the same MIME structure that was sent).
+pub struct BuiltDraftMessage {
+    pub message: Message,
+    pub message_id: String,
+    pub attachment_count: usize,
+}
 
-    // Re-validate attachment safety right before dispatch (defense in depth).
-    let safe_attachments = validate_attachment_paths(policy, &draft.attachments, max_attachment_mb)?;
-
+fn sender_domain(cfg: &EmailConnectorConfig) -> Result<String, String> {
     let from_mbox: Mailbox = cfg
         .email_address
         .trim()
         .parse()
         .map_err(|e| format!("Invalid sender address '{}': {e}", cfg.email_address))?;
+    Ok(from_mbox.email.domain().to_string())
+}
 
-    let from_domain = from_mbox.email.domain().to_string();
+/// Builds the MIME message for `draft` with an explicit `Message-ID`, re-validating attachment
+/// policy (defense in depth). Uses `display_name` from config for the `From:` header when set.
+pub async fn build_draft_message(
+    cfg: &EmailConnectorConfig,
+    policy: &PolicyMatcher,
+    max_attachment_mb: u64,
+    draft: &DraftRecord,
+    message_id: &str,
+) -> Result<BuiltDraftMessage, String> {
+    if cfg.email_address.trim().is_empty() {
+        return Err("Sender email address is not configured".into());
+    }
+    if draft.to.iter().all(|r| r.trim().is_empty()) {
+        return Err("Draft has no recipients".into());
+    }
+    let safe_attachments = validate_attachment_paths(policy, &draft.attachments, max_attachment_mb)?;
+
+    let addr: lettre::Address = cfg
+        .email_address
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid sender address '{}': {e}", cfg.email_address))?;
+    let display = cfg.display_name.trim();
+    let from_mbox = Mailbox::new((!display.is_empty()).then(|| display.to_string()), addr);
+
     let clean_subject: String = draft
         .subject
         .replace(['\r', '\n', '\0'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let explicit_msg_id = format!(
-        "<{}.{}@{}>",
-        omafind_core::util::generate_random_hex(12),
-        omafind_core::util::unix_secs(),
-        from_domain
-    );
 
     let mut builder = Message::builder()
-        .message_id(Some(explicit_msg_id))
+        .message_id(Some(message_id.to_string()))
         .from(from_mbox)
         .subject(clean_subject);
 
@@ -117,11 +123,50 @@ pub async fn send_draft_via_smtp(
             .map_err(|e| format!("Failed building multipart MIME email: {e}"))?
     };
 
-    let msg_id = message
+    let message_id = message
         .headers()
         .get_raw("Message-ID")
         .map(str::to_string)
-        .unwrap_or_else(|| format!("<{}.omafind@localhost>", draft.draft_id));
+        .unwrap_or_else(|| message_id.to_string());
+    Ok(BuiltDraftMessage {
+        message,
+        message_id,
+        attachment_count: safe_attachments.len(),
+    })
+}
+
+pub async fn send_draft_via_smtp(
+    cfg: &EmailConnectorConfig,
+    creds: &EmailCredentials,
+    policy: &PolicyMatcher,
+    max_attachment_mb: u64,
+    draft: &DraftRecord,
+) -> Result<String, String> {
+    if !cfg.enabled {
+        return Err("Email connector is disabled in config.toml".into());
+    }
+    if !cfg.allow_send {
+        return Err("Email sending is disabled (connectors.email.allow_send = false)".into());
+    }
+    if cfg.smtp_host.trim().is_empty() || cfg.email_address.trim().is_empty() {
+        return Err("SMTP host or sender email address is not configured".into());
+    }
+    if draft.to.is_empty() {
+        return Err("Draft has no recipients".into());
+    }
+
+    let from_domain = sender_domain(cfg)?;
+    let explicit_msg_id = format!(
+        "<{}.{}@{}>",
+        omafind_core::util::generate_random_hex(12),
+        omafind_core::util::unix_secs(),
+        from_domain
+    );
+    let BuiltDraftMessage {
+        message,
+        message_id: msg_id,
+        attachment_count,
+    } = build_draft_message(cfg, policy, max_attachment_mb, draft, &explicit_msg_id).await?;
 
     let smtp_creds = Credentials::new(cfg.smtp_username().to_string(), creds.smtp_password.clone());
 
@@ -140,7 +185,7 @@ pub async fn send_draft_via_smtp(
         }
     };
 
-    let send_timeout = if safe_attachments.is_empty() {
+    let send_timeout = if attachment_count == 0 {
         std::time::Duration::from_secs(25)
     } else {
         std::time::Duration::from_secs(90)

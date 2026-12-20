@@ -427,7 +427,11 @@ pub fn run_cli() -> i32 {
             return 1;
         }
     };
-    rt.block_on(run_cli_async())
+    let code = rt.block_on(run_cli_async());
+    // Bound blocking-pool teardown so detached background scans / cache warm-ups cannot stall
+    // `Runtime::drop` past systemd's `TimeoutStopSec` and trigger SIGKILL.
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    code
 }
 
 async fn run_cli_async() -> i32 {

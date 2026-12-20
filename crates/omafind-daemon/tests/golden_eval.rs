@@ -898,6 +898,7 @@ fn golden_digest_source_parity_and_citation_grounding() {
         since_days: 7,
         awaiting_reply: vec![MailAwaitReplyItem {
             thread_id: "thr_0".into(),
+            latest_message_id: "email:primary:<kiran-0>".into(),
             channel: "email".into(),
             sender: "Kiran <kiran@clinic.example>".into(),
             subject: "Pending Form".into(),

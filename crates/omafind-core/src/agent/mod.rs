@@ -4,14 +4,21 @@
 //! planning, and a unified bounded ReAct harness with parallel tool batching, canonical turn
 //! memoization, context-window compaction, and grounded streaming synthesis.
 
+mod backend;
 mod context;
 mod dag;
 mod drafts;
+mod extract_map;
+mod grounding;
+mod hydration;
 mod memory;
 mod react;
 mod tools;
 mod types;
 
+pub use backend::{
+    run_local_grounded_synthesis_with_backend, AgentBackend, BoxFuture, LiveAgentBackend,
+};
 pub use memory::{ConversationMemory, FollowupResolution};
 pub use types::{
     ipc_call_resilient, AgentEvent, AgentTurnOptions, AgentTurnOutcome, PersistedChatThread,
@@ -19,9 +26,9 @@ pub use types::{
 };
 
 use crate::ai::{
-    build_chat_messages, build_user_context_prompt, build_web_deidentify_clues,
+    build_user_context_prompt, build_web_deidentify_clues,
     classify_privacy_route, extract_direct_self_note_spec, extract_inline_draft,
-    filter_context_for_query, mentions_personal_data, prefers_local_only,
+    mentions_personal_data, prefers_local_only,
     query_explicitly_requests_whatsapp, query_targets_whatsapp_self_chat, query_wants_images,
     resolve_reply_target_grounded, search_tavily, strip_inline_draft, try_zero_llm_lookup,
     wants_email_draft, PrivacyRoute, ReplyTarget, WebSource,
@@ -43,7 +50,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use context::{extract_in_document_topic_query, hydrate_document_via_ipc, ContextBudget};
+use context::{hydrate_document_via_ipc, ContextBudget};
+#[cfg(test)]
+use context::extract_in_document_topic_query;
 pub use dag::interleave_web_buckets;
 use dag::execute_plan_dag;
 use drafts::{
@@ -52,158 +61,21 @@ use drafts::{
 use memory::hydrate_thread_into_hit;
 use react::{run_react_loop, stream_react_synthesis, ReactBackend, ReactConfig};
 use tools::{
-    detect_mail_triage_fastpath, run_mail_triage_query, tool_schemas, ToolExecCtx,
+    detect_mail_triage_fastpath, run_mail_triage_query, tool_schemas_for_query, ToolExecCtx,
 };
 use types::{append_message_sources, format_local_sources, truncate_chars, AGENT_SYSTEM_PROMPT};
 
-/// Audits an assistant answer for phantom bracketed source citations (`[D#]`, `[M#]`, `[W#]`) that
-/// do not correspond to any retrieved local or web source. Returns the deduplicated list of phantom
-/// citation IDs (empty when all citations are grounded).
-pub fn audit_grounded_citations(
-    answer: &str,
-    local_sources: &[SourceRef],
-    web_sources: &[WebSource],
-) -> Vec<String> {
-    let mut valid: HashSet<String> = local_sources.iter().map(|s| s.cite.clone()).collect();
-    for idx in 0..web_sources.len() {
-        valid.insert(format!("W{}", idx + 1));
-    }
-    let bytes = answer.as_bytes();
-    let mut phantom = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' && i + 3 < bytes.len() {
-            let prefix = bytes[i + 1];
-            if matches!(prefix, b'D' | b'M' | b'W') {
-                let mut j = i + 2;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
-                    let cite = &answer[i + 1..j];
-                    if !valid.contains(cite) && !phantom.iter().any(|p| p == cite) {
-                        phantom.push(cite.to_string());
-                    }
-                    i = j + 1;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    phantom
-}
-
-/// Extracts existing local image file paths explicitly referenced in the user's raw query.
-pub fn extract_explicit_image_paths(raw_query: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = raw_query.chars().peekable();
-    let mut tokens = Vec::new();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        if ch == '"' || ch == '\'' {
-            let q = ch;
-            chars.next();
-            let mut cur = String::new();
-            for c in chars.by_ref() {
-                if c == q {
-                    break;
-                }
-                cur.push(c);
-            }
-            if !cur.is_empty() {
-                tokens.push(cur);
-            }
-        } else {
-            let mut cur = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                cur.push(c);
-                chars.next();
-            }
-            tokens.push(cur);
-        }
-    }
-    for tok in tokens {
-        let trimmed =
-            tok.trim_matches(|c: char| matches!(c, '`' | ',' | ';' | ')' | '(' | '?' | '!'));
-        if !(trimmed.starts_with('/') || trimmed.starts_with("~/")) {
-            continue;
-        }
-        let expanded = crate::paths::expand_home(trimmed);
-        if expanded.is_file() && crate::extract::is_image_file(&expanded) {
-            let canon = std::fs::canonicalize(&expanded)
-                .unwrap_or(expanded)
-                .to_string_lossy()
-                .into_owned();
-            if !out.contains(&canon) {
-                out.push(canon);
-                if out.len() >= 3 {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn collect_local_image_paths(docs: &[DocumentHit], explicit_imgs: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for p in explicit_imgs {
-        if !out.contains(p) {
-            out.push(p.clone());
-        }
-    }
-    for d in docs {
-        let is_img = d.source_type == "image"
-            || crate::extract::is_image_file(std::path::Path::new(&d.path));
-        if is_img && !out.contains(&d.path) {
-            out.push(d.path.clone());
-            if out.len() >= 3 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn emit_attached_images<F>(on_event: &mut F, local_images: &[String], web_images: &[String])
-where
-    F: FnMut(AgentEvent),
-{
-    if !local_images.is_empty() || !web_images.is_empty() {
-        on_event(AgentEvent::ImagesAttached {
-            local_images: local_images.to_vec(),
-            web_images: web_images.to_vec(),
-        });
-    }
-}
-
-fn build_ui_image_note(local_img_count: usize, web_img_count: usize) -> Option<String> {
-    if local_img_count == 0 && web_img_count == 0 {
-        return None;
-    }
-    let origin_note = match (local_img_count > 0, web_img_count > 0) {
-        (true, true) => format!(
-            "{local_img_count} local image(s) and {web_img_count} web image(s) are already displayed visually above your text"
-        ),
-        (true, false) => format!(
-            "{local_img_count} local image(s) are already displayed visually above your text"
-        ),
-        (false, true) => format!(
-            "{web_img_count} web image(s) are already displayed visually above your text (0 local files matched — do NOT mention local files)"
-        ),
-        (false, false) => return None,
-    };
-    Some(format!(
-        "\n\n[UI Display Note: {origin_note}. Clickable source links live in the collapsible Sources drawer below. Do NOT paste raw http/https URLs or markdown links, and do NOT claim you cannot display images. Write a crisp 2-4 line caption summarizing what is shown.]"
-    ))
-}
+pub use grounding::{
+    audit_grounded_citations, extract_explicit_image_paths, strip_leading_blueprint_echo,
+    strip_phantom_citations, LeadingHeaderStripFilter,
+};
+use grounding::{
+    build_ui_image_note, collect_local_image_paths, demote_incidental_code_docs_for_non_code_query,
+    emit_attached_images,
+};
+use hydration::{
+    execute_unified_local_recall, hydrate_pinned_document, resolve_whatsapp_self_chat_hit,
+};
 
 fn build_react_seed_messages(
     system_note: Option<String>,
@@ -211,23 +83,37 @@ fn build_react_seed_messages(
     user_prompt: String,
     include_memory_turns: bool,
 ) -> Vec<Value> {
-    let mem_suffix = system_note
-        .map(|n| format!("\n{n}"))
-        .unwrap_or_default();
+    // Keep messages[0] (`system`) 100% immutable and byte-identical so LLM KV prefix caches
+    // stay valid across turns, memory updates, and minute boundaries (MiniMax Code §3.4).
     let mut msgs = vec![json!({
         "role": "system",
-        "content": format!(
-            "{AGENT_SYSTEM_PROMPT}\nCurrent local date/time: {}{mem_suffix}",
-            format_unix_local(unix_secs())
-        )
+        "content": AGENT_SYSTEM_PROMPT
     })];
     if include_memory_turns {
-        for (q, a) in scoped_history.iter().rev().take(3).rev() {
+        for (q, a) in crate::ai::append_only_history_window(scoped_history, 2, 4) {
             msgs.push(json!({ "role": "user", "content": truncate_chars(q, 320) }));
             msgs.push(json!({ "role": "assistant", "content": truncate_chars(a, 480) }));
         }
     }
-    msgs.push(json!({ "role": "user", "content": user_prompt }));
+    let mut trailing_parts = Vec::new();
+    if !user_prompt.contains("Current local date/time:") {
+        trailing_parts.push(format!(
+            "Current local date/time: {}",
+            format_unix_local(unix_secs())
+        ));
+    }
+    if let Some(n) = system_note.filter(|s| !s.trim().is_empty()) {
+        trailing_parts.push(n.trim().to_string());
+    }
+    let final_user = if trailing_parts.is_empty() {
+        user_prompt
+    } else {
+        format!("{user_prompt}\n\n{}", trailing_parts.join("\n"))
+    };
+    msgs.push(json!({
+        "role": "user",
+        "content": final_user
+    }));
     msgs
 }
 
@@ -269,368 +155,6 @@ where
     res
 }
 
-async fn hydrate_pinned_document<F>(
-    pinned_path: &str,
-    raw_query: &str,
-    decision_keywords: &str,
-    fallback_sens: Sensitivity,
-    next_tool_id: &mut usize,
-    on_event: &mut F,
-) -> (Vec<DocumentHit>, Sensitivity, bool)
-where
-    F: FnMut(AgentEvent) + Send,
-{
-    let doc_base = std::path::Path::new(pinned_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(pinned_path)
-        .to_string();
-    let topic_q = if !decision_keywords.is_empty() {
-        decision_keywords.to_string()
-    } else {
-        extract_in_document_topic_query(raw_query, pinned_path)
-    };
-    let mut target_start_line: usize = 1;
-    let mut scoped_hits: Vec<DocumentHit> = Vec::new();
-
-    if !topic_q.is_empty() {
-        let sid = *next_tool_id;
-        *next_tool_id += 1;
-        let st0 = Instant::now();
-        on_event(AgentEvent::ToolStarted {
-            id: sid,
-            tool: "search_documents".into(),
-            arg: truncate_chars(&format!("{topic_q} ({doc_base})"), 48),
-        });
-        if let Ok(DaemonResponse::SearchResults { hits }) =
-            ipc_call_resilient(&DaemonRequest::SearchDocuments {
-                query: topic_q,
-                path_prefix: Some(pinned_path.to_string()),
-                file_types: None,
-                allow_private: true,
-                limit: 4,
-            })
-            .await
-        {
-            if let Some(first) = hits.first() {
-                target_start_line = if first.score >= 12.0 {
-                    first.start_line.max(1)
-                } else {
-                    first.start_line.saturating_sub(4).max(1)
-                };
-            }
-            let cnt = hits.len();
-            scoped_hits = hits;
-            on_event(AgentEvent::ToolFinished {
-                id: sid,
-                summary: format!("{cnt} section(s)"),
-                elapsed_ms: st0.elapsed().as_millis() as u64,
-                ok: true,
-            });
-        } else {
-            on_event(AgentEvent::ToolFinished {
-                id: sid,
-                summary: "full read".into(),
-                elapsed_ms: st0.elapsed().as_millis() as u64,
-                ok: true,
-            });
-        }
-    }
-
-    let rid = *next_tool_id;
-    *next_tool_id += 1;
-    let rt0 = Instant::now();
-    on_event(AgentEvent::ToolStarted {
-        id: rid,
-        tool: "read_document".into(),
-        arg: truncate_chars(&doc_base, 48),
-    });
-    if let Some(hydrated) =
-        hydrate_document_via_ipc(pinned_path, Some(target_start_line), 3400, true).await
-    {
-        let summary = format!("L{}-{}", hydrated.start_line, hydrated.end_line);
-        on_event(AgentEvent::ToolFinished {
-            id: rid,
-            summary,
-            elapsed_ms: rt0.elapsed().as_millis() as u64,
-            ok: true,
-        });
-        let sens = Sensitivity::from_str_loose(&hydrated.sensitivity);
-        let mut merged = vec![hydrated];
-        for h in scoped_hits {
-            if h.start_line != merged[0].start_line {
-                merged.push(h);
-            }
-        }
-        (merged, sens, true)
-    } else {
-        on_event(AgentEvent::ToolFinished {
-            id: rid,
-            summary: "unavailable".into(),
-            elapsed_ms: rt0.elapsed().as_millis() as u64,
-            ok: false,
-        });
-        (scoped_hits, fallback_sens, false)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_unified_local_recall<F>(
-    raw_query: &str,
-    effective_query: &str,
-    pinned_thread_id: Option<&str>,
-    cfg: &OmafindConfig,
-    next_tool_id: &mut usize,
-    on_event: &mut F,
-) -> Result<
-    (
-        Vec<DocumentHit>,
-        Vec<MessageHit>,
-        Vec<ArtifactHit>,
-        Sensitivity,
-        Option<OllamaHealth>,
-    ),
-    String,
->
-where
-    F: FnMut(AgentEvent) + Send,
-{
-    let recall_id = *next_tool_id;
-    *next_tool_id += 1;
-    let recall_t0 = Instant::now();
-    on_event(AgentEvent::ToolStarted {
-        id: recall_id,
-        tool: "search_local".into(),
-        arg: truncate_chars(effective_query, 48),
-    });
-
-    let unified_resp = ipc_call_resilient(&DaemonRequest::UnifiedQuery {
-        query: effective_query.to_string(),
-        limit: 8,
-    })
-    .await;
-
-    let (raw_docs, raw_messages, raw_artifacts, ollama_health) = match unified_resp {
-        Ok(DaemonResponse::UnifiedResults(u)) => {
-            let summary = format!("{} msg · {} doc", u.messages.len(), u.docs.len());
-            on_event(AgentEvent::ToolFinished {
-                id: recall_id,
-                summary,
-                elapsed_ms: recall_t0.elapsed().as_millis() as u64,
-                ok: true,
-            });
-            (u.docs, u.messages, u.artifacts, Some(u.ollama))
-        }
-        Ok(DaemonResponse::Error { message }) => {
-            on_event(AgentEvent::ToolFinished {
-                id: recall_id,
-                summary: message.clone(),
-                elapsed_ms: recall_t0.elapsed().as_millis() as u64,
-                ok: false,
-            });
-            return Err(format!("Local index error: {message}"));
-        }
-        Err(err) => {
-            on_event(AgentEvent::ToolFinished {
-                id: recall_id,
-                summary: err.clone(),
-                elapsed_ms: recall_t0.elapsed().as_millis() as u64,
-                ok: false,
-            });
-            return Err(format!(
-                "{err}\nCheck daemon: systemctl --user status omafind-d.service"
-            ));
-        }
-        _ => {
-            on_event(AgentEvent::ToolFinished {
-                id: recall_id,
-                summary: "unexpected IPC response".into(),
-                elapsed_ms: recall_t0.elapsed().as_millis() as u64,
-                ok: false,
-            });
-            return Err("Daemon returned an unexpected IPC response.".into());
-        }
-    };
-
-    let (mut docs, mut messages, artifacts, mut max_sens) =
-        filter_context_for_query(effective_query, raw_docs, raw_messages, raw_artifacts);
-
-    let mut pinned_hydrated_tid: Option<String> = None;
-    if let Some(pinned_tid) = pinned_thread_id {
-        if messages.first().map(|m| m.thread_id.as_str()) != Some(pinned_tid) {
-            if let Ok(DaemonResponse::ThreadMessages {
-                messages: thread, ..
-            }) = ipc_call_resilient(&DaemonRequest::GetThread {
-                thread_id: pinned_tid.to_string(),
-                allow_private: true,
-                max_messages: 4,
-            })
-            .await
-            {
-                if let Some(latest) = thread.last() {
-                    let mut pinned_hit = MessageHit {
-                        id: latest.id.clone(),
-                        connector: latest.connector.clone(),
-                        chat_or_folder: latest.chat_or_folder.clone(),
-                        thread_id: pinned_tid.to_string(),
-                        sender: latest.sender.clone(),
-                        subject: latest.subject.clone(),
-                        sent_at: latest.sent_at,
-                        sensitivity: latest.sensitivity.clone(),
-                        snippet: latest.body_text.clone(),
-                        attachments: latest.attachments.clone(),
-                        score: 100.0,
-                        archived: latest.archived,
-                        mail_category: String::new(),
-                    };
-                    hydrate_thread_into_hit(
-                        &mut pinned_hit,
-                        &thread,
-                        &cfg.connectors.own_emails_csv(),
-                    );
-                    max_sens =
-                        max_sens.max(Sensitivity::from_str_loose(&pinned_hit.sensitivity));
-                    messages.retain(|existing| existing.thread_id != pinned_tid);
-                    messages.insert(0, pinned_hit);
-                    pinned_hydrated_tid = Some(pinned_tid.to_string());
-                }
-            }
-        }
-    }
-
-    if let Some(m1) = messages.first_mut() {
-        if pinned_hydrated_tid.as_deref() != Some(m1.thread_id.as_str()) {
-            let tid = *next_tool_id;
-            *next_tool_id += 1;
-            let t0 = Instant::now();
-            let label = if m1.subject.trim().is_empty() {
-                m1.chat_or_folder.clone()
-            } else {
-                m1.subject.clone()
-            };
-            on_event(AgentEvent::ToolStarted {
-                id: tid,
-                tool: "get_thread".into(),
-                arg: truncate_chars(&label, 44),
-            });
-            if let Ok(DaemonResponse::ThreadMessages {
-                messages: thread, ..
-            }) = ipc_call_resilient(&DaemonRequest::GetThread {
-                thread_id: m1.thread_id.clone(),
-                allow_private: true,
-                max_messages: 4,
-            })
-            .await
-            {
-                hydrate_thread_into_hit(m1, &thread, &cfg.connectors.own_emails_csv());
-                on_event(AgentEvent::ToolFinished {
-                    id: tid,
-                    summary: format!("{} msg hydrated", thread.len()),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ok: true,
-                });
-            } else {
-                on_event(AgentEvent::ToolFinished {
-                    id: tid,
-                    summary: "snippet used".into(),
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ok: true,
-                });
-            }
-        }
-    }
-
-    let mut explicit_imgs = extract_explicit_image_paths(raw_query);
-    for msg in &messages {
-        for att in &msg.attachments {
-            let p = std::path::Path::new(att);
-            if p.is_file()
-                && crate::extract::is_image_file(p)
-                && !explicit_imgs.contains(att)
-                && explicit_imgs.len() < 3
-            {
-                explicit_imgs.push(att.clone());
-            }
-        }
-    }
-    for img_path in explicit_imgs.iter().rev() {
-        if !docs.iter().any(|d| d.path == *img_path) {
-            if let Some(hit) = hydrate_document_via_ipc(img_path, Some(1), 3200, true).await {
-                max_sens = max_sens.max(Sensitivity::from_str_loose(&hit.sensitivity));
-                docs.insert(0, hit);
-            } else if let Ok(Some(ex)) =
-                crate::extract::extract_document_text(std::path::Path::new(img_path), 25)
-            {
-                docs.insert(
-                    0,
-                    DocumentHit {
-                        path: img_path.clone(),
-                        title: ex.title,
-                        source_type: ex.source_type.to_string(),
-                        sensitivity: Sensitivity::PrivateLocal.as_str().to_string(),
-                        start_line: 1,
-                        end_line: ex.text.lines().count().max(1),
-                        snippet: truncate_chars(&ex.text, 2700),
-                        score: 100.0,
-                    },
-                );
-                max_sens = max_sens.max(Sensitivity::PrivateLocal);
-            }
-        }
-    }
-
-    if wants_email_draft(effective_query) {
-        if let ReplyTarget::EmailReply { index_1based, .. } = resolve_reply_target_grounded(
-            effective_query,
-            &messages,
-            cfg.connectors.whatsapp.can_send(),
-            Some(&cfg.connectors.own_emails_csv()),
-        ) {
-            if index_1based > 1 {
-                if let Some(target_msg) = messages.get_mut(index_1based - 1) {
-                    if let Ok(DaemonResponse::ThreadMessages {
-                        messages: thread, ..
-                    }) = ipc_call_resilient(&DaemonRequest::GetThread {
-                        thread_id: target_msg.thread_id.clone(),
-                        allow_private: true,
-                        max_messages: 4,
-                    })
-                    .await
-                    {
-                        hydrate_thread_into_hit(
-                            target_msg,
-                            &thread,
-                            &cfg.connectors.own_emails_csv(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((docs, messages, artifacts, max_sens, ollama_health))
-}
-
-/// Resolves the user's verified WhatsApp `Me (Self)` self-chat hit from the local daemon index.
-async fn resolve_whatsapp_self_chat_hit() -> Option<MessageHit> {
-    if let Ok(DaemonResponse::MessageResults { hits }) =
-        ipc_call_resilient(&DaemonRequest::SearchMessages {
-            query: String::new(),
-            connector: Some("whatsapp".into()),
-            sender: Some("Me (Self)".into()),
-            since_ts: None,
-            archived: None,
-            allow_private: true,
-            limit: 5,
-        })
-        .await
-    {
-        return hits
-            .into_iter()
-            .find(|m| m.connector == "whatsapp" && m.chat_or_folder.eq_ignore_ascii_case("Me (Self)"));
-    }
-    None
-}
 
 #[allow(clippy::too_many_arguments)]
 async fn run_cloud_react_path<F>(
@@ -705,7 +229,7 @@ where
         }
     }
 
-    let tools = tool_schemas(false, has_tavily, false);
+    let tools = tool_schemas_for_query(effective_query, false, has_tavily, false);
     let user_prompt = build_user_context_prompt(
         effective_query,
         docs,
@@ -819,11 +343,14 @@ where
 {
     let start = Instant::now();
     let mut next_tool_id = 1usize;
+    memory.record_user_constraints(&opts.query);
 
     // 1. Grammar-Constrained Multi-Turn Dialogue State & Focus Resolution.
     let dialogue_t0 = Instant::now();
     let dialogue_ollama = if cfg.ollama.enabled {
-        OllamaClient::new(&cfg.ollama.url).ok()
+        OllamaClient::new(&cfg.ollama.url)
+            .ok()
+            .map(|c| c.with_keep_alive(cfg.ollama.effective_keep_alive()))
     } else {
         None
     };
@@ -1075,6 +602,7 @@ where
         Option<OllamaHealth>,
     );
     let mut d1_hydrated = false;
+    let mut reused_pinned_doc = false;
 
     if plan_upfront {
         docs = Vec::new();
@@ -1100,18 +628,54 @@ where
         messages = Vec::new();
         artifacts = Vec::new();
         ollama_health = None;
-        let (d, s, hydrated) = hydrate_pinned_document(
-            pinned_path,
-            &opts.query,
-            &decision.search_keywords,
-            memory.active_sensitivity,
-            &mut next_tool_id,
-            &mut on_event,
-        )
-        .await;
-        docs = d;
-        max_sens = s;
-        d1_hydrated = hydrated;
+        // ESPA LSC zero-read fast-path: if the pinned file is small (<=3.2 KB, so 100% fits in a
+        // single L1 read) AND `memory.pinned_evidence_prefix` already pins `d:<path>:1`, skip
+        // redundant disk/daemon re-reading and reuse the frozen KV-cached prefix directly!
+        let pinned_sig_key = format!("d:{pinned_path}:1");
+        let already_fully_pinned = memory
+            .pinned_evidence_prefix
+            .as_ref()
+            .is_some_and(|(sig, ev)| {
+                sig.split('|').any(|p| p == pinned_sig_key)
+                    && !ev.contains("[docs trimmed]")
+                    && !ev.contains("[truncated")
+            })
+            && std::fs::metadata(pinned_path)
+                .map(|m| m.len() <= 3200)
+                .unwrap_or(false);
+        if already_fully_pinned {
+            let base = std::path::Path::new(pinned_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(pinned_path)
+                .to_string();
+            docs = vec![DocumentHit {
+                path: pinned_path.clone(),
+                title: base,
+                source_type: "text".into(),
+                sensitivity: memory.active_sensitivity.as_str().to_string(),
+                start_line: 1,
+                end_line: 1,
+                snippet: String::new(),
+                score: 100.0,
+            }];
+            max_sens = memory.active_sensitivity;
+            d1_hydrated = true;
+            reused_pinned_doc = true;
+        } else {
+            let (d, s, hydrated) = hydrate_pinned_document(
+                pinned_path,
+                &opts.query,
+                &decision.search_keywords,
+                memory.active_sensitivity,
+                &mut next_tool_id,
+                &mut on_event,
+            )
+            .await;
+            docs = d;
+            max_sens = s;
+            d1_hydrated = hydrated;
+        }
     } else {
         (docs, messages, artifacts, max_sens, ollama_health) = execute_unified_local_recall(
             &opts.query,
@@ -1158,6 +722,7 @@ where
                 cfg.planner.mode,
             ));
     if !is_transform_turn
+        && !reused_pinned_doc
         && opts.extra_context.is_none()
         && !opts.force_web
         && !opts.force_plan
@@ -1224,6 +789,7 @@ where
         || cfg.ai.provider == "ollama"
         || cloud_key.is_none();
 
+    demote_incidental_code_docs_for_non_code_query(&effective_query, &mut docs, &messages);
     if !run_dag_plan && !d1_hydrated {
         if let Some(d1) = docs.first_mut() {
             let rid = next_tool_id;
@@ -1264,7 +830,9 @@ where
         }
     }
 
-    let ollama = OllamaClient::new(&cfg.ollama.url)?.with_thinking(cfg.ollama.thinking);
+    let ollama = OllamaClient::new(&cfg.ollama.url)?
+        .with_thinking(cfg.ollama.thinking)
+        .with_keep_alive(cfg.ollama.effective_keep_alive());
     let health = if use_local {
         match ollama_health {
             Some(h) if h.reachable => h,
@@ -1419,13 +987,18 @@ where
         if let Some((plan, sanitized_prompt)) = plan_result.filter(|(p, _)| !p.steps.is_empty()) {
             ran_dag_plan = true;
             let compile_ms = pt0.elapsed().as_millis() as u64;
-            let short_src = plan
-                .planner_source
-                .strip_prefix("agy:")
-                .map(crate::planner::short_planner_label)
-                .unwrap_or_else(|| "local".to_string());
+            let short_src = if plan.planner_source == "deterministic" {
+                "deterministic".to_string()
+            } else {
+                plan.planner_source
+                    .strip_prefix("agy:")
+                    .map(crate::planner::short_planner_label)
+                    .unwrap_or_else(|| "local".to_string())
+            };
 
-            if let Some(cloud_m) = plan.planner_source.strip_prefix("agy:") {
+            if plan.planner_source == "deterministic" {
+                model_label = format!("{} (plan: fast)", cfg.ollama.chat_model);
+            } else if let Some(cloud_m) = plan.planner_source.strip_prefix("agy:") {
                 let short_m = crate::planner::short_planner_label(cloud_m);
                 model_label = format!("{} (plan: {short_m})", cfg.ollama.chat_model);
             }
@@ -1526,6 +1099,7 @@ where
             }
             merged_docs.truncate(8);
             docs = merged_docs;
+            demote_incidental_code_docs_for_non_code_query(&effective_query, &mut docs, &messages);
 
             for d in &docs {
                 max_sens = max_sens.max(Sensitivity::from_str_loose(&d.sensitivity));
@@ -1783,7 +1357,7 @@ where
     let mut created_draft: Option<DraftRecord> = None;
 
     if needs_local_react {
-        let tools = tool_schemas(true, false, allow_draft);
+        let tools = tool_schemas_for_query(&effective_query, true, false, allow_draft);
         let seed_prompt = if docs.is_empty() && messages.is_empty() && web_sources.is_empty() {
             format!(
                 "Initial local search for \"{}\" returned 0 hits. Use search_contacts, search_messages, or search_documents with broader/alternate spellings to locate the item, then answer concisely.",
@@ -1890,11 +1464,15 @@ where
             || !messages.is_empty()
             || !web_sources.is_empty()
         {
+            // Preserve the frozen `tools` prefix on Ollama synthesis so KV cache hits across the
+            // entire ReAct trace instead of re-prefilling from token ~50 (MiniMax Code §3.4).
+            let tools_hint = (!react_out.schema_rejected && react_out.used_tools)
+                .then_some(tools.as_slice());
             stream_react_synthesis(
                 backend,
                 &mut raw_msgs,
                 ContextBudget::local_ollama(),
-                None,
+                tools_hint,
                 &mut on_event,
             )
             .await?
@@ -1925,6 +1503,15 @@ where
 
     // Standard grounded local synthesis (1 fast Ollama pass + schema-constrained drafts).
     let synth_t0 = Instant::now();
+    let use_deep_synth = opts.deep_plan
+        || (ran_dag_plan && (docs.len() + messages.len() + web_sources.len() >= 4));
+    let synth_model = cfg
+        .ollama
+        .synth_model_for(use_deep_synth, &health.available_models)
+        .to_string();
+    if synth_model != cfg.ollama.chat_model {
+        model_label = format!("Ollama ({synth_model})");
+    }
     if ran_dag_plan {
         on_event(AgentEvent::PlanSynthesisUpdated {
             status: PlanStepStatus::Running,
@@ -2101,6 +1688,7 @@ where
             _ => None,
         } {
             let tid = next_tool_id;
+            next_tool_id += 1;
             let dt0 = Instant::now();
             on_event(AgentEvent::ToolStarted {
                 id: tid,
@@ -2121,12 +1709,18 @@ where
             )
             .await
             {
-                let final_subject = if structured.subject.trim().is_empty() {
-                    default_subject
-                } else {
-                    structured.subject.trim().to_string()
-                };
-                let final_body = structured.body.trim().to_string();
+                let final_subject =
+                    crate::email_compose::finalize_subject(&structured.subject, &default_subject);
+                // Deterministic cleanup: drop echoed prompt labels / invented sign-offs and
+                // append the configured sign-off for the sending account.
+                let identity = cfg
+                    .connectors
+                    .resolve_send_account(reply_msg_id.as_deref(), None)
+                    .map(crate::email_compose::EmailIdentity::from_config)
+                    .unwrap_or_default();
+                let final_body =
+                    crate::email_compose::finalize_email_body(&structured.body, None, &identity)
+                        .unwrap_or_default();
                 let mut answer = structured.summary.trim().to_string();
                 if answer.is_empty() {
                     answer =
@@ -2202,7 +1796,101 @@ where
         }
     }
 
-    let mut user_prompt = build_user_context_prompt(
+    // Axum / E-mem multi-chunk localized evidence extraction under `--deep` / `deep_plan`:
+    // when the top document spans multiple matching sections (e.g., long PDFs or timelines),
+    // extract verbatim facts from up to 3 non-overlapping chunks before synthesis so a 2B SLM
+    // never suffers lost-in-the-middle truncation.
+    if (opts.deep_plan || opts.force_llm) && !docs.is_empty() {
+        let top_doc = docs[0].clone();
+        let eid = next_tool_id;
+        let _ = eid; // last tool id allocated on this turn
+        let et0 = Instant::now();
+        let short_name = std::path::Path::new(&top_doc.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&top_doc.title)
+            .to_string();
+        if let Some(extracted) = extract_map::extract_multichunk_evidence(
+            &top_doc,
+            &effective_query,
+            Some((&ollama, cfg.ollama.chat_model.as_str())),
+            opts.deep_plan,
+        )
+        .await
+        {
+            on_event(AgentEvent::ToolStarted {
+                id: eid,
+                tool: "extract_chunks".into(),
+                arg: truncate_chars(&short_name, 48),
+            });
+            let mode_tag = if extracted.used_llm_workers {
+                "distilled"
+            } else {
+                "extracted"
+            };
+            on_event(AgentEvent::ToolFinished {
+                id: eid,
+                summary: format!("{} sections {mode_tag}", extracted.chunks_inspected),
+                elapsed_ms: et0.elapsed().as_millis() as u64,
+                ok: true,
+            });
+            dag_extra_evidence.push(extracted.digest);
+        }
+    }
+
+    // LightMem / SimpleMem online episodic memory recall (<1ms FTS5 over consolidated `memory_facts`):
+    // skipped on pure general-knowledge trivia AND pure formatting transforms so personal memory
+    // never leaks into encyclopedic Q&A or pollutes KV-cached formatting turns.
+    let pinned_doc_already_in_prefix = reused_pinned_doc
+        && is_continuous
+        && decision.mode == DialogueMode::PinDoc
+        && dag_extra_evidence.is_empty()
+        && !docs.is_empty()
+        && memory.pinned_evidence_prefix.as_ref().is_some_and(|(sig, _)| {
+            let key = format!("d:{}:{}", docs[0].path, docs[0].start_line);
+            sig.split('|').any(|p| p == key)
+        });
+    let episodic_block = if !is_transform_turn
+        && !pinned_doc_already_in_prefix
+        && !crate::ai::is_general_knowledge_query(&effective_query)
+    {
+        match ipc_call_resilient(&DaemonRequest::SearchMemoryFacts {
+            query: effective_query.clone(),
+            allow_private: true,
+            limit: 3,
+        })
+        .await
+        {
+            Ok(DaemonResponse::MemoryFacts { facts }) if !facts.is_empty() => {
+                let mut lines = Vec::new();
+                for (i, f) in facts.iter().take(3).enumerate() {
+                    let dt = if f.source_date > 0 {
+                        format!(" ({})", format_unix_local(f.source_date))
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "[F{}] {}: {} = {}{}",
+                        i + 1,
+                        f.entity,
+                        f.fact_key,
+                        truncate_chars(&f.fact_value, 100),
+                        dt
+                    ));
+                }
+                let joined = truncate_chars(&lines.join("\n"), 420);
+                Some(wrap_untrusted("episodic_memory", "consolidated", &joined))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // ESPA Log-Structured Context (LSC) assembly: separate static/pinned retrieved evidence from
+    // the volatile per-turn question tail so multi-turn follow-ups on the same doc/thread keep
+    // `messages[0..=2]` byte-identical and achieve 10-25× faster KV-cached prefill on CPU.
+    let evidence_block = crate::ai::build_evidence_context_block(
         &effective_query,
         &docs,
         &messages,
@@ -2210,51 +1898,156 @@ where
         &web_sources,
         opts.extra_context.as_deref(),
     );
+    let mut extra_evidence_suffix = String::new();
+    if let Some(ep) = episodic_block {
+        extra_evidence_suffix.push_str("\n\n");
+        extra_evidence_suffix.push_str(&ep);
+    }
     if let Some(note) = build_ui_image_note(local_imgs.len(), web_images.len()) {
-        user_prompt.push_str(&note);
+        extra_evidence_suffix.push_str(&note);
     }
     if !dag_extra_evidence.is_empty() {
-        let joined = truncate_chars(&dag_extra_evidence.join("\n\n"), 1000);
-        user_prompt.push_str(&format!(
-            "\n\nAdditional retrieved evidence from executed plan steps:\n{}",
+        let joined = truncate_chars(&dag_extra_evidence.join("\n\n"), 1400);
+        extra_evidence_suffix.push_str(&format!(
+            "\n\nAdditional retrieved evidence from executed plan/extraction steps:\n{}",
             wrap_untrusted("plan_evidence", "local_dag", &joined)
         ));
     }
+    let full_evidence = if evidence_block.is_empty() {
+        extra_evidence_suffix.trim().to_string()
+    } else if extra_evidence_suffix.is_empty() {
+        evidence_block
+    } else {
+        format!("{evidence_block}{extra_evidence_suffix}")
+    };
+
+    let context_sig = {
+        let mut sig_parts = Vec::new();
+        for d in docs.iter().take(2) {
+            sig_parts.push(format!("d:{}:{}", d.path, d.start_line));
+        }
+        for m in messages.iter().take(2) {
+            sig_parts.push(format!("m:{}:{}", m.thread_id, m.sent_at));
+        }
+        for w in web_sources.iter().take(2) {
+            sig_parts.push(format!("w:{}", w.url));
+        }
+        if !full_evidence.is_empty() {
+            let ev_hash = crate::util::sha256_hex(&full_evidence);
+            sig_parts.push(format!("h:{}", &ev_hash[..16]));
+        }
+        sig_parts.join("|")
+    };
+
+    let own_emails_csv = cfg.connectors.own_emails_csv();
+    let mut tail_prompt = crate::ai::build_question_tail_prompt_grounded(
+        &effective_query,
+        &messages,
+        cfg.connectors.whatsapp.can_send(),
+        (!own_emails_csv.is_empty()).then_some(own_emails_csv.as_str()),
+    );
     if !active_blueprint.is_empty() {
         let mut bp = String::from(
-            "\n\nEXECUTION BLUEPRINT (follow each point concisely and directly in clean markdown without filler; cite ONLY bracketed IDs like [D1], [M1], [W1] that actually appear in the retrieved sections above, never invent missing facts or citation IDs, and do NOT echo leading bullet numbers like '- 1.'):\n",
+            "\n\nEXECUTION BLUEPRINT (internal guidance — do NOT write 'EXECUTION BLUEPRINT' or copy/repeat any instruction line below as a heading; answer directly in clean markdown, cite ONLY bracketed IDs like [D1], [M1], [W1] that actually appear in the retrieved sections above, and never invent missing facts or citation IDs):\n",
         );
         for line in active_blueprint.iter().take(5) {
             bp.push_str("- ");
             bp.push_str(&truncate_chars(line, 220));
             bp.push('\n');
         }
-        user_prompt.push_str(&bp);
+        tail_prompt.push_str(&bp);
     }
-    if is_continuous {
+    if is_continuous || !memory.active_constraints.is_empty() {
         if let Some(mem_note) = memory.working_memory_note() {
-            user_prompt = format!("{mem_note}\n\n{user_prompt}");
+            let insert_pos = tail_prompt
+                .find("\n\nCurrent local date/time:")
+                .or_else(|| tail_prompt.find("Current local date/time:"))
+                .or_else(|| tail_prompt.find("\n\nUser question:\n"));
+            if let Some(pos) = insert_pos {
+                let prefix_nl = if pos == 0 { "" } else { "\n\n" };
+                let suffix_nl = if pos == 0 { "\n\n" } else { "" };
+                tail_prompt.insert_str(pos, &format!("{prefix_nl}{mem_note}{suffix_nl}"));
+            } else {
+                tail_prompt.push_str("\n\n");
+                tail_prompt.push_str(&mem_note);
+            }
         }
     }
-    let mut chat_msgs = build_chat_messages(scoped_history, user_prompt);
-    let use_deep_synth = opts.deep_plan
-        || (ran_dag_plan && (docs.len() + messages.len() + web_sources.len() >= 4));
-    let synth_model = cfg
-        .ollama
-        .synth_model_for(use_deep_synth, &health.available_models);
-    let model_budget = if crate::config::OllamaConfig::is_small_model(synth_model) {
+
+    let (pinned_for_lsc, final_user_prompt): (Option<String>, String) =
+        if is_transform_turn || pinned_doc_already_in_prefix {
+            // Pure reformatting turn or pinned doc already covered in `pinned_evidence_prefix`:
+            // keep `messages[0..=2]` byte-identical so Ollama reuses 95%+ of the KV cache!
+            (
+                memory
+                    .pinned_evidence_prefix
+                    .as_ref()
+                    .map(|(_, prev_ev)| prev_ev.clone()),
+                tail_prompt,
+            )
+        } else if !full_evidence.is_empty() {
+            if is_continuous {
+                match memory.pinned_evidence_prefix.as_ref() {
+                    Some((prev_sig, prev_ev)) if *prev_sig == context_sig => {
+                        // Exact same evidence as prior turn: reuse frozen prefix (0 re-prefill!).
+                        (Some(prev_ev.clone()), tail_prompt)
+                    }
+                    Some((_, prev_ev)) => {
+                        // Continuous turn fetched new/additional evidence: keep prior prefix frozen
+                        // for KV reuse and append only the fresh evidence delta in this turn.
+                        (
+                            Some(prev_ev.clone()),
+                            format!("Additional retrieved context for this follow-up:\n{full_evidence}\n\n{tail_prompt}"),
+                        )
+                    }
+                    None => {
+                        memory.pinned_evidence_prefix =
+                            Some((context_sig.clone(), full_evidence.clone()));
+                        (Some(full_evidence), tail_prompt)
+                    }
+                }
+            } else {
+                memory.pinned_evidence_prefix = Some((context_sig.clone(), full_evidence.clone()));
+                (Some(full_evidence), tail_prompt)
+            }
+        } else if is_continuous {
+            (
+                memory
+                    .pinned_evidence_prefix
+                    .as_ref()
+                    .map(|(_, prev_ev)| prev_ev.clone()),
+                tail_prompt,
+            )
+        } else {
+            (None, tail_prompt)
+        };
+
+    let mut chat_msgs = crate::ai::build_chat_messages_lsc(
+        pinned_for_lsc.as_deref(),
+        scoped_history,
+        final_user_prompt,
+    );
+    let model_budget = if crate::config::OllamaConfig::is_small_model(&synth_model) {
         8_800
     } else {
         16_000
     };
     crate::ai::compact_chat_messages_to_budget(&mut chat_msgs, model_budget);
+    let mut header_filter = LeadingHeaderStripFilter::default();
     let full = match ollama
-        .chat_stream(synth_model, &chat_msgs, |tok| {
-            on_event(AgentEvent::Token(tok.to_string()));
+        .chat_stream(&synth_model, &chat_msgs, |tok| {
+            let out = header_filter.push(tok);
+            if !out.is_empty() {
+                on_event(AgentEvent::Token(out));
+            }
         })
         .await
     {
         Ok(text) => {
+            let tail = header_filter.finish();
+            if !tail.is_empty() {
+                on_event(AgentEvent::Token(tail));
+            }
             let synth_ms = synth_t0.elapsed().as_millis() as u64;
             if ran_dag_plan {
                 on_event(AgentEvent::PlanSynthesisUpdated {
@@ -2262,24 +2055,28 @@ where
                     elapsed_ms: Some(synth_ms),
                 });
             }
-            if synth_ms > 45_000 {
+            let call_stats = ollama.take_call_stats();
+            if synth_ms > 45_000 || std::env::var_os("OMAFIND_PROFILE").is_some() {
                 eprintln!(
-                    "[omafind] slow local synthesis notice: {}ms on {} (docs:{}, msgs:{}, web:{})",
+                    "[omafind] local synthesis telemetry: {}ms on {} (docs:{}, msgs:{}, web:{}) | {}",
                     synth_ms,
                     synth_model,
                     docs.len(),
                     messages.len(),
-                    web_sources.len()
+                    web_sources.len(),
+                    call_stats.format_compact()
                 );
             }
-            let phantom_cites = audit_grounded_citations(&text, &local_sources, &web_sources);
+            let cleaned = strip_leading_blueprint_echo(&text);
+            let (repaired, phantom_cites) =
+                strip_phantom_citations(&cleaned, &local_sources, &web_sources);
             if !phantom_cites.is_empty() {
                 eprintln!(
-                    "[omafind] citation audit notice: ungrounded citation(s) {:?} in answer",
+                    "[omafind] citation audit notice: stripped ungrounded citation(s) {:?} in answer",
                     phantom_cites
                 );
             }
-            text
+            repaired
         }
         Err(e) => {
             if ran_dag_plan {
@@ -2322,14 +2119,28 @@ where
                 ReplyTarget::EmailReply { message_id, .. } => Some(message_id.clone()),
                 _ => None,
             };
-            if !suggested.to.is_empty() {
+            let default_subj = match &reply_target {
+                ReplyTarget::EmailReply { reply_subject, .. } => reply_subject.as_str(),
+                _ => "Follow-up",
+            };
+            let final_subject =
+                crate::email_compose::finalize_subject(&suggested.subject, default_subj);
+            let identity = cfg
+                .connectors
+                .resolve_send_account(reply_to.as_deref(), None)
+                .map(crate::email_compose::EmailIdentity::from_config)
+                .unwrap_or_default();
+            let final_body =
+                crate::email_compose::finalize_email_body(&suggested.body, None, &identity)
+                    .unwrap_or_default();
+            if !suggested.to.is_empty() && !final_body.is_empty() {
                 if let Ok(DaemonResponse::DraftCreated { draft }) =
                     ipc_call_resilient(&DaemonRequest::CreateDraft {
                         connector: "email".into(),
                         to: suggested.to,
                         cc: suggested.cc,
-                        subject: suggested.subject,
-                        body: suggested.body,
+                        subject: final_subject,
+                        body: final_body,
                         attachments: Vec::new(),
                         reply_to_message_id: reply_to,
                     })
@@ -2536,6 +2347,85 @@ mod tests {
     }
 
     #[test]
+    fn thread_hydration_surfaces_latest_payload_and_diffs_shared_template_boilerplate() {
+        let preamble = "\
+Dear Sir/Ma'am,\n\n\
+Please find below the details for the delivery of your recurring order:\n\
+Account ID : ORD-123456\n\
+\n\
+Recipient Name : Sample Recipient\n\
+\n\
+Registered Contact Number : 0000000000\n\
+\n\
+Secondary Contact Name : Sample Caregiver\n\
+\n\
+Secondary Contact Relation : Family\n\
+\n\
+Secondary Contact Number : 1111111111\n\
+\n";
+        assert!(
+            preamble.chars().count() > 280,
+            "preamble must exceed the old 280-char cutoff"
+        );
+        let mk_msg = |idx: i64, cycle: usize, date: &str| MessageRecord {
+            id: format!("em_c{cycle}"),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t_order".into(),
+            sender: "orders@example.org".into(),
+            recipients: vec!["me@user.example".into()],
+            subject: "Order Delivery Details".into(),
+            sent_at: 1_790_000_000 + idx * 86_400,
+            sensitivity: "private_local".into(),
+            body_text: format!(
+                "{preamble}Sequence Number : {cycle} of 35\n\nDelivery Date : {date}\n\nThank you."
+            ),
+            attachments: vec![],
+            archived: false,
+            mail_category: String::new(),
+            category_reason: String::new(),
+            envelope_json: String::new(),
+        };
+        let thread = vec![
+            mk_msg(1, 13, "2026-10-05"),
+            mk_msg(2, 14, "2026-10-26"),
+            mk_msg(3, 15, "2026-11-14"),
+            mk_msg(4, 16, "2026-12-07"),
+        ];
+        let mut hit = MessageHit {
+            id: "em_c16".into(),
+            connector: "email".into(),
+            chat_or_folder: "INBOX".into(),
+            thread_id: "t_order".into(),
+            sender: "orders@example.org".into(),
+            subject: "Order Delivery Details".into(),
+            sent_at: 0,
+            sensitivity: "private_local".into(),
+            snippet: String::new(),
+            attachments: vec![],
+            score: 10.0,
+            archived: false,
+            mail_category: String::new(),
+        };
+
+        hydrate_thread_into_hit(&mut hit, &thread, "me@user.example");
+        assert!(hit.snippet.starts_with("[LATEST "), "newest message must come first");
+        let capped: String = hit.snippet.chars().take(1300).collect();
+        assert!(
+            capped.contains("Sequence Number : 16 of 35"),
+            "latest payload must survive downstream 1300-char cap: {capped}"
+        );
+        assert!(
+            capped.contains("Sequence Number : 15 of 35"),
+            "prior message diff must surface after stripping shared header: {capped}"
+        );
+        assert!(
+            capped.contains("Sequence Number : 14 of 35"),
+            "older sibling diff should remain visible: {capped}"
+        );
+    }
+
+    #[test]
     fn pins_active_document_across_definite_anaphora_sections_and_unpins_on_competing_doc() {
         let paper_path = "/home/user/Projects/demo/docs/paper/lattice_architecture_paper.pdf";
         let mut mem = ConversationMemory::default();
@@ -2668,6 +2558,245 @@ Enterprise business intelligence in regulated banks faces an economic impasse.";
     }
 
     #[test]
+    fn react_seed_messages_freeze_system_prefix_and_move_volatile_tail() {
+        let hist = vec![("q1".to_string(), "a1".to_string())];
+        let m1 = build_react_seed_messages(Some("MEMORY A".into()), &hist, "PROMPT".into(), true);
+        let m2 = build_react_seed_messages(Some("MEMORY B".into()), &hist, "PROMPT".into(), true);
+        assert_eq!(m1[0]["content"], m2[0]["content"], "system prefix must stay byte-identical");
+        assert!(!m1[0]["content"].as_str().unwrap().contains("Current local date/time"));
+        assert!(!m1[0]["content"].as_str().unwrap().contains("MEMORY A"));
+        assert!(m1.last().unwrap()["content"].as_str().unwrap().contains("MEMORY A"));
+        assert!(m2.last().unwrap()["content"].as_str().unwrap().contains("MEMORY B"));
+        assert_eq!(
+            m1.last().unwrap()["content"].as_str().unwrap().matches("Current local date/time:").count(),
+            1
+        );
+
+        // When user_prompt already carries the trailing timestamp (from build_user_context_prompt),
+        // build_react_seed_messages must NOT emit a duplicate timestamp.
+        let with_ts = "evidence\n\nCurrent local date/time: 2026-12-20 00:00\n\nUser question:\nhi";
+        let m3 = build_react_seed_messages(Some("MEMORY C".into()), &hist, with_ts.into(), true);
+        assert_eq!(
+            m3.last().unwrap()["content"].as_str().unwrap().matches("Current local date/time:").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn strip_leading_blueprint_echo_removes_header_without_touching_prose() {
+        assert_eq!(
+            strip_leading_blueprint_echo("## EXECUTION BLUEPRINT\n\nAnswer body [D1]."),
+            "Answer body [D1]."
+        );
+        assert_eq!(
+            strip_leading_blueprint_echo("**EXECUTION BLUEPRINT:**\nActual answer."),
+            "Actual answer."
+        );
+        assert_eq!(
+            strip_leading_blueprint_echo("Normal answer mentioning execution blueprint inline."),
+            "Normal answer mentioning execution blueprint inline."
+        );
+
+        // Streaming LeadingHeaderStripFilter suppresses echoed header LIVE across arbitrary chunks.
+        let mut f = LeadingHeaderStripFilter::default();
+        let mut streamed = String::new();
+        for ch in ["## ", "EXECUTION ", "BLUEPRINT\n", "\n", "Cycle 16 ", "[M1]."] {
+            streamed.push_str(&f.push(ch));
+        }
+        streamed.push_str(&f.finish());
+        assert_eq!(streamed, "Cycle 16 [M1].");
+
+        // Normal prose releases immediately without waiting for newline.
+        let mut f2 = LeadingHeaderStripFilter::default();
+        assert_eq!(f2.push("The "), "The ");
+        assert_eq!(f2.push("answer."), "answer.");
+        assert_eq!(f2.finish(), "");
+    }
+
+    #[test]
+    fn strip_phantom_citations_removes_only_ungrounded_ids() {
+        let local = vec![SourceRef {
+            cite: "M1".into(),
+            kind: crate::sources::SourceKind::Mail,
+            title: "Order".into(),
+            subtitle: "kiran".into(),
+            target: "t1".into(),
+            line: None,
+        }];
+        let (repaired, phantom) = strip_phantom_citations(
+            "Cycle 16 [M1] and not in web [W1] or [D9].",
+            &local,
+            &[],
+        );
+        assert_eq!(phantom, vec!["W1".to_string(), "D9".to_string()]);
+        assert!(repaired.contains("[M1]"), "valid citation must stay: {repaired}");
+        assert!(!repaired.contains("[W1]") && !repaired.contains("[D9]"));
+    }
+
+    #[test]
+    fn demotes_incidental_code_docs_on_non_code_queries_only() {
+        let mk_doc = |path: &str, stype: &str| DocumentHit {
+            path: path.into(),
+            title: path.into(),
+            source_type: stype.into(),
+            sensitivity: "workspace".into(),
+            start_line: 1,
+            end_line: 20,
+            snippet: "biologic cycle".into(),
+            score: 1.0,
+        };
+        let mut docs = vec![
+            mk_doc("/ws/omafind/src/email_text.rs", "code"),
+            mk_doc("/ws/notes/Health.md", "markdown"),
+        ];
+        demote_incidental_code_docs_for_non_code_query(
+            "what was the latest cycle number of biologic infusions for jordan taylor?",
+            &mut docs,
+            &[],
+        );
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].path.ends_with("Health.md"));
+
+        // Explicit code queries keep code files intact.
+        let mut code_docs = vec![
+            mk_doc("/ws/omafind/src/email_text.rs", "code"),
+            mk_doc("/ws/notes/Health.md", "markdown"),
+        ];
+        demote_incidental_code_docs_for_non_code_query(
+            "how does email_text.rs split quoted replies?",
+            &mut code_docs,
+            &[],
+        );
+        assert_eq!(code_docs.len(), 2);
+    }
+
+    #[test]
+    fn intent_scoped_tool_schemas_prune_triage_and_constraint_ledger_persists() {
+        let doc_tools = tool_schemas_for_query("summarize architecture_notes.md", true, false, false);
+        assert!(
+            !doc_tools
+                .iter()
+                .any(|t| t["function"]["name"] == "mail_triage"),
+            "mail_triage should be omitted on non-triage queries"
+        );
+        let inbox_tools = tool_schemas_for_query("show my inbox digest and receipts", true, false, false);
+        assert!(inbox_tools
+            .iter()
+            .any(|t| t["function"]["name"] == "mail_triage"));
+
+        let mut mem = ConversationMemory::default();
+        mem.record_user_constraints("Always reply in concise bullets and only check Gmail.");
+        for i in 0..14 {
+            mem.record_turn(&format!("q{i}"), &format!("a{i}"));
+        }
+        // Step-2 eviction keeps turns.len() <= 12 and even-aligned.
+        assert!(mem.turns.len() <= 12);
+        assert_eq!(mem.turns.len() % 2, 0);
+        // Persistent constraint ledger survives history evictions and topic shifts!
+        mem.reset_focus_for_topic_shift();
+        let note = mem.working_memory_note().expect("constraints must persist");
+        assert!(note.contains("Always reply in concise bullets"));
+    }
+
+    #[test]
+    fn repair_tool_call_args_coerces_strings_enums_and_email_recipients() {
+        let raw = ToolCallSpec {
+            id: "t1".into(),
+            name: "search_messages".into(),
+            arguments: json!({
+                "query": "  invoice  ",
+                "connector": " Email ",
+                "limit": "99"
+            }),
+        };
+        let rep = tools::repair_tool_call_args(&raw);
+        assert_eq!(rep.arguments["query"], "invoice");
+        assert_eq!(rep.arguments["connector"], "email");
+        assert_eq!(rep.arguments["limit"], 8);
+
+        let float_limit = ToolCallSpec {
+            id: "t1b".into(),
+            name: "mail_triage".into(),
+            arguments: json!({ "mode": "Digest", "limit": 12.0, "since_days": "0" }),
+        };
+        let rep_f = tools::repair_tool_call_args(&float_limit);
+        assert_eq!(rep_f.arguments["mode"], "digest");
+        assert_eq!(rep_f.arguments["limit"], 12);
+        assert_eq!(rep_f.arguments["since_days"], 1);
+
+        let draft = ToolCallSpec {
+            id: "t2".into(),
+            name: "create_email_draft".into(),
+            arguments: json!({
+                "to": "alice@example.com, bob@example.com",
+                "subject": "Hi",
+                "body": "Body"
+            }),
+        };
+        let rep_d = tools::repair_tool_call_args(&draft);
+        assert_eq!(rep_d.arguments["to"], json!(["alice@example.com", "bob@example.com"]));
+
+        let json_str_draft = ToolCallSpec {
+            id: "t3".into(),
+            name: "create_email_draft".into(),
+            arguments: json!({
+                "to": "[\"carol@example.com\"]",
+                "subject": "Hi",
+                "body": "Body"
+            }),
+        };
+        assert_eq!(
+            tools::repair_tool_call_args(&json_str_draft).arguments["to"],
+            json!(["carol@example.com"])
+        );
+
+        let wrapped_draft = ToolCallSpec {
+            id: "t4".into(),
+            name: "create_email_draft".into(),
+            arguments: json!({
+                "to": { "items": ["dave@example.com"] },
+                "subject": "Hi",
+                "body": "Body"
+            }),
+        };
+        assert_eq!(
+            tools::repair_tool_call_args(&wrapped_draft).arguments["to"],
+            json!(["dave@example.com"])
+        );
+    }
+
+    #[test]
+    fn user_context_prompt_puts_timestamp_after_evidence_and_balances_tight_docs() {
+        let docs: Vec<DocumentHit> = (0..4)
+            .map(|i| DocumentHit {
+                title: format!("doc{i}.rs"),
+                path: format!("/tmp/doc{i}.rs"),
+                snippet: "a".repeat(2000),
+                score: 1.0,
+                start_line: 1,
+                end_line: 100,
+                source_type: "file".into(),
+                sensitivity: "workspace".into(),
+            })
+            .collect();
+        let web = vec![WebSource {
+            title: "W".into(),
+            url: "https://example.com".into(),
+            content: "web text".into(),
+            score: 0.9,
+        }];
+        let p = crate::ai::build_user_context_prompt("compare", &docs, &[], &[], &web, None);
+        let d1_pos = p.find("[D1]").unwrap();
+        let ts_pos = p.find("Current local date/time:").unwrap();
+        assert!(ts_pos > d1_pos, "timestamp must trail retrieved evidence for KV cache stability");
+        let d4_pos = p.find("[D4]").unwrap();
+        let d4_end = p[d4_pos..].find("\n\n").map(|off| d4_pos + off).unwrap();
+        let d4_slice = &p[d4_pos..d4_end];
+        // Tight mode now allocates 380 chars to [D4] (up from 260) while keeping total budget unchanged.
+        assert!(d4_slice.len() >= 380, "expected >=380 chars for [D4], got {}", d4_slice.len());
+    }
+
+    #[test]
     fn tool_exec_ctx_merge_preserves_retrieved_docs_messages_and_sources() {
         let cfg = OmafindConfig::default();
         let creds = AiCredentials::default();
@@ -2716,7 +2845,7 @@ Enterprise business intelligence in regulated banks faces an economic impasse.";
             archived: false,
             mail_category: String::new(),
         };
-        let outcome = ToolCallOutcome {
+        let mut outcome = ToolCallOutcome {
             ok: true,
             docs: vec![doc],
             messages: vec![msg],
@@ -2737,7 +2866,7 @@ Enterprise business intelligence in regulated banks faces an economic impasse.";
             ..Default::default()
         };
 
-        ctx.merge_outcome(&outcome);
+        ctx.merge_outcome(&mut outcome);
         assert_eq!(ctx.docs.len(), 1);
         assert_eq!(ctx.messages.len(), 1);
         assert_eq!(ctx.local_sources.len(), 1);

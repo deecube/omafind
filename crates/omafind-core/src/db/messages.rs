@@ -11,6 +11,22 @@ use crate::redact::redact_secrets;
 use rusqlite::{params, params_from_iter, types::Value, OptionalExtension};
 use std::collections::HashMap;
 
+/// How message hits are ordered once they qualify as relevant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MessageOrder {
+    /// Pure relevance (BM25 / hybrid RRF).
+    #[default]
+    Relevance,
+    /// Temporal intent ("latest", "most recent"): among hits that are relevant relative to the
+    /// best match, newest first; each thread is represented by its newest matching message.
+    NewestRelevant,
+}
+
+/// Relative relevance a hit needs (vs. the best hit in the same result list) to stay in the
+/// pool that [`MessageOrder::NewestRelevant`] re-orders by date. Scale-free, so it applies
+/// equally to BM25 scores and fused RRF scores.
+pub const NEWEST_RELEVANT_GATE: f64 = 0.5;
+
 #[derive(Debug, Clone, Default)]
 pub struct MessageFilter<'a> {
     pub connector: Option<&'a str>,
@@ -19,6 +35,35 @@ pub struct MessageFilter<'a> {
     pub archived: Option<bool>,
     pub allow_private: bool,
     pub limit: usize,
+    pub order: MessageOrder,
+}
+
+/// Keeps hits scoring at least `NEWEST_RELEVANT_GATE` x the best score, then orders them newest
+/// first. The single implementation of temporal ordering shared by every search entry point.
+pub fn order_newest_relevant(mut hits: Vec<MessageHit>) -> Vec<MessageHit> {
+    let top = hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+    if top > 0.0 {
+        let floor = top * NEWEST_RELEVANT_GATE;
+        hits.retain(|h| h.score >= floor);
+    }
+    hits.sort_by(|a, b| b.sent_at.cmp(&a.sent_at).then_with(|| {
+        b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
+    }));
+    hits
+}
+
+/// Snippet for a message hit: centred on the sender's *authored* text when it contains a query
+/// term (so a reply is represented by what it says, not by the history it quotes), otherwise on
+/// the full body.
+fn message_snippet(connector: &str, body: &str, terms: &[String], max_chars: usize) -> String {
+    if connector == "email" {
+        let authored = crate::email_text::split_email_body(body).authored;
+        let lower = authored.to_ascii_lowercase();
+        if terms.is_empty() || terms.iter().any(|t| lower.contains(t.as_str())) {
+            return center_snippet(&authored, terms, max_chars);
+        }
+    }
+    center_snippet(body, terms, max_chars)
 }
 
 impl IndexDb {
@@ -70,10 +115,12 @@ impl IndexDb {
             .map_err(|e| e.to_string())?;
         {
             let mut upd = tx
-                .prepare("UPDATE messages SET sender = ?1, subject = ?2, body_text = ?3, embedding = NULL WHERE id = ?4")
+                .prepare("UPDATE messages SET sender = ?1, subject = ?2, body_text = ?3, embedding = NULL, search_body = ?5, search_quoted = ?6 WHERE id = ?4")
                 .map_err(|e| e.to_string())?;
             for (id, s, subj, b) in &dirty {
-                upd.execute(params![s, subj, b, id])
+                let connector = message_connector(&tx, id)?;
+                let (sb, sq) = crate::email_text::derive_search_fields(&connector, b);
+                upd.execute(params![s, subj, b, id, sb, sq])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -161,10 +208,12 @@ impl IndexDb {
             .map_err(|e| e.to_string())?;
         {
             let mut upd = tx
-                .prepare("UPDATE messages SET body_text = ?1, embedding = NULL WHERE id = ?2")
+                .prepare("UPDATE messages SET body_text = ?1, embedding = NULL, search_body = ?3, search_quoted = ?4 WHERE id = ?2")
                 .map_err(|e| e.to_string())?;
             for (id, cleaned) in &dirty {
-                upd.execute(params![cleaned, id])
+                let connector = message_connector(&tx, id)?;
+                let (sb, sq) = crate::email_text::derive_search_fields(&connector, cleaned);
+                upd.execute(params![cleaned, id, sb, sq])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -202,8 +251,8 @@ impl IndexDb {
                 .map_err(|e| e.to_string())?;
             let mut stmt = tx
                 .prepare(
-                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json, is_read)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    "INSERT INTO messages (id, connector, chat_or_folder, thread_id, sender, recipients_json, subject, sent_at, sensitivity, body_text, attachments_json, archived, mail_category, category_reason, envelope_json, is_read, search_body, search_quoted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                      ON CONFLICT(id) DO UPDATE SET
                         chat_or_folder = CASE
                             WHEN excluded.archived = 1 AND messages.archived = 0 THEN messages.chat_or_folder
@@ -216,9 +265,12 @@ impl IndexDb {
                         sent_at = excluded.sent_at,
                         sensitivity = excluded.sensitivity,
                         body_text = excluded.body_text,
+                        search_body = excluded.search_body,
+                        search_quoted = excluded.search_quoted,
                         attachments_json = excluded.attachments_json,
                         archived = CASE
                             WHEN excluded.archived = 0 THEN 0
+                            WHEN messages.connector != 'email' OR excluded.chat_or_folder = messages.chat_or_folder THEN excluded.archived
                             ELSE messages.archived
                         END,
                         mail_category = excluded.mail_category,
@@ -235,6 +287,11 @@ impl IndexDb {
                             WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
                             THEN NULL
                             ELSE messages.embedding
+                        END,
+                        embed_version = CASE
+                            WHEN excluded.body_text != messages.body_text OR excluded.subject != messages.subject
+                            THEN 0
+                            ELSE messages.embed_version
                         END",
                 )
                 .map_err(|e| e.to_string())?;
@@ -276,6 +333,8 @@ impl IndexDb {
                     (String::new(), String::new())
                 };
                 let is_read_flag: i64 = env_opt.map(|e| if e.imap_seen { 1 } else { 0 }).unwrap_or(1);
+                let (search_body, search_quoted) =
+                    crate::email_text::derive_search_fields(&m.connector, &clean_body);
                 stmt.execute(params![
                     &m.id,
                     &m.connector,
@@ -293,6 +352,8 @@ impl IndexDb {
                     &cat_reason,
                     &env_json,
                     is_read_flag,
+                    &search_body,
+                    &search_quoted,
                 ])
                 .map_err(|e| e.to_string())?;
                 count += 1;
@@ -532,35 +593,112 @@ impl IndexDb {
         let priority_terms = extract_priority_terms(query);
 
         // Strict Precision Tier 2a: Exact whole-word AND (zero prefix wildcards).
-        let mut hits = self.run_msg_fts_query(&exact_match, &terms, filter, clamped_limit)?;
+        let exact_hits = self.run_msg_fts_query(&exact_match, &terms, filter, clamped_limit)?;
+        let exact_all_matched = !exact_hits.is_empty();
+        let mut by_id: HashMap<String, MessageHit> = HashMap::new();
+        for mut h in exact_hits {
+            h.score += 3.0;
+            by_id.insert(h.id.clone(), h);
+        }
 
         // Tier 2b: Exact whole-word priority-entity AND (e.g. `AURORA` on multi-clause queries).
-        if hits.is_empty() && !priority_terms.is_empty() {
+        if !exact_all_matched && !priority_terms.is_empty() {
             if let Some(prio_exact) = build_fts_match_for_terms_exact(&priority_terms, false) {
                 if prio_exact != exact_match {
-                    hits =
-                        self.run_msg_fts_query(&prio_exact, &terms, filter, clamped_limit * 2)?;
+                    for h in self.run_msg_fts_query(&prio_exact, &terms, filter, clamped_limit * 2)? {
+                        by_id.entry(h.id.clone()).or_insert(h);
+                    }
+                }
+            }
+        }
+
+        // Tier 2c-subject: Dedicated Subject-Column FTS5 pass for 3+ term queries (runs even when
+        // long 4,000-word essays happen to match all terms scattered in their bodies) so exact
+        // subject matches (`"First Principles: Becoming the kind of person who doesn't make
+        // decisions"`) always enter `by_id` and rank #1.
+        if terms.len() >= 3 {
+            let subj_terms: Vec<String> = terms
+                .iter()
+                .filter(|t| !is_summary_wrapper_word(t))
+                .cloned()
+                .collect();
+            if subj_terms.len() >= 2 {
+                let subj_or = subj_terms
+                    .iter()
+                    .map(|t| format!("subject:\"{}\"", t.replace('"', "")))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let min_subj = if subj_terms.len() >= 4 { 3 } else { 2 };
+                for mut h in self.run_msg_fts_query(&subj_or, &terms, filter, clamped_limit * 2)? {
+                    let s_hits = count_subject_term_matches(&h.subject, &subj_terms);
+                    if s_hits >= min_subj {
+                        h.score += (s_hits as f64) * 3.5;
+                        by_id
+                            .entry(h.id.clone())
+                            .and_modify(|existing| {
+                                existing.score = existing.score.max(h.score) + 2.0;
+                            })
+                            .or_insert(h);
+                    }
+                }
+            }
+        }
+
+        // Tier 2c: Full-query Porter-stemmed BM25 OR (true IDF across all content terms).
+        // Crucially runs even when Tier 2b matched a single speaker/person name (e.g. "Caroline")
+        // so messages matching BOTH the person AND the topic ("LGBTQ support group") outrank
+        // arbitrary messages from that person!
+        if !exact_all_matched || by_id.len() < clamped_limit {
+            if let Some(exact_or) = build_fts_match_exact(query, true) {
+                if exact_or != exact_match {
+                    let min_terms = if terms.len() >= 3 { 2 } else { 1 };
+                    let mut or_hits: Vec<MessageHit> = self
+                        .run_msg_fts_query(&exact_or, &terms, filter, clamped_limit * 4)?
+                        .into_iter()
+                        .filter(|h| {
+                            count_matched_terms(
+                                &[&h.subject, &h.sender, &h.chat_or_folder, &h.snippet],
+                                &terms,
+                            ) >= min_terms
+                        })
+                        .collect();
+                    let top = or_hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+                    if top > 0.0 && !by_id.is_empty() {
+                        let floor = top * 0.45;
+                        or_hits.retain(|h| h.score >= floor);
+                    }
+                    for h in or_hits {
+                        by_id
+                            .entry(h.id.clone())
+                            .and_modify(|existing| {
+                                existing.score = existing.score.max(h.score) + 1.5;
+                            })
+                            .or_insert(h);
+                    }
                 }
             }
         }
 
         // Tier 3a: Prefix-wildcard AND (tokens >= 4 chars) only when exact tiers returned 0.
-        if hits.is_empty() {
+        if by_id.is_empty() {
             if let Some(ref pref) = strict_prefix_match {
                 if pref != &exact_match {
-                    hits = self.run_msg_fts_query(pref, &terms, filter, clamped_limit)?;
+                    for h in self.run_msg_fts_query(pref, &terms, filter, clamped_limit)? {
+                        by_id.entry(h.id.clone()).or_insert(h);
+                    }
                 }
             }
         }
-        if hits.is_empty() && !priority_terms.is_empty() {
+        if by_id.is_empty() && !priority_terms.is_empty() {
             if let Some(prio_pref) = build_fts_match_for_terms(&priority_terms, false) {
-                hits = self.run_msg_fts_query(&prio_pref, &terms, filter, clamped_limit * 2)?;
+                for h in self.run_msg_fts_query(&prio_pref, &terms, filter, clamped_limit * 2)? {
+                    by_id.entry(h.id.clone()).or_insert(h);
+                }
             }
         }
 
-        // Tier 3b: Broad OR fallback with minimum term coverage + strict relative score-gap cutoff
-        // so low-confidence stragglers never leak into top results.
-        if hits.is_empty() {
+        // Tier 3b: Broad prefix-OR fallback only when all exact/prefix AND tiers returned 0.
+        if by_id.is_empty() {
             if let Some(broad_match) = build_fts_match(query, true) {
                 if Some(&broad_match) != strict_prefix_match.as_ref() {
                     let min_terms = if terms.len() >= 3 { 2 } else { 1 };
@@ -576,14 +714,18 @@ impl IndexDb {
                         .collect();
                     let top = broad.iter().map(|h| h.score).fold(0.0_f64, f64::max);
                     if top > 0.0 {
-                        let floor = top * 0.72;
+                        let floor = top * 0.65;
                         broad.retain(|h| h.score >= floor);
                     }
                     broad.truncate(clamped_limit);
-                    hits = broad;
+                    for h in broad {
+                        by_id.entry(h.id.clone()).or_insert(h);
+                    }
                 }
             }
         }
+
+        let mut hits: Vec<MessageHit> = by_id.into_values().collect();
 
         // Re-rank lexical hits so matches in sender/subject and matches on priority entity
         // terms + additional query terms rise cleanly to the top.
@@ -598,7 +740,7 @@ impl IndexDb {
                 .count();
             let extra_hits =
                 count_matched_terms(&[&h.subject, &h.sender, &h.chat_or_folder, &h.snippet], &terms);
-            h.score += (header_hits as f64) * 2.5 + (prio_hits as f64) * 4.0 + (extra_hits as f64) * 0.75;
+            h.score += (header_hits as f64) * 2.0 + (prio_hits as f64) * 3.0 + (extra_hits as f64) * 1.5;
         }
         hits.sort_by(|a, b| {
             b.score
@@ -610,7 +752,28 @@ impl IndexDb {
         Ok(hits)
     }
 
+    /// Hybrid (FTS + vector RRF) message search honouring `filter.order`. With
+    /// [`MessageOrder::NewestRelevant`] a wider relevance pool is retrieved and re-ordered by
+    /// date via [`order_newest_relevant`].
     pub fn search_messages_hybrid_by_filter(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        filter: &MessageFilter<'_>,
+    ) -> Result<Vec<MessageHit>, String> {
+        if filter.order == MessageOrder::NewestRelevant && !query.trim().is_empty() {
+            let want = filter.limit.clamp(1, 50);
+            let mut wide = filter.clone();
+            wide.limit = (want * 4).min(50);
+            let pool = self.search_messages_hybrid_relevance(query, query_vec, &wide)?;
+            let mut ordered = order_newest_relevant(pool);
+            ordered.truncate(want);
+            return Ok(ordered);
+        }
+        self.search_messages_hybrid_relevance(query, query_vec, filter)
+    }
+
+    fn search_messages_hybrid_relevance(
         &self,
         query: &str,
         query_vec: Option<&[f32]>,
@@ -632,9 +795,39 @@ impl IndexDb {
             .iter()
             .map(|m| (m.thread_id.clone(), m.id.clone()))
             .collect();
-        // Deduplicate vector candidates by `thread_id` (preserving the highest similarity per
-        // thread) so a single active chat thread cannot flood top-K hybrid results.
-        let mut best_by_thread: HashMap<String, (String, f32)> = HashMap::new();
+        // Preserve up to `TOP_PER_THREAD` distinct highest-similarity turns per `thread_id` so
+        // multi-topic chats (WhatsApp groups, long conversations) don't collapse to one message,
+        // while keeping any single active thread from flooding top-K results. Only map a vector hit
+        // onto an existing FTS representative for weak corroboration (< VECTOR_ONLY_MIN_SIM);
+        // strong semantic hits keep their exact message ID.
+        const TOP_PER_THREAD: usize = 2;
+        let mut best_by_thread: HashMap<String, Vec<(String, f32)>> = HashMap::new();
+        let mut record_vec_hit = |tid: &str, msg_id: &str, sim: f32| {
+            let target_id = if sim < super::hybrid::VECTOR_ONLY_MIN_SIM {
+                fts_thread_to_id
+                    .get(tid)
+                    .cloned()
+                    .unwrap_or_else(|| msg_id.to_string())
+            } else {
+                msg_id.to_string()
+            };
+            let bucket = best_by_thread.entry(tid.to_string()).or_default();
+            if let Some(existing) = bucket.iter_mut().find(|(id, _)| *id == target_id) {
+                if sim > existing.1 {
+                    existing.1 = sim;
+                }
+            } else if bucket.len() < TOP_PER_THREAD {
+                bucket.push((target_id, sim));
+            } else if let Some((min_idx, &(_, min_sim))) = bucket
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.1.partial_cmp(&b.1.1).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                if sim > min_sim {
+                    bucket[min_idx] = (target_id, sim);
+                }
+            }
+        };
         let connector_filter = filter
             .connector
             .map(str::trim)
@@ -642,13 +835,29 @@ impl IndexDb {
 
         let has_sender = filter.sender.is_some_and(|s| !s.trim().is_empty());
         if has_sender {
-            // Fuzzy `LIKE` sender matching stays in SQL.
-            let mut vec_sql = String::from(
-                "SELECT m.id, m.thread_id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
-            );
-            let mut bind: Vec<Value> = Vec::new();
+            // Use `messages_fts` to narrow candidate rows by `sender` / `chat_or_folder` in <5ms
+            // instead of scanning & decrypting all 100k+ SQLCipher rows with unindexed `LIKE`.
+            let sender_fts = filter.sender.and_then(build_sender_fts_clause);
+            let (mut vec_sql, mut bind) = if let Some(s_fts) = sender_fts {
+                (
+                    String::from(
+                        "SELECT m.id, m.thread_id, m.embedding
+                         FROM messages_fts
+                         JOIN messages m ON messages_fts.rowid = m.rowid
+                         WHERE messages_fts MATCH ? AND m.embedding IS NOT NULL",
+                    ),
+                    vec![Value::Text(s_fts)],
+                )
+            } else {
+                (
+                    String::from(
+                        "SELECT m.id, m.thread_id, m.embedding FROM messages m WHERE m.embedding IS NOT NULL",
+                    ),
+                    Vec::new(),
+                )
+            };
             append_msg_filters(&mut vec_sql, &mut bind, filter, true);
-            vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 2000");
+            vec_sql.push_str(" ORDER BY m.sent_at DESC LIMIT 600");
             let mut stmt = self.conn.prepare(&vec_sql).map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params_from_iter(bind), |row| {
@@ -664,13 +873,7 @@ impl IndexDb {
                 let sim = crate::vector::cosine_similarity_le_blob(q_vec, &blob);
                 let in_fts = by_id.contains_key(&id) || fts_thread_to_id.contains_key(&tid);
                 if passes_vector_gate(sim, in_fts) {
-                    let target_id = fts_thread_to_id.get(&tid).cloned().unwrap_or(id);
-                    match best_by_thread.get(&tid) {
-                        Some(&(_, prev)) if prev >= sim => {}
-                        _ => {
-                            best_by_thread.insert(tid, (target_id, sim));
-                        }
-                    }
+                    record_vec_hit(&tid, &id, sim);
                 }
             }
         } else {
@@ -687,22 +890,14 @@ impl IndexDb {
                     let in_fts =
                         by_id.contains_key(&m.id) || fts_thread_to_id.contains_key(&m.thread_id);
                     if passes_vector_gate(sim, in_fts) {
-                        let target_id = fts_thread_to_id
-                            .get(&m.thread_id)
-                            .cloned()
-                            .unwrap_or_else(|| m.id.clone());
-                        match best_by_thread.get(&m.thread_id) {
-                            Some(&(_, prev)) if prev >= sim => {}
-                            _ => {
-                                best_by_thread.insert(m.thread_id.clone(), (target_id, sim));
-                            }
-                        }
+                        record_vec_hit(&m.thread_id, &m.id, sim);
                     }
                 },
             );
         }
 
-        let mut vec_candidates: Vec<(String, f32)> = best_by_thread.into_values().collect();
+        let mut vec_candidates: Vec<(String, f32)> =
+            best_by_thread.into_values().flatten().collect();
         vec_candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         vec_candidates.truncate(clamped_limit * 2);
 
@@ -727,16 +922,18 @@ impl IndexDb {
                         let att_raw: String = row.get(9)?;
                         let attachments: Vec<String> =
                             serde_json::from_str(&att_raw).unwrap_or_default();
+                        let connector: String = row.get(1)?;
+                        let snippet = message_snippet(&connector, &redact_secrets(&body), &terms, 600);
                         Ok(MessageHit {
                             id: row.get(0)?,
-                            connector: row.get(1)?,
+                            connector,
                             chat_or_folder: row.get(2)?,
                             thread_id: row.get(3)?,
                             sender: row.get(4)?,
                             subject: row.get(5)?,
                             sent_at: row.get(6)?,
                             sensitivity: row.get(7)?,
-                            snippet: center_snippet(&redact_secrets(&body), &terms, 600),
+                            snippet,
                             attachments,
                             score: sim as f64,
                             archived: row.get::<_, i64>(10)? != 0,
@@ -759,14 +956,34 @@ impl IndexDb {
             }
         }
 
-        Ok(fuse_hybrid_hits(
+        let mut fused = fuse_hybrid_hits(
             fts_hits,
             vec_scored,
             by_id,
-            clamped_limit,
+            clamped_limit * 2,
             |h| h.id.clone(),
             |h, score| h.score = score,
-        ))
+        );
+        // Mirror `exact_filename_rrf_bonus` from `documents.rs`: when an email's subject directly
+        // matches >=3 distinctive query terms (e.g. user pasted a headline/topic from a digest),
+        // boost it cleanly above older loosely related embedded newsletters in RRF. In temporal
+        // `NewestRelevant` mode, cap the bonus so `top * NEWEST_RELEVANT_GATE` stays scale-safe.
+        let bonus_cap = if filter.order == MessageOrder::NewestRelevant {
+            0.020
+        } else {
+            f64::INFINITY
+        };
+        for hit in &mut fused {
+            hit.score += subject_overlap_rrf_bonus(&hit.subject, &terms).min(bonus_cap);
+        }
+        fused.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.sent_at.cmp(&a.sent_at))
+        });
+        fused.truncate(clamped_limit);
+        Ok(fused)
     }
 
     pub fn get_thread(
@@ -855,23 +1072,74 @@ impl IndexDb {
         Ok(())
     }
 
+    pub fn get_message_thread_id(&self, msg_id: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT thread_id FROM messages WHERE id = ?1",
+                params![msg_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
     pub fn list_messages_missing_embeddings(
         &self,
         limit: usize,
     ) -> Result<Vec<(String, String)>, String> {
+        // Embed authored prose (`search_body`) rather than raw quoted chains, and include recent
+        // (<= 90 days) newsletters so modern digests are semantically searchable alongside personal mail.
+        let newsletter_cutoff = crate::util::unix_secs().saturating_sub(90 * 86_400);
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, (subject || '\nFrom: ' || sender || '\n' || body_text) FROM messages
+                "SELECT id, (subject || '\nFrom: ' || sender || '\n' || COALESCE(NULLIF(search_body, ''), body_text))
+                 FROM messages
                  WHERE embedding IS NULL
-                   AND (connector != 'email' OR mail_category NOT IN ('promo', 'automated', 'newsletter'))
-                 ORDER BY sent_at DESC LIMIT ?1",
+                   AND (
+                       connector != 'email'
+                       OR mail_category NOT IN ('promo', 'automated', 'newsletter')
+                       OR (mail_category = 'newsletter' AND sent_at >= ?1)
+                   )
+                 ORDER BY sent_at DESC LIMIT ?2",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![limit.clamp(1, 200) as i64], |row| {
+            .query_map(params![newsletter_cutoff, limit.clamp(1, 2000) as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Lists messages whose existing embeddings were computed with an older `embed_version`
+    /// (e.g. pre-prefix `nomic-embed-text` vectors) so idle background passes upgrade them smoothly.
+    pub fn list_messages_stale_embeddings(
+        &self,
+        target_version: i64,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, String> {
+        let newsletter_cutoff = crate::util::unix_secs().saturating_sub(90 * 86_400);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, (subject || '\nFrom: ' || sender || '\n' || COALESCE(NULLIF(search_body, ''), body_text))
+                 FROM messages
+                 WHERE embedding IS NOT NULL
+                   AND embed_version < ?1
+                   AND (
+                       connector != 'email'
+                       OR mail_category NOT IN ('promo', 'automated', 'newsletter')
+                       OR (mail_category = 'newsletter' AND sent_at >= ?2)
+                   )
+                 ORDER BY sent_at DESC LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![target_version, newsletter_cutoff, limit.clamp(1, 200) as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
@@ -879,8 +1147,8 @@ impl IndexDb {
     pub fn set_message_embedding(&self, msg_id: &str, embedding_blob: &[u8]) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE messages SET embedding = ?1 WHERE id = ?2",
-                params![embedding_blob, msg_id],
+                "UPDATE messages SET embedding = ?1, embed_version = ?2 WHERE id = ?3",
+                params![embedding_blob, super::schema::CURRENT_EMBED_VERSION, msg_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -900,11 +1168,15 @@ impl IndexDb {
         let mut updated = 0usize;
         {
             let mut stmt = tx
-                .prepare("UPDATE messages SET embedding = ?1 WHERE id = ?2")
+                .prepare("UPDATE messages SET embedding = ?1, embed_version = ?2 WHERE id = ?3")
                 .map_err(|e| e.to_string())?;
             for (id, blob) in items {
                 updated += stmt
-                    .execute(params![blob.as_slice(), id])
+                    .execute(params![
+                        blob.as_slice(),
+                        super::schema::CURRENT_EMBED_VERSION,
+                        id
+                    ])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -1294,16 +1566,26 @@ impl IndexDb {
         filter: &MessageFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MessageHit>, String> {
-        let mut sql = String::from(
+        // When `filter.sender` is set, intersect the FTS5 sender/chat_or_folder posting list
+        // directly inside `MATCH` so common terms like `"newsletter"` don't decrypt tens of
+        // thousands of non-matching rows before `LIKE` post-filtering.
+        let effective_fts = if let Some(sender_fts) = filter.sender.and_then(build_sender_fts_clause)
+        {
+            format!("({sender_fts}) AND ({fts_expr})")
+        } else {
+            fts_expr.to_string()
+        };
+        let mut sql = format!(
             "SELECT m.id, m.connector, m.chat_or_folder, m.thread_id, m.sender, m.subject,
                     m.sent_at, m.sensitivity,
-                    m.body_text, m.attachments_json, bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) AS rank,
+                    m.body_text, m.attachments_json, {bm25} AS rank,
                     m.archived, m.mail_category
              FROM messages_fts
              JOIN messages m ON messages_fts.rowid = m.rowid
              WHERE messages_fts MATCH ?",
+            bm25 = super::schema::MESSAGES_BM25,
         );
-        let mut bind: Vec<Value> = vec![Value::Text(fts_expr.to_string())];
+        let mut bind: Vec<Value> = vec![Value::Text(effective_fts)];
         append_msg_filters(&mut sql, &mut bind, filter, true);
         sql.push_str(" ORDER BY rank ASC, m.sent_at DESC LIMIT ?");
         bind.push(Value::Integer((limit * 3) as i64));
@@ -1320,7 +1602,7 @@ impl IndexDb {
                 let archived_int: i64 = row.get(11)?;
                 let mail_cat: String = row.get(12)?;
                 let subj: String = row.get(5)?;
-                let snippet = center_snippet(&redact_secrets(&body), terms, 1000);
+                let snippet = message_snippet(&conn_kind, &redact_secrets(&body), terms, 1000);
                 let cat_bonus = if conn_kind == "email" {
                     super::mail_triage::MailCategory::search_bonus(&mail_cat)
                         + super::mail_triage::affinity_bonus_for_message(
@@ -1350,22 +1632,42 @@ impl IndexDb {
             })
             .map_err(|e| e.to_string())?;
 
-        // Deduplicate by thread_id, keeping the highest-scoring (or most recent) message per thread.
-        let mut by_thread: HashMap<String, MessageHit> = HashMap::new();
+        // Deduplicate by thread_id. Relevance order: the best-scoring message (or a near-tie that
+        // is newer). Temporal order: the newest message that is itself relevant (>= the gate
+        // relative to the thread's best), keeping the thread's best score for cross-thread gating.
+        let mut per_thread: HashMap<String, Vec<MessageHit>> = HashMap::new();
         for hit_res in rows {
             let hit = hit_res.map_err(|e| e.to_string())?;
-            by_thread
-                .entry(hit.thread_id.clone())
-                .and_modify(|existing| {
-                    if hit.score > existing.score
-                        || (hit.sent_at > existing.sent_at && hit.score >= existing.score * 0.85)
-                    {
-                        *existing = hit.clone();
-                    }
-                })
-                .or_insert(hit);
+            per_thread.entry(hit.thread_id.clone()).or_default().push(hit);
         }
-        let mut deduped: Vec<MessageHit> = by_thread.into_values().collect();
+        let newest_mode = filter.order == MessageOrder::NewestRelevant;
+        let mut deduped: Vec<MessageHit> = per_thread
+            .into_values()
+            .filter_map(|group| {
+                let best = group.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+                if newest_mode {
+                    let floor = best * NEWEST_RELEVANT_GATE;
+                    group
+                        .into_iter()
+                        .filter(|h| h.score >= floor)
+                        .max_by_key(|h| h.sent_at)
+                        .map(|mut h| {
+                            h.score = best;
+                            h
+                        })
+                } else {
+                    group.into_iter().reduce(|existing, hit| {
+                        if hit.score > existing.score
+                            || (hit.sent_at > existing.sent_at && hit.score >= existing.score * 0.85)
+                        {
+                            hit
+                        } else {
+                            existing
+                        }
+                    })
+                }
+            })
+            .collect();
         deduped.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1374,6 +1676,91 @@ impl IndexDb {
         });
         deduped.truncate(limit);
         Ok(deduped)
+    }
+}
+
+fn is_summary_wrapper_word(tok: &str) -> bool {
+    matches!(
+        tok,
+        "discussion"
+            | "coverage"
+            | "article"
+            | "piece"
+            | "story"
+            | "edition"
+            | "issue"
+            | "newsletter"
+            | "topic"
+            | "points"
+            | "insights"
+            | "section"
+            | "regarding"
+    )
+}
+
+fn count_subject_term_matches(subject: &str, terms: &[String]) -> usize {
+    let norm_subj = subject
+        .replace(['\u{2019}', '\u{2018}', '`'], "'")
+        .to_ascii_lowercase();
+    terms
+        .iter()
+        .filter(|t| t.len() >= 3 && !is_summary_wrapper_word(t))
+        .filter(|t| norm_subj.contains(t.as_str()))
+        .count()
+}
+
+fn subject_overlap_rrf_bonus(subject: &str, terms: &[String]) -> f64 {
+    let content_terms: Vec<&String> = terms
+        .iter()
+        .filter(|t| t.len() >= 3 && !is_summary_wrapper_word(t))
+        .collect();
+    if content_terms.len() < 3 {
+        return 0.0;
+    }
+    let norm_subj = subject
+        .replace(['\u{2019}', '\u{2018}', '`'], "'")
+        .to_ascii_lowercase();
+    let hits = content_terms
+        .iter()
+        .filter(|t| norm_subj.contains(t.as_str()))
+        .count();
+    let ratio = hits as f64 / content_terms.len() as f64;
+    if hits >= 4 || (hits >= 3 && ratio >= 0.45) {
+        // Scale strongly with subject coverage ratio so a 6/6 exact-subject match (+0.070)
+        // decisively outranks a partial 3/6 subject match (+0.025) even when the partial match
+        // also has a vector RRF boost.
+        0.010 + (ratio * ratio) * 0.060
+    } else {
+        0.0
+    }
+}
+
+fn build_sender_fts_clause(raw_sender: &str) -> Option<String> {
+    let clean = raw_sender.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let toks: Vec<String> = clean
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .take(4)
+        .map(|t| t.replace('"', ""))
+        .collect();
+    if toks.is_empty() {
+        return None;
+    }
+    let per_tok: Vec<String> = toks
+        .iter()
+        .map(|t| format!("(sender:\"{t}\"* OR chat_or_folder:\"{t}\"*)"))
+        .collect();
+    if toks.len() > 1 {
+        let compact = toks.concat();
+        Some(format!(
+            "({}) OR (sender:\"{compact}\"* OR chat_or_folder:\"{compact}\"*)",
+            per_tok.join(" AND ")
+        ))
+    } else {
+        Some(per_tok[0].clone())
     }
 }
 
@@ -1440,4 +1827,9 @@ fn append_msg_filters(
         sql.push_str(" AND m.sent_at >= ?");
         bind.push(Value::Integer(ts));
     }
+}
+
+fn message_connector(conn: &rusqlite::Connection, id: &str) -> Result<String, String> {
+    conn.query_row("SELECT connector FROM messages WHERE id = ?1", params![id], |r| r.get(0))
+        .map_err(|e| e.to_string())
 }

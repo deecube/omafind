@@ -76,8 +76,8 @@ impl IndexDb {
     pub fn set_artifact_embedding(&self, id: &str, embedding_blob: &[u8]) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE artifacts SET embedding = ?1 WHERE id = ?2",
-                params![embedding_blob, id],
+                "UPDATE artifacts SET embedding = ?1, embed_version = ?2 WHERE id = ?3",
+                params![embedding_blob, super::schema::CURRENT_EMBED_VERSION, id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -97,11 +97,15 @@ impl IndexDb {
         let mut updated = 0usize;
         {
             let mut stmt = tx
-                .prepare("UPDATE artifacts SET embedding = ?1 WHERE id = ?2")
+                .prepare("UPDATE artifacts SET embedding = ?1, embed_version = ?2 WHERE id = ?3")
                 .map_err(|e| e.to_string())?;
             for (id, blob) in items {
                 updated += stmt
-                    .execute(params![blob.as_slice(), id])
+                    .execute(params![
+                        blob.as_slice(),
+                        super::schema::CURRENT_EMBED_VERSION,
+                        id
+                    ])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -109,19 +113,30 @@ impl IndexDb {
         Ok(updated)
     }
 
-    fn run_artifact_fts(&self, fts_match: &str, limit: usize) -> Result<Vec<ArtifactHit>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT a.id, a.kind, a.title, a.body_text, a.sensitivity, a.updated_at,
-                        bm25(artifacts_fts, 4.0, 1.0) AS rank
-                 FROM artifacts_fts
-                 JOIN artifacts a ON a.rowid = artifacts_fts.rowid
-                 WHERE artifacts_fts MATCH ?1
-                 ORDER BY rank ASC, a.updated_at DESC
-                 LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
+    fn run_artifact_fts(
+        &self,
+        fts_match: &str,
+        allow_private: bool,
+        limit: usize,
+    ) -> Result<Vec<ArtifactHit>, String> {
+        let sql = if allow_private {
+            "SELECT a.id, a.kind, a.title, a.body_text, a.sensitivity, a.updated_at,
+                    bm25(artifacts_fts, 4.0, 1.0) AS rank
+             FROM artifacts_fts
+             JOIN artifacts a ON a.rowid = artifacts_fts.rowid
+             WHERE artifacts_fts MATCH ?1
+             ORDER BY rank ASC, a.updated_at DESC
+             LIMIT ?2"
+        } else {
+            "SELECT a.id, a.kind, a.title, a.body_text, a.sensitivity, a.updated_at,
+                    bm25(artifacts_fts, 4.0, 1.0) AS rank
+             FROM artifacts_fts
+             JOIN artifacts a ON a.rowid = artifacts_fts.rowid
+             WHERE artifacts_fts MATCH ?1 AND a.sensitivity != 'private_local'
+             ORDER BY rank ASC, a.updated_at DESC
+             LIMIT ?2"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![fts_match, limit as i64], |r| {
                 Ok(ArtifactHit {
@@ -142,6 +157,7 @@ impl IndexDb {
         &self,
         query: &str,
         query_vec: Option<&[f32]>,
+        allow_private: bool,
         limit: usize,
     ) -> Result<Vec<ArtifactHit>, String> {
         let clamped_limit = limit.clamp(1, 30);
@@ -152,11 +168,11 @@ impl IndexDb {
         let priority_terms = extract_priority_terms(query);
         let mut fts_hits = match build_fts_match(query, false) {
             Some(strict) => {
-                let mut h = self.run_artifact_fts(&strict, clamped_limit * 2)?;
+                let mut h = self.run_artifact_fts(&strict, allow_private, clamped_limit * 2)?;
                 if h.is_empty() && !priority_terms.is_empty() {
                     if let Some(prio) = build_fts_match_for_terms(&priority_terms, false) {
                         if prio != strict {
-                            h = self.run_artifact_fts(&prio, clamped_limit * 2)?;
+                            h = self.run_artifact_fts(&prio, allow_private, clamped_limit * 2)?;
                         }
                     }
                 }
@@ -165,7 +181,7 @@ impl IndexDb {
                         if broad != strict {
                             let min_terms = if terms.len() >= 3 { 2 } else { 1 };
                             h = self
-                                .run_artifact_fts(&broad, clamped_limit * 2)?
+                                .run_artifact_fts(&broad, allow_private, clamped_limit * 2)?
                                 .into_iter()
                                 .filter(|a| {
                                     count_matched_terms(&[&a.title, &a.snippet], &terms)
@@ -188,14 +204,16 @@ impl IndexDb {
         };
 
         // Two-phase zero-allocation vector recall: scan `(id, embedding)` first, then hydrate winners.
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, embedding
-                 FROM artifacts WHERE embedding IS NOT NULL
-                 ORDER BY updated_at DESC LIMIT 2000",
-            )
-            .map_err(|e| e.to_string())?;
+        let vec_sql = if allow_private {
+            "SELECT id, embedding
+             FROM artifacts WHERE embedding IS NOT NULL
+             ORDER BY updated_at DESC LIMIT 2000"
+        } else {
+            "SELECT id, embedding
+             FROM artifacts WHERE embedding IS NOT NULL AND sensitivity != 'private_local'
+             ORDER BY updated_at DESC LIMIT 2000"
+        };
+        let mut stmt = self.conn.prepare(vec_sql).map_err(|e| e.to_string())?;
 
         let mut by_id: HashMap<String, ArtifactHit> =
             fts_hits.iter().map(|a| (a.id.clone(), a.clone())).collect();

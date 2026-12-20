@@ -259,6 +259,8 @@ pub enum ProtocolTrigger {
         note: Option<String>,
         dry_run: bool,
     },
+    /// `/p resume [run_id]` (alias `retry`) — retry a failed run from its failed step.
+    Resume { run_id: Option<String> },
 }
 
 /// Parses both explicit slash syntax (`/p sunshine [note]`, `/protocol --dry-run sunshine`)
@@ -334,10 +336,51 @@ fn parse_protocol_args(rest_raw: &str) -> ProtocolTrigger {
         return ProtocolTrigger::List;
     }
 
+    // Match multi-word protocol triggers (e.g. `"save drop"`) before falling back to splitting
+    // on the first whitespace token, preferring the longest matching trigger.
+    let loaded = load_all_protocols();
+    let rem_lower = remaining.to_ascii_lowercase();
+    let mut best_multi: Option<(String, usize)> = None;
+    for spec in &loaded {
+        for cand in std::iter::once(spec.name.as_str()).chain(spec.triggers.iter().map(String::as_str))
+        {
+            let c_trim = cand.trim();
+            if !c_trim.contains(char::is_whitespace) {
+                continue;
+            }
+            let c_low = c_trim.to_ascii_lowercase();
+            if let Some(after) = rem_lower.strip_prefix(&c_low) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    let len = c_low.len();
+                    if best_multi.as_ref().is_none_or(|(_, best_len)| len > *best_len) {
+                        best_multi = Some((c_low, len));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((matched_trigger, matched_len)) = best_multi {
+        let tail = remaining[matched_len..].trim();
+        let note = (!tail.is_empty()).then(|| tail.to_string());
+        return ProtocolTrigger::Run {
+            name: matched_trigger,
+            note,
+            dry_run,
+        };
+    }
+
     let (name_raw, tail) = match remaining.find(char::is_whitespace) {
         Some(idx) => (&remaining[..idx], remaining[idx..].trim()),
         None => (remaining, ""),
     };
+    if name_raw.eq_ignore_ascii_case("resume") || name_raw.eq_ignore_ascii_case("retry") {
+        let run_id = tail
+            .split_whitespace()
+            .next()
+            .map(|s| s.trim_matches('`').to_string())
+            .filter(|s| !s.is_empty());
+        return ProtocolTrigger::Resume { run_id };
+    }
     let name = name_raw
         .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | '.' | ':' | '!' | '?'))
         .to_ascii_lowercase();
@@ -458,14 +501,27 @@ fn format_local_strftime(ts_unix: i64, fmt: &str) -> String {
         .replace("%S", &sec)
 }
 
+/// True only for variable references like `$save.paths` or `$note` (ASCII alpha/underscore
+/// immediately after `$`), never currency literals like `$500` or `$19.99`.
+fn is_var_reference(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('$') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 /// Renders a protocol string template supporting:
 /// - Whole-string `$step.field` references (e.g. `body = "$compose.body"`)
 /// - Inline `{{step.field}}` placeholders
 /// - Local date/time tokens: `{{date}}` (`YYYY-MM-DD`), `{{date:%Y-%m-%d}}`, `{{time}}` (`HH:MM`)
 pub fn render_template(tpl: &str, vars: &HashMap<String, Value>, now_unix: i64) -> String {
     let trimmed = tpl.trim();
-    if trimmed.starts_with('$') && !trimmed.contains(char::is_whitespace) && !trimmed.contains("{{")
-    {
+    if is_var_reference(trimmed) && !trimmed.contains("{{") {
         return lookup_var(vars, trimmed)
             .map(value_to_inline_string)
             .unwrap_or_default();
@@ -511,7 +567,7 @@ pub fn resolve_string_list(
     let mut out = Vec::new();
     for raw in list.as_slice_vec() {
         let trimmed = raw.trim();
-        let maybe_array_key = if trimmed.starts_with('$') && !trimmed.contains(char::is_whitespace) {
+        let maybe_array_key = if is_var_reference(trimmed) {
             Some(trimmed)
         } else {
             trimmed
@@ -649,6 +705,26 @@ pub fn write_protocol_scaffold(name: &str) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_protocol_resume_and_retry() {
+        assert_eq!(
+            parse_protocol_trigger("/p resume"),
+            Some(ProtocolTrigger::Resume { run_id: None })
+        );
+        assert_eq!(
+            parse_protocol_trigger("/p retry `prun_abc123`"),
+            Some(ProtocolTrigger::Resume {
+                run_id: Some("prun_abc123".into())
+            })
+        );
+        assert_eq!(
+            parse_protocol_trigger("run protocol resume prun_x"),
+            Some(ProtocolTrigger::Resume {
+                run_id: Some("prun_x".into())
+            })
+        );
+    }
 
     #[test]
     fn parses_slash_and_natural_protocol_triggers_strictly() {
@@ -801,5 +877,13 @@ allow_edit_reply = true
             .expect("second call")
             .is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_template_preserves_currency_literals() {
+        let vars = HashMap::new();
+        assert_eq!(render_template("$500", &vars, 0), "$500");
+        assert_eq!(render_template("$19.99", &vars, 0), "$19.99");
+        assert_eq!(render_template("$missing.var", &vars, 0), "");
     }
 }

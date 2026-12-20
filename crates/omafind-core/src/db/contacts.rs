@@ -256,6 +256,34 @@ fn is_relay_email(email: &str) -> bool {
     email.ends_with("privaterelay.appleid.com")
 }
 
+/// Multi-user platform notification/relay addresses (e.g. `notifications@github.com`,
+/// `noreply@github.com`) send on behalf of thousands of unrelated humans with different
+/// display names and must NEVER be unioned into one contact mega-cluster by email alone.
+fn is_multi_user_platform_sender(email: &str) -> bool {
+    let lower = email.trim().to_ascii_lowercase();
+    if is_relay_email(&lower) {
+        return true;
+    }
+    let Some((lp, _)) = lower.split_once('@') else {
+        return false;
+    };
+    let compact = compact_alnum(lp);
+    matches!(
+        compact.as_str(),
+        "notifications"
+            | "notification"
+            | "notify"
+            | "noreply"
+            | "donotreply"
+            | "commentsnoreply"
+            | "drivesharesnoreply"
+            | "bounce"
+            | "bounces"
+            | "mailerdaemon"
+            | "postmaster"
+    )
+}
+
 fn email_domain(email: &str) -> Option<&str> {
     email.split_once('@').map(|(_, d)| d)
 }
@@ -523,7 +551,7 @@ impl IndexDb {
         let mut by_compact: HashMap<&str, Vec<usize>> = HashMap::new();
 
         for (i, id) in identities.iter().enumerate() {
-            if !id.email_addr.is_empty() {
+            if !id.email_addr.is_empty() && !is_multi_user_platform_sender(&id.email_addr) {
                 if let Some(&prev) = by_email.get(id.email_addr.as_str()) {
                     uf.union(prev, i);
                 } else {
@@ -575,10 +603,10 @@ impl IndexDb {
                 let a = &identities[i];
                 for &j in &bucket[a_pos + 1..] {
                     let b = &identities[j];
-                    let both_auto_diff_domain = is_automated_identity(a)
-                        && is_automated_identity(b)
+                    let any_auto_diff_domain = (is_automated_identity(a)
+                        || is_automated_identity(b))
                         && email_domain(&a.email_addr) != email_domain(&b.email_addr);
-                    if !both_auto_diff_domain {
+                    if !any_auto_diff_domain {
                         uf.union(i, j);
                     }
                 }
@@ -1550,5 +1578,123 @@ mod tests {
         assert!(stats.fts_optimized);
         assert!(stats.full_vacuum);
         assert_eq!(stats.auto_vacuum_mode, 2);
+    }
+
+    #[test]
+    fn github_notifications_never_mega_cluster_or_bridge_human_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("gh_cluster.db");
+        let mut db = IndexDb::open_with_key(&db_path, None).unwrap();
+
+        db.upsert_messages_batch(&[
+            MessageInput {
+                id: "gh1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t1".into(),
+                sender: "Alex Rivera <notifications@github.com>".into(),
+                recipients: vec![],
+                subject: "PR #1".into(),
+                sent_at: 1_796_000_000,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "merged".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "gh2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t2".into(),
+                sender: "Kenji <notifications@github.com>".into(),
+                recipients: vec![],
+                subject: "PR #2".into(),
+                sent_at: 1_796_000_100,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "review".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "gh3".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t3".into(),
+                sender: "$yscall <notifications@github.com>".into(),
+                recipients: vec![],
+                subject: "PR #3".into(),
+                sent_at: 1_796_000_200,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "patch".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "me1".into(),
+                connector: "email".into(),
+                chat_or_folder: "Sent".into(),
+                thread_id: "t4".into(),
+                sender: "Alex Rivera <alex.rivera@example.com>".into(),
+                recipients: vec![],
+                subject: "Hi".into(),
+                sent_at: 1_796_000_300,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "hello".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "ken1".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t5".into(),
+                sender: "The Ken <info@the-ken.com>".into(),
+                recipients: vec![],
+                subject: "Daily Story".into(),
+                sent_at: 1_796_000_400,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "insights".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "ken2".into(),
+                connector: "email".into(),
+                chat_or_folder: "INBOX".into(),
+                thread_id: "t6".into(),
+                sender: "Inciting Incident by The Ken <info@the-ken.com>".into(),
+                recipients: vec![],
+                subject: "Newsletter".into(),
+                sent_at: 1_796_000_500,
+                sensitivity: Sensitivity::PrivateLocal,
+                body_text: "deep dive".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ])
+        .unwrap();
+
+        let ken_hits = db.resolve_contacts("Ken", &HashMap::new(), 5).unwrap();
+        assert!(!ken_hits.is_empty());
+        assert_eq!(ken_hits[0].emails, vec!["info@the-ken.com"]);
+        assert_eq!(ken_hits[0].raw_senders.len(), 2);
+
+        let all = db.resolve_contacts("", &HashMap::new(), 20).unwrap();
+        let human_me = all
+            .iter()
+            .find(|c| c.emails.contains(&"alex.rivera@example.com".to_string()))
+            .unwrap();
+        assert!(
+            !human_me.emails.contains(&"notifications@github.com".to_string()),
+            "human email must never merge with notifications@github.com: {:?}",
+            human_me.emails
+        );
+        assert!(
+            !human_me
+                .raw_senders
+                .iter()
+                .any(|s| s.contains("$yscall")),
+            "unrelated GitHub users must never mega-cluster"
+        );
     }
 }

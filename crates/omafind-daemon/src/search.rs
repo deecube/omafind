@@ -146,13 +146,25 @@ fn parse_unified_query_intent(query: &str) -> QueryIntent {
     let mentions_email = has_word(&lower, &["email", "emails", "inbox", "mail", "gmail", "smtp"]);
     let mentions_wa = has_word(&lower, &["whatsapp", "wa"]);
     let mentions_msg_generic = has_word(&lower, &["message", "messages", "chat", "chats"]);
-    let mentions_doc = has_word(
-        &lower,
-        &[
-            "file", "files", "document", "documents", "doc", "docs", "pdf", "csv", "desktop",
-            "note", "notes", "markdown", "paper", "papers",
-        ],
-    );
+    let mentions_filename_ext = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '?' | '!' | '"' | '\'' | '(' | ')'))
+        .any(|tok| {
+            let t = tok.trim_end_matches('.');
+            [
+                ".md", ".txt", ".pdf", ".csv", ".json", ".toml", ".yaml", ".yml", ".rs", ".py",
+                ".ts", ".tsx", ".js", ".docx", ".xlsx", ".log",
+            ]
+            .iter()
+            .any(|ext| t.len() > ext.len() && t.ends_with(ext))
+        });
+    let mentions_doc = mentions_filename_ext
+        || has_word(
+            &lower,
+            &[
+                "file", "files", "document", "documents", "doc", "docs", "pdf", "csv", "json",
+                "desktop", "note", "notes", "markdown", "paper", "papers",
+            ],
+        );
 
     let msg_only = (mentions_email || mentions_wa || mentions_msg_generic) && !mentions_doc;
     let doc_only = mentions_doc && !mentions_email && !mentions_wa && !mentions_msg_generic;
@@ -163,7 +175,7 @@ fn parse_unified_query_intent(query: &str) -> QueryIntent {
         _ => None,
     };
 
-    let prefer_recent = has_word(&lower, &["latest", "last", "recent", "newest"]);
+    let prefer_recent = omafind_core::intent::wants_newest(query);
     let priority_terms = extract_priority_terms(query);
     let (entity_hint, explicit_from_sender) = if mentions_email || mentions_wa || mentions_msg_generic
     {
@@ -203,6 +215,93 @@ fn parse_unified_query_intent(query: &str) -> QueryIntent {
         priority_terms,
         prefer_recent,
     }
+}
+
+fn is_temporal_or_generic_anchor(tok: &str) -> bool {
+    matches!(
+        tok,
+        "email"
+            | "emails"
+            | "mail"
+            | "inbox"
+            | "message"
+            | "messages"
+            | "whatsapp"
+            | "wa"
+            | "chat"
+            | "chats"
+            | "latest"
+            | "recent"
+            | "recently"
+            | "newest"
+            | "last"
+            | "current"
+            | "earlier"
+            | "today"
+            | "yesterday"
+            | "tonight"
+            | "morning"
+            | "afternoon"
+            | "evening"
+            | "week"
+            | "month"
+            | "year"
+            | "before"
+            | "ago"
+            | "previous"
+            | "previously"
+            | "sent"
+            | "received"
+            | "number"
+            | "details"
+            | "info"
+    )
+}
+
+fn hay_contains_term_or_singular(hay: &str, term: &str) -> bool {
+    if hay.contains(term) {
+        return true;
+    }
+    if term.len() >= 6 {
+        if let Some(stem) = term.strip_suffix('s').filter(|s| !s.ends_with('s')) {
+            return hay.contains(stem);
+        }
+    }
+    false
+}
+
+fn extra_topical_terms_beyond_entities(
+    query: &str,
+    entities: &[&omafind_core::db::LinkedEntity],
+) -> Vec<String> {
+    let mut entity_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in entities {
+        for tok in e
+            .matched_phrase
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+        {
+            entity_tokens.insert(tok.to_string());
+        }
+    }
+    extract_search_terms(query)
+        .into_iter()
+        .filter(|tok| {
+            let l = tok.to_ascii_lowercase();
+            !entity_tokens.contains(&l)
+                && !is_generic_entity_skip(&l)
+                && !is_temporal_or_generic_anchor(&l)
+        })
+        .collect()
+}
+
+fn should_anchor_tier1_sender(
+    has_linked_senders: bool,
+    explicit_from_sender: bool,
+    extra_topical_terms: &[String],
+) -> bool {
+    has_linked_senders && (explicit_from_sender || extra_topical_terms.is_empty())
 }
 
 fn merge_entity_hits(
@@ -312,6 +411,17 @@ pub async fn handle_unified_query(
         Vec::new()
     };
 
+    let extra_topical_terms = extra_topical_terms_beyond_entities(&query, &linked_msg_entities);
+    // Only short-circuit to pure sender scoping when the user explicitly named a sender/chat
+    // (`from X`, `in Group`, `X's`) OR asked for the contact alone with no extra topical words.
+    // Otherwise ("latest cycle number of biologic infusions for jordan taylor"), the named person is
+    // likely the subject/patient inside third-party emails and docs, not the sender.
+    let pure_sender_anchor = should_anchor_tier1_sender(
+        !linked_msg_senders.is_empty(),
+        intent.explicit_from_sender,
+        &extra_topical_terms,
+    );
+
     // Short-circuit stopword-only partial queries (e.g. while typing `"can you find the"`)
     // in <0.1ms so live keystrokes never trigger Ollama embedding calls or DB lock queues.
     let meaningful_terms = extract_search_terms(&query);
@@ -327,11 +437,11 @@ pub async fn handle_unified_query(
     }
 
     // Skip dense-vector query embedding whenever Tier 1 entity linking or explicit sender match
-    // already resolved the target — keeps interactive lookups <12ms with zero Ollama overhead.
+    // already resolved a pure sender target — keeps interactive lookups <12ms with zero Ollama overhead.
     let q_vec = if intent.embed_text.is_empty()
         || meaningful_terms.is_empty()
         || intent.explicit_from_sender
-        || !linked_msg_senders.is_empty()
+        || pure_sender_anchor
     {
         None
     } else {
@@ -347,7 +457,7 @@ pub async fn handle_unified_query(
         // Tier 1 Project-Root scoping: if the query names an indexed project (e.g. `demo-app`),
         // search inside that project folder first before falling back to global docs.
         let skip_docs_for_pure_contact =
-            !linked_msg_senders.is_empty() && linked_proj.is_none() && !intent.explicit_doc_intent;
+            pure_sender_anchor && linked_proj.is_none() && !intent.explicit_doc_intent;
         let docs = if intent.include_docs && !skip_docs_for_pure_contact {
             if let Some(ref proj) = linked_proj {
                 let scoped = db.search_documents_hybrid(
@@ -386,8 +496,9 @@ pub async fn handle_unified_query(
             };
 
             // Strict Precision Tier 1: Index-Grounded Entity Linker exact/fuzzy contact & chat hits.
-            // Invariant: if Tier 1 returns messages, return ONLY Tier 1 (never dilute with Tier 2/3).
-            let tier1_hits = if !linked_msg_senders.is_empty() {
+            // Only short-circuit when `pure_sender_anchor` is true; otherwise run full hybrid/FTS
+            // search on a unified score scale so third-party emails mentioning the person + topic win.
+            let tier1_hits = if pure_sender_anchor {
                 db.search_messages_by_senders(
                     &linked_msg_senders,
                     intent.connector,
@@ -470,16 +581,34 @@ pub async fn handle_unified_query(
                     anchored_on_entity = true;
                     primary
                 } else {
-                    db.search_messages_hybrid_by_filter(
+                    let hybrid_hits = db.search_messages_hybrid_by_filter(
                         &query,
                         q_vec.as_deref(),
                         &MessageFilter {
                             connector: intent.connector,
                             allow_private: true,
                             limit: fetch_lim,
+                            order: if intent.prefer_recent {
+                                omafind_core::db::MessageOrder::NewestRelevant
+                            } else {
+                                omafind_core::db::MessageOrder::Relevance
+                            },
                             ..Default::default()
                         },
-                    )?
+                    )?;
+                    if !hybrid_hits.is_empty() || linked_msg_senders.is_empty() {
+                        hybrid_hits
+                    } else {
+                        // Linked contact/self-chat existed, but FTS/hybrid missed on temporal or
+                        // paraphrase words: fall back cleanly to the linked sender's messages.
+                        anchored_on_entity = true;
+                        db.search_messages_by_senders(
+                            &linked_msg_senders,
+                            intent.connector,
+                            true,
+                            fetch_lim,
+                        )?
+                    }
                 }
             }
         };
@@ -525,15 +654,24 @@ pub async fn handle_unified_query(
             } else {
                 terms
                     .iter()
-                    .filter(|t| t.len() >= 5)
+                    .filter(|t| t.len() >= 5 && !is_temporal_or_generic_anchor(t.as_str()))
                     .map(String::as_str)
                     .collect()
             };
             if !anchors.is_empty() {
+                // `m.snippet` is a 600-char preview window, so a body term matched by FTS5 can
+                // legitimately fall outside it. Require 2 matching anchors when multiple exist
+                // (1 when singular) to keep dropping 1-word newsletter stragglers without
+                // discarding genuine top hits.
+                let needed = anchors.len().min(2);
                 messages.retain(|m| {
                     let hay = format!("{} {} {}", m.sender, m.subject, m.snippet)
                         .to_ascii_lowercase();
-                    anchors.iter().all(|a| hay.contains(a))
+                    anchors
+                        .iter()
+                        .filter(|a| hay_contains_term_or_singular(&hay, a))
+                        .count()
+                        >= needed
                 });
             }
         }
@@ -542,7 +680,7 @@ pub async fn handle_unified_query(
         let artifacts = if query.trim().is_empty() || !intent.include_docs {
             Vec::new()
         } else {
-            db.search_artifacts_hybrid(&query, q_vec.as_deref(), lim)?
+            db.search_artifacts_hybrid(&query, q_vec.as_deref(), true, lim)?
         };
         Ok::<_, String>((docs, messages, drafts, artifacts))
     })
@@ -927,5 +1065,46 @@ mod tests {
             out.is_empty(),
             "deidentified query must fail closed to empty string instead of leaking PII: {out:?}"
         );
+    }
+
+    #[test]
+    fn mixed_entity_and_topic_query_does_not_short_circuit_to_sender_only() {
+        let ent = omafind_core::db::LinkedEntity {
+            kind: EntityKind::Contact,
+            canonical_name: "Alex Rivera".into(),
+            matched_phrase: "alex rivera".into(),
+            raw_senders: vec!["Alex Rivera <alex@example.com>".into()],
+            path_prefix: None,
+            confidence: 9.0,
+            token_len: 2,
+            last_seen: 1_797_000_000,
+        };
+        let extra = extra_topical_terms_beyond_entities(
+            "what was the latest invoice total for alex rivera?",
+            &[&ent],
+        );
+        assert!(extra.contains(&"invoice".to_string()), "got {extra:?}");
+        assert!(!should_anchor_tier1_sender(true, false, &extra));
+
+        // Explicit sender cue (`from alex rivera`) still keeps strict Tier 1 sender anchoring.
+        assert!(should_anchor_tier1_sender(true, true, &extra));
+
+        // Pure contact / temporal lookup with no extra topical words still keeps Tier 1 fast-path.
+        let pure_extra = extra_topical_terms_beyond_entities("latest alex rivera email", &[&ent]);
+        assert!(pure_extra.is_empty(), "expected no extra terms, got {pure_extra:?}");
+        assert!(should_anchor_tier1_sender(true, false, &pure_extra));
+
+        assert!(hay_contains_term_or_singular("infusion confirmation form", "infusions"));
+        assert!(!hay_contains_term_or_singular("unrelated newsletter", "infusions"));
+        assert!(is_temporal_or_generic_anchor("latest"));
+        assert!(is_temporal_or_generic_anchor("number"));
+        assert!(!is_temporal_or_generic_anchor("invoice"));
+
+        // Explicit filename with extension keeps docs included even when "inbox"/"email" is mentioned.
+        let mixed = parse_unified_query_intent(
+            "Check my inbox for an email from kiran and also check vendor_contacts.json",
+        );
+        assert!(mixed.include_docs, "filename extension must keep include_docs=true");
+        assert!(mixed.include_messages);
     }
 }

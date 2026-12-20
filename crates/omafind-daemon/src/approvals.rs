@@ -3,16 +3,16 @@
 use crate::state::{DaemonState, PendingApprovalState};
 use omafind_connectors::email::smtp::send_draft_via_smtp;
 use omafind_core::audit::append_audit;
-use omafind_core::db::{DraftRecord, MessageInput};
+use omafind_core::db::MessageInput;
 use omafind_core::ipc::{PendingApprovalEntry, SendOutcomePayload};
 use omafind_core::util::{generate_random_hex, sha256_hex, unix_secs};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub const APPROVAL_WAIT_SECS: u64 = 180;
-pub use omafind_core::db::DRAFT_TTL_SECS;
+pub use omafind_core::db::{draft_content_digest, DRAFT_TTL_SECS};
 
 fn resolve_cli_bin() -> String {
     if let Ok(exe) = std::env::current_exe() {
@@ -30,22 +30,26 @@ fn spawn_desktop_prompt(
     draft_subject: &str,
     recipients: &[String],
 ) {
-    // Open a native floating terminal running `omafind-cli drafts review <id>`.
+    // Open a native floating terminal running `omafind-cli drafts review <id>` and reap both
+    // helper processes asynchronously so `omafind-d` never accumulates zombie children.
     let cli_bin = resolve_cli_bin();
-
-    let _ = Command::new("xdg-terminal-exec")
-        .args([
-            "--app-id=org.omarchy.terminal",
-            "-e",
-            &cli_bin,
-            "drafts",
-            "review",
-            draft_id,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let did = draft_id.to_string();
+    tokio::spawn(async move {
+        let _ = tokio::process::Command::new("xdg-terminal-exec")
+            .args([
+                "--app-id=org.omarchy.terminal",
+                "-e",
+                &cli_bin,
+                "drafts",
+                "review",
+                &did,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    });
 
     let (title, summary) = if connector == "whatsapp" {
         (
@@ -58,28 +62,15 @@ fn spawn_desktop_prompt(
             format!("To: {}\nSubject: {}", recipients.join(", "), draft_subject),
         )
     };
-    let _ = Command::new("notify-send")
-        .args(["-a", "omafind", "--", title, &summary])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-/// Computes a deterministic SHA-256 digest of a draft's sendable content (`connector`, `to`,
-/// `cc`, `subject`, `body`, `attachments`, `reply_to_message_id`) so remote `/ok` confirmations
-/// cannot dispatch a draft that was modified after the challenge was minted.
-pub(crate) fn draft_content_digest(draft: &DraftRecord) -> String {
-    let payload = serde_json::json!({
-        "connector": draft.connector,
-        "to": draft.to,
-        "cc": draft.cc,
-        "subject": draft.subject,
-        "body": draft.body,
-        "attachments": draft.attachments,
-        "reply_to_message_id": draft.reply_to_message_id,
+    tokio::spawn(async move {
+        let _ = tokio::process::Command::new("notify-send")
+            .args(["-a", "omafind", "--", title, &summary])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
     });
-    sha256_hex(&payload.to_string())
 }
 
 /// Returns the active desktop approval challenge token for `draft_id`, if any, so an
@@ -267,6 +258,16 @@ pub(crate) async fn resolve_draft(
     approve: bool,
     challenge: Option<String>,
 ) -> Result<SendOutcomePayload, String> {
+    resolve_draft_with_digest(state, draft_id, approve, challenge, None).await
+}
+
+pub(crate) async fn resolve_draft_with_digest(
+    state: &DaemonState,
+    draft_id: &str,
+    approve: bool,
+    challenge: Option<String>,
+    expected_digest: Option<&str>,
+) -> Result<SendOutcomePayload, String> {
     if !approve {
         {
             let db_arc = Arc::clone(&state.db);
@@ -297,15 +298,17 @@ pub(crate) async fn resolve_draft(
         return Ok(outcome);
     }
 
-    // Atomically verify status/nonce and claim the draft (`status = 'sending'`) BEFORE network I/O
-    // so two concurrent confirmation clicks can never dispatch the same message twice.
+    // Atomically verify status/nonce/optional content digest and claim the draft
+    // (`status = 'sending'`) inside a single IMMEDIATE transaction BEFORE network I/O so
+    // concurrent edits or clicks can never race or double-send.
     let draft = {
         let db_arc = Arc::clone(&state.db);
         let did = draft_id.to_string();
         let chal = challenge.clone();
+        let exp_dig = expected_digest.map(str::to_string);
         tokio::task::spawn_blocking(move || {
             let mut db = db_arc.lock().map_err(|e| e.to_string())?;
-            db.claim_draft_for_send(&did, chal.as_deref())
+            db.claim_draft_for_send_checked(&did, chal.as_deref(), exp_dig.as_deref())
         })
         .await
         .map_err(|e| e.to_string())??
@@ -439,20 +442,10 @@ pub(crate) async fn resolve_draft(
             let wire_clone = bare_wire_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(mut db) = db_arc.lock() {
-                    // Inherit parent thread_id when replying to an indexed email.
-                    let parent_thread = reply_ref.as_deref().and_then(|rid| {
-                        db.search_messages_by_filter(
-                            "",
-                            &omafind_core::db::MessageFilter {
-                                connector: Some("email"),
-                                allow_private: true,
-                                limit: 30,
-                                ..Default::default()
-                            },
-                        )
-                        .ok()
-                        .and_then(|hits| hits.into_iter().find(|h| h.id == rid).map(|h| h.thread_id))
-                    });
+                    // Inherit parent thread_id directly via primary key lookup (`O(log N)`).
+                    let parent_thread = reply_ref
+                        .as_deref()
+                        .and_then(|rid| db.get_message_thread_id(rid).ok().flatten());
                     let thread_id = parent_thread.unwrap_or_else(|| wire_clone.clone());
                     let _ = db.upsert_messages_batch(&[MessageInput {
                         id: format!("email:{acct}:{wire_clone}"),

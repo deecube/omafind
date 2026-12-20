@@ -2,8 +2,8 @@
 
 use super::hybrid::{fuse_hybrid_hits, passes_vector_gate};
 use super::query::{
-    build_fts_match, build_fts_match_for_terms, center_snippet, count_matched_terms, escape_like,
-    extract_priority_terms, extract_search_terms, trim_snippet,
+    build_fts_match, build_fts_match_exact, build_fts_match_for_terms, center_snippet,
+    count_matched_terms, escape_like, extract_priority_terms, extract_search_terms, trim_snippet,
 };
 use super::{DocumentHit, IndexDb};
 use crate::chunker::ChunkInput;
@@ -140,17 +140,21 @@ impl IndexDb {
     }
 
     /// Removes an exact document path AND any documents nested inside `path_or_dir/`
-    /// (used when a directory is deleted or moved away).
+    /// (used when a directory is deleted or moved away). Uses an exact binary range comparison
+    /// (`>= "{dir}/" AND < "{dir}0"`) so it hits the `UNIQUE(path)` B-tree index and stays
+    /// strictly case-sensitive on POSIX filesystems (avoiding SQLite's case-insensitive `LIKE`).
     pub fn delete_documents_under_prefix(&self, path_or_dir: &str) -> Result<usize, String> {
         let trimmed = path_or_dir.trim_end_matches('/');
         if trimmed.is_empty() {
             return Ok(0);
         }
-        let prefix_pattern = format!("{}/%", escape_like(trimmed));
+        let prefix_lo = format!("{trimmed}/");
+        // ASCII '0' (0x30) immediately follows '/' (0x2F).
+        let prefix_hi = format!("{trimmed}0");
         self.conn
             .execute(
-                "DELETE FROM documents WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
-                params![trimmed, prefix_pattern],
+                "DELETE FROM documents WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
+                params![trimmed, prefix_lo, prefix_hi],
             )
             .map_err(|e| e.to_string())
     }
@@ -205,7 +209,30 @@ impl IndexDb {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![limit.clamp(1, 200) as i64], |row| {
+            .query_map(params![limit.clamp(1, 2000) as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Lists document chunks whose embeddings were computed under an older `embed_version`
+    /// so idle background passes smoothly re-embed them with asymmetric prefixes.
+    pub fn list_chunks_stale_embeddings(
+        &self,
+        target_version: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, (d.title || '\n' || c.text) FROM chunks c JOIN documents d ON d.id = c.doc_id
+                 WHERE c.embedding IS NOT NULL AND c.embed_version < ?1
+                 ORDER BY d.mtime_ns DESC LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![target_version, limit.clamp(1, 200) as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .map_err(|e| e.to_string())?;
@@ -215,8 +242,8 @@ impl IndexDb {
     pub fn set_chunk_embedding(&self, chunk_id: i64, embedding_blob: &[u8]) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
-                params![embedding_blob, chunk_id],
+                "UPDATE chunks SET embedding = ?1, embed_version = ?2 WHERE id = ?3",
+                params![embedding_blob, super::schema::CURRENT_EMBED_VERSION, chunk_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -236,11 +263,15 @@ impl IndexDb {
         let mut updated = 0usize;
         {
             let mut stmt = tx
-                .prepare("UPDATE chunks SET embedding = ?1 WHERE id = ?2")
+                .prepare("UPDATE chunks SET embedding = ?1, embed_version = ?2 WHERE id = ?3")
                 .map_err(|e| e.to_string())?;
             for (chunk_id, blob) in items {
                 updated += stmt
-                    .execute(params![blob.as_slice(), chunk_id])
+                    .execute(params![
+                        blob.as_slice(),
+                        super::schema::CURRENT_EMBED_VERSION,
+                        chunk_id
+                    ])
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -293,28 +324,56 @@ impl IndexDb {
 
         // Pure stopword/filler query (e.g. typing `"can you find the"`): do not fall back to
         // unrelated recent documents or full scans.
-        let Some(strict_match) = build_fts_match(query, false) else {
+        let Some(exact_and) = build_fts_match_exact(query, false) else {
             return Ok(Vec::new());
         };
+        let strict_match = build_fts_match(query, false);
 
         let terms = extract_search_terms(query);
         let priority_terms = extract_priority_terms(query);
         let mut by_path: HashMap<String, DocumentHit> = HashMap::new();
+
+        // Tier 1: Exact Porter-stemmed AND (true BM25 IDF without prefix-wildcard dilution).
         for mut hit in self.run_doc_fts_query(
-            &strict_match,
+            &exact_and,
             &terms,
             path_prefix,
             file_types,
             allow_private,
             clamped_limit,
+            1,
         )? {
-            hit.score += 2.0;
+            hit.score += 3.0;
             by_path.insert(hit.path.clone(), hit);
         }
 
-        if by_path.is_empty() && !priority_terms.is_empty() {
+        // Tier 2: Full-query Porter-stemmed BM25 OR (true IDF across all up-to-16 terms).
+        // Checked against FULL chunk text (before snippet truncation) with `min_terms >= 2` on
+        // 3+ term queries so single-word distractors never hijack semantic vector hits while
+        // multi-term BEIR/scientific matches retain full recall.
+        if by_path.len() < clamped_limit {
+            if let Some(exact_or) = build_fts_match_exact(query, true) {
+                if exact_or != exact_and {
+                    let min_terms = if terms.len() >= 3 { 2 } else { 1 };
+                    for hit in self.run_doc_fts_query(
+                        &exact_or,
+                        &terms,
+                        path_prefix,
+                        file_types,
+                        allow_private,
+                        clamped_limit * 4,
+                        min_terms,
+                    )? {
+                        by_path.entry(hit.path.clone()).or_insert(hit);
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Priority-entity AND & prefix-wildcard fallbacks for partial/typo typing.
+        if by_path.len() < clamped_limit && !priority_terms.is_empty() {
             if let Some(prio_match) = build_fts_match_for_terms(&priority_terms, false) {
-                if prio_match != strict_match {
+                if prio_match != exact_and {
                     for mut hit in self.run_doc_fts_query(
                         &prio_match,
                         &terms,
@@ -322,8 +381,28 @@ impl IndexDb {
                         file_types,
                         allow_private,
                         clamped_limit,
+                        1,
                     )? {
-                        hit.score += 1.5;
+                        hit.score += 1.0;
+                        by_path.entry(hit.path.clone()).or_insert(hit);
+                    }
+                }
+            }
+        }
+
+        if by_path.len() < clamped_limit {
+            if let Some(ref pref_and) = strict_match {
+                if pref_and != &exact_and {
+                    for mut hit in self.run_doc_fts_query(
+                        pref_and,
+                        &terms,
+                        path_prefix,
+                        file_types,
+                        allow_private,
+                        clamped_limit,
+                        1,
+                    )? {
+                        hit.score += 1.0;
                         by_path.entry(hit.path.clone()).or_insert(hit);
                     }
                 }
@@ -332,7 +411,7 @@ impl IndexDb {
 
         if by_path.len() < clamped_limit {
             if let Some(broad_match) = build_fts_match(query, true) {
-                if broad_match != strict_match {
+                if Some(&broad_match) != strict_match.as_ref() {
                     let min_terms = if terms.len() >= 3 { 2 } else { 1 };
                     for hit in self.run_doc_fts_query(
                         &broad_match,
@@ -341,12 +420,9 @@ impl IndexDb {
                         file_types,
                         allow_private,
                         clamped_limit * 2,
+                        min_terms,
                     )? {
-                        if count_matched_terms(&[&hit.title, &hit.path, &hit.snippet], &terms)
-                            >= min_terms
-                        {
-                            by_path.entry(hit.path.clone()).or_insert(hit);
-                        }
+                        by_path.entry(hit.path.clone()).or_insert(hit);
                     }
                 }
             }
@@ -365,10 +441,10 @@ impl IndexDb {
                     .filter(|t| lower_title.contains(t.as_str()))
                     .count();
                 if title_matches >= 1 {
-                    h.score += (title_matches as f64) * 2.0;
+                    h.score += (title_matches as f64) * 1.2;
                 }
                 if prio_title_matches >= 1 {
-                    h.score += (prio_title_matches as f64) * 4.0;
+                    h.score += (prio_title_matches as f64) * 2.0;
                 }
                 h.score += document_quality_prior(&h.path, &h.source_type, &terms);
                 h
@@ -591,6 +667,7 @@ impl IndexDb {
         file_types: Option<&[String]>,
         allow_private: bool,
         limit: usize,
+        min_term_matches: usize,
     ) -> Result<Vec<DocumentHit>, String> {
         let mut by_path: HashMap<String, DocumentHit> = HashMap::new();
 
@@ -611,30 +688,43 @@ impl IndexDb {
         let mut stmt = self.conn.prepare(&chunk_sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params_from_iter(bind), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
                 let full_chunk: String = row.get(6)?;
                 let bm25_rank: f64 = row.get(7)?;
-                Ok(DocumentHit {
-                    path: row.get(0)?,
-                    title: row.get(1)?,
-                    source_type: row.get(2)?,
-                    sensitivity: row.get(3)?,
-                    start_line: row.get::<_, i64>(4)? as usize,
-                    end_line: row.get::<_, i64>(5)? as usize,
-                    snippet: center_snippet(&redact_secrets(&full_chunk), terms, 1200),
-                    score: (-bm25_rank).max(0.01),
-                })
+                let matched = if min_term_matches <= 1 {
+                    min_term_matches
+                } else {
+                    count_matched_terms(&[&title, &path, &full_chunk], terms)
+                };
+                Ok((
+                    matched,
+                    DocumentHit {
+                        path,
+                        title,
+                        source_type: row.get(2)?,
+                        sensitivity: row.get(3)?,
+                        start_line: row.get::<_, i64>(4)? as usize,
+                        end_line: row.get::<_, i64>(5)? as usize,
+                        snippet: center_snippet(&redact_secrets(&full_chunk), terms, 1200),
+                        score: (-bm25_rank).max(0.01),
+                    },
+                ))
             })
             .map_err(|e| e.to_string())?;
 
         for hit_res in rows {
-            let hit = hit_res.map_err(|e| e.to_string())?;
+            let (matched, hit) = hit_res.map_err(|e| e.to_string())?;
+            if matched < min_term_matches {
+                continue;
+            }
             by_path.entry(hit.path.clone()).or_insert(hit);
         }
 
         let mut title_sql = String::from(
             "SELECT d.path, d.title, d.source_type, d.sensitivity,
                     COALESCE(c.start_line, 1), COALESCE(c.end_line, 1),
-                    COALESCE(c.text, ''), bm25(documents_fts, 4.0, 2.0) AS rank
+                    COALESCE(c.text, ''), bm25(documents_fts, 1.5, 1.0) AS rank
              FROM documents_fts
              JOIN documents d ON documents_fts.rowid = d.id
              LEFT JOIN chunks c ON c.doc_id = d.id AND c.chunk_index = 0
@@ -648,27 +738,40 @@ impl IndexDb {
         let mut tstmt = self.conn.prepare(&title_sql).map_err(|e| e.to_string())?;
         let trows = tstmt
             .query_map(params_from_iter(tbind), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
                 let first_chunk: String = row.get(6)?;
                 let bm25_rank: f64 = row.get(7)?;
-                Ok(DocumentHit {
-                    path: row.get(0)?,
-                    title: row.get(1)?,
-                    source_type: row.get(2)?,
-                    sensitivity: row.get(3)?,
-                    start_line: row.get::<_, i64>(4)? as usize,
-                    end_line: row.get::<_, i64>(5)? as usize,
-                    snippet: center_snippet(&redact_secrets(&first_chunk), terms, 900),
-                    score: (-bm25_rank).max(0.05) + 3.0,
-                })
+                let matched = if min_term_matches <= 1 {
+                    min_term_matches
+                } else {
+                    count_matched_terms(&[&title, &path, &first_chunk], terms)
+                };
+                Ok((
+                    matched,
+                    DocumentHit {
+                        path,
+                        title,
+                        source_type: row.get(2)?,
+                        sensitivity: row.get(3)?,
+                        start_line: row.get::<_, i64>(4)? as usize,
+                        end_line: row.get::<_, i64>(5)? as usize,
+                        snippet: center_snippet(&redact_secrets(&first_chunk), terms, 900),
+                        score: (-bm25_rank).max(0.05) + 1.0,
+                    },
+                ))
             })
             .map_err(|e| e.to_string())?;
 
         for hit_res in trows {
-            let hit = hit_res.map_err(|e| e.to_string())?;
+            let (matched, hit) = hit_res.map_err(|e| e.to_string())?;
+            if matched < min_term_matches {
+                continue;
+            }
             by_path
                 .entry(hit.path.clone())
                 .and_modify(|existing| {
-                    existing.score = existing.score.max(hit.score) + 3.0;
+                    existing.score += hit.score * 0.35;
                 })
                 .or_insert(hit);
         }

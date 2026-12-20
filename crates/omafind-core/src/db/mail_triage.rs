@@ -500,6 +500,8 @@ pub struct MailSenderStat {
 pub struct MailAwaitReplyItem {
     pub thread_id: String,
     #[serde(default)]
+    pub latest_message_id: String,
+    #[serde(default)]
     pub channel: String,
     pub sender: String,
     pub subject: String,
@@ -1920,9 +1922,9 @@ impl IndexDb {
         }
 
         let order_sql = if is_fts {
-            "ORDER BY bm25(messages_fts, 6.0, 10.0, 10.0, 1.0) ASC, m.sent_at DESC, m.rowid DESC"
+            format!("ORDER BY {} ASC, m.sent_at DESC, m.rowid DESC", super::schema::MESSAGES_BM25)
         } else {
-            "ORDER BY m.sent_at DESC, m.rowid DESC"
+            "ORDER BY m.sent_at DESC, m.rowid DESC".to_string()
         };
 
         let scan_cap = (page_size * 4).clamp(120, 600) as i64;
@@ -2722,6 +2724,7 @@ mod tests {
                     archived: None,
                     allow_private: true,
                     limit: 5,
+                    order: Default::default(),
                 },
             )
             .expect("sender recent");

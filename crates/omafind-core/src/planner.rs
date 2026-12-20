@@ -335,7 +335,7 @@ pub fn execution_plan_from_local_query_plan(qp: &QueryPlan, model_name: &str) ->
         };
         let sid = format!("s{}", steps.len() + 1);
         steps.push(PlanStep {
-            id: sid,
+            id: sid.clone(),
             label: format!("Search docs: {q_doc}"),
             tool: PlanTool::SearchDocuments,
             args: json!({
@@ -343,6 +343,17 @@ pub fn execution_plan_from_local_query_plan(qp: &QueryPlan, model_name: &str) ->
                 "limit": 6
             }),
             depends_on: Vec::new(),
+        });
+        let rid = format!("s{}", steps.len() + 1);
+        steps.push(PlanStep {
+            id: rid,
+            label: "Read top matching document".into(),
+            tool: PlanTool::ReadDocument,
+            args: json!({
+                "path": format!("${sid}.top_path"),
+                "start_line": 1
+            }),
+            depends_on: vec![sid],
         });
     }
 
@@ -370,19 +381,19 @@ pub fn execution_plan_from_local_query_plan(qp: &QueryPlan, model_name: &str) ->
                 .into(),
         ],
         PlanIntent::WebVerify => vec![
-            "1. Summarize the exact facts from the retrieved local message/document first.".into(),
-            "2. Compare against the verified online search results and cite URLs.".into(),
-            "3. Do NOT create an email or WhatsApp draft unless explicitly requested.".into(),
+            "Summarize the exact facts from the retrieved local message/document first.".into(),
+            "Compare against the verified online search results ([W#]) and cite URLs.".into(),
+            "Do NOT create an email or WhatsApp draft unless explicitly requested.".into(),
         ],
         PlanIntent::DraftEmail | PlanIntent::DraftWhatsapp => vec![
-            "1. Ground the reply strictly in the latest counterparty message from the thread."
+            "Ground the reply strictly in the latest counterparty message from the thread."
                 .into(),
-            "2. Keep the drafted message concise, polite, and directly responsive.".into(),
+            "Keep the drafted message concise, polite, and directly responsive.".into(),
         ],
         PlanIntent::Analyze | PlanIntent::Compare => vec![
-            "1. Answer every part of the user's question directly using only retrieved evidence."
+            "Answer every part of the user's question directly using only retrieved evidence."
                 .into(),
-            "2. Cite exact senders, dates, or file paths for every factual claim.".into(),
+            "Cite exact senders, dates, or file paths for every factual claim.".into(),
         ],
     };
 
@@ -395,6 +406,321 @@ pub fn execution_plan_from_local_query_plan(qp: &QueryPlan, model_name: &str) ->
         fallback_from: None,
         fallback_kind: None,
     }
+}
+
+/// Extracts explicit filename references with known extensions from a user query
+/// (e.g., `vendor_contacts.json`, `meeting_action_items.txt`, `cloud_pricing_2026.csv`).
+pub fn extract_explicit_filenames(query: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        ".md", ".txt", ".pdf", ".csv", ".json", ".toml", ".yaml", ".yml", ".rs", ".py", ".ts",
+        ".tsx", ".js", ".jsx", ".go", ".sql", ".docx", ".xlsx", ".log", ".html", ".xml",
+    ];
+    let mut out = Vec::new();
+    for raw in query.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '?' | '!' | ':'
+            )
+        });
+        let tok = tok.trim_end_matches('.');
+        if tok.contains("://") || tok.contains('@') {
+            continue;
+        }
+        let low = tok.to_ascii_lowercase();
+        if EXTS
+            .iter()
+            .any(|ext| low.len() > ext.len() && low.ends_with(ext))
+        {
+            if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(tok)) {
+                out.push(tok.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic zero-latency Tier-0 DAG Plan Compiler (AutoHarness / SimpleMem):
+/// compiles structurally unambiguous multi-file or cross-channel (inbox/WhatsApp + named file)
+/// queries into an optimal parallel Wave-1/Wave-2 `ExecutionPlan` in `<0.5ms` with zero cloud
+/// round-trip and zero PII egress. Returns `None` for open-ended analytical, web-verify, drafting,
+/// or `--deep` queries so the cloud/local LLM planner handles them.
+pub fn compile_deterministic_plan(
+    query: &str,
+    allow_web: bool,
+    deep_plan: bool,
+) -> Option<ExecutionPlan> {
+    if deep_plan {
+        return None;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let files = extract_explicit_filenames(trimmed);
+    if crate::ai::wants_email_draft(trimmed) {
+        return None;
+    }
+    // When >=2 explicit local files are named (e.g. "Compare ... price in cloud_pricing_2026.csv
+    // with port in meeting_action_items.txt"), only defer to web if the user explicitly asks for
+    // online/web verification — don't let column nouns like "price" bypass the 0ms Tier-0 plan.
+    let explicit_web_cue = ["web", "online", "internet", "google", "tavily", "verify online"]
+        .iter()
+        .any(|k| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == *k)
+                || lower.contains(*k)
+        });
+    if allow_web
+        && ((files.len() >= 2 && explicit_web_cue)
+            || (files.len() < 2 && crate::ai::wants_web_enrichment(trimmed)))
+    {
+        return None;
+    }
+    let mentions_email = ["email", "emails", "inbox", "mail", "gmail"]
+        .iter()
+        .any(|k| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == *k)
+        });
+    let mentions_wa = ["whatsapp", "wa"].iter().any(|k| {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == *k)
+    });
+    let mentions_msg = mentions_email
+        || mentions_wa
+        || ["message", "messages", "thread"].iter().any(|k| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == *k)
+        });
+
+    // Pattern A: Cross-channel lookup naming BOTH a message channel AND 1-2 explicit files.
+    if mentions_msg && !files.is_empty() && files.len() <= 2 {
+        let connector = match (mentions_email, mentions_wa) {
+            (true, false) => Some("email"),
+            (false, true) => Some("whatsapp"),
+            _ => None,
+        };
+        // Build message search query by stripping filenames and generic connector filler.
+        let mut msg_terms: Vec<String> = Vec::new();
+        for tok in crate::db::extract_search_terms(trimmed) {
+            let is_file_part = files.iter().any(|f| {
+                let fl = f.to_ascii_lowercase();
+                fl.contains(&tok) || tok.contains(&fl)
+            });
+            if !is_file_part
+                && !matches!(
+                    tok.as_str(),
+                    "check"
+                        | "inbox"
+                        | "email"
+                        | "emails"
+                        | "mail"
+                        | "whatsapp"
+                        | "message"
+                        | "messages"
+                        | "also"
+                        | "file"
+                        | "files"
+                        | "document"
+                        | "documents"
+                )
+            {
+                msg_terms.push(tok);
+            }
+        }
+        // Extract explicit `from <sender>` token if present, rejecting generic stopwords and
+        // filenames (e.g. `"from cloud_pricing_2026.csv"` or `"from the latest email"`).
+        let sender_hint = {
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            words
+                .windows(2)
+                .filter(|w| w[0].eq_ignore_ascii_case("from"))
+                .find_map(|w| {
+                    let cand = w[1]
+                        .trim_matches(|c: char| {
+                            !c.is_alphanumeric() && c != '@' && c != '.' && c != '_' && c != '-'
+                        })
+                        .to_string();
+                    let cl = cand.to_ascii_lowercase();
+                    let is_stopword = matches!(
+                        cl.as_str(),
+                        "the"
+                            | "my"
+                            | "our"
+                            | "this"
+                            | "that"
+                            | "these"
+                            | "those"
+                            | "a"
+                            | "an"
+                            | "any"
+                            | "all"
+                            | "some"
+                            | "last"
+                            | "latest"
+                            | "recent"
+                            | "inbox"
+                            | "email"
+                            | "emails"
+                            | "mail"
+                            | "whatsapp"
+                            | "file"
+                            | "files"
+                            | "document"
+                            | "documents"
+                            | "local"
+                            | "both"
+                    );
+                    let is_filename = files
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&cand))
+                        || (!cand.contains('@')
+                            && cand.rsplit_once('.').is_some_and(|(_, ext)| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "csv"
+                                        | "json"
+                                        | "pdf"
+                                        | "md"
+                                        | "txt"
+                                        | "docx"
+                                        | "xlsx"
+                                        | "py"
+                                        | "rs"
+                                        | "ts"
+                                        | "js"
+                                        | "toml"
+                                        | "yaml"
+                                        | "yml"
+                                        | "log"
+                                        | "html"
+                                )
+                            }));
+                    (cand.len() >= 2 && !is_stopword && !is_filename).then_some(cand)
+                })
+        };
+        let msg_query = if msg_terms.is_empty() {
+            sender_hint.clone().unwrap_or_default()
+        } else {
+            msg_terms.iter().take(4).cloned().collect::<Vec<_>>().join(" ")
+        };
+
+        let mut steps = Vec::new();
+        steps.push(PlanStep {
+            id: "s1".into(),
+            label: format!("Search messages for {}", if msg_query.is_empty() { "recent" } else { &msg_query }),
+            tool: PlanTool::SearchMessages,
+            args: json!({
+                "query": msg_query,
+                "sender": sender_hint,
+                "connector": connector,
+                "limit": 6
+            }),
+            depends_on: Vec::new(),
+        });
+        let mut next_id = 2usize;
+        let mut doc_step_ids = Vec::new();
+        for fname in &files {
+            let sid = format!("s{next_id}");
+            next_id += 1;
+            steps.push(PlanStep {
+                id: sid.clone(),
+                label: format!("Search document {fname}"),
+                tool: PlanTool::SearchDocuments,
+                args: json!({ "query": fname, "limit": 3 }),
+                depends_on: Vec::new(),
+            });
+            doc_step_ids.push((sid, fname.clone()));
+        }
+        let thread_id = format!("s{next_id}");
+        next_id += 1;
+        steps.push(PlanStep {
+            id: thread_id,
+            label: "Hydrate top matching thread".into(),
+            tool: PlanTool::GetThread,
+            args: json!({ "thread_id": "$s1.top_thread_id", "max_messages": 5 }),
+            depends_on: vec!["s1".into()],
+        });
+        for (doc_sid, fname) in doc_step_ids {
+            let rid = format!("s{next_id}");
+            next_id += 1;
+            steps.push(PlanStep {
+                id: rid,
+                label: format!("Read {fname}"),
+                tool: PlanTool::ReadDocument,
+                args: json!({ "path": format!("${doc_sid}.top_path"), "start_line": 1 }),
+                depends_on: vec![doc_sid],
+            });
+        }
+
+        return Some(ExecutionPlan {
+            intent: PlanIntent::Analyze,
+            steps,
+            synthesis_blueprint: vec![
+                "Answer every part of the user's request concisely in bullets, citing exact [M#] messages and [D#] documents.".into(),
+                "Include exact dates, numbers, and names directly from the retrieved sources without fabricating missing items.".into(),
+            ],
+            reply_channel: connector.map(String::from),
+            planner_source: "deterministic".into(),
+            fallback_from: None,
+            fallback_kind: None,
+        });
+    }
+
+    // Pattern B: Multi-file lookup or comparison naming 2-3 explicit files.
+    if !mentions_msg && files.len() >= 2 && files.len() <= 3 {
+        let mut steps = Vec::new();
+        let mut doc_step_ids = Vec::new();
+        let mut next_id = 1usize;
+        for fname in &files {
+            let sid = format!("s{next_id}");
+            next_id += 1;
+            steps.push(PlanStep {
+                id: sid.clone(),
+                label: format!("Search document {fname}"),
+                tool: PlanTool::SearchDocuments,
+                args: json!({ "query": fname, "limit": 3 }),
+                depends_on: Vec::new(),
+            });
+            doc_step_ids.push((sid, fname.clone()));
+        }
+        for (doc_sid, fname) in doc_step_ids {
+            let rid = format!("s{next_id}");
+            next_id += 1;
+            steps.push(PlanStep {
+                id: rid,
+                label: format!("Read {fname}"),
+                tool: PlanTool::ReadDocument,
+                args: json!({ "path": format!("${doc_sid}.top_path"), "start_line": 1 }),
+                depends_on: vec![doc_sid],
+            });
+        }
+        let intent = if lower.contains("compare") || lower.contains("contrast") || lower.contains("difference") {
+            PlanIntent::Compare
+        } else {
+            PlanIntent::Analyze
+        };
+        return Some(ExecutionPlan {
+            intent,
+            steps,
+            synthesis_blueprint: vec![
+                "Answer directly from each named file in the local documents ([D#]), citing each file's exact [D#] ID.".into(),
+                "Report exact values, figures, and names without guessing or fabricating.".into(),
+            ],
+            reply_channel: None,
+            planner_source: "deterministic".into(),
+            fallback_from: None,
+            fallback_kind: None,
+        });
+    }
+
+    None
 }
 
 /// True when we can tell *upfront from the query alone* (before running any local or web search)
@@ -460,18 +786,21 @@ pub fn should_plan_upfront(query: &str, force_plan: bool, mode: PlannerMode) -> 
     let lower_no_self_note = lower
         .replace("notes to self", " ")
         .replace("note to self", " ");
-    let mentions_msg = ["email", "mail", "whatsapp", "wa ", "message", "chat", "thread"]
+    let explicit_files = extract_explicit_filenames(trimmed);
+    let mentions_msg = ["email", "mail", "inbox", "whatsapp", "wa ", "message", "chat", "thread"]
         .iter()
         .any(|k| lower.contains(k));
-    let mentions_doc = [
-        "pdf", "file", "doc", "document", "note", "notes", "paper", "code", "readme", "script",
-    ]
-    .iter()
-    .any(|k| lower_no_self_note.contains(k));
+    let mentions_doc = !explicit_files.is_empty()
+        || [
+            "pdf", "file", "doc", "document", "note", "notes", "paper", "code", "readme", "script",
+        ]
+        .iter()
+        .any(|k| lower_no_self_note.contains(k));
     let mentions_web = ["online", "web", "website", "current", "official", "latest guidelines"]
         .iter()
         .any(|k| lower.contains(k));
-    if (mentions_msg && mentions_doc)
+    if explicit_files.len() >= 2
+        || (mentions_msg && mentions_doc)
         || (mentions_msg && mentions_web)
         || (mentions_doc && mentions_web)
     {
@@ -555,7 +884,7 @@ pub fn build_blind_planner_prompt(
 
     format!(
         "\
-You are an air-gapped JSON Execution Plan compiler for a local desktop assistant whose executor is a small 3B local model (qwen2.5:3b).
+You are an air-gapped JSON Execution Plan compiler for a local desktop assistant whose executor is a small local model.
 CRITICAL: Do NOT call any tools, do NOT read any files, and do NOT emit prose or markdown fences. Output ONLY a single valid JSON object.
 
 All private names, groups, emails, phones, paths, URLs, and quoted message bodies in the user query have been replaced with opaque placeholders like [PERSON_1], [GROUP_1], [PROJECT_1], [DOC_1], [EMAIL_1], [PATH_1], [URL_1], [USER_TEXT_1], [ENTITY_1].
@@ -584,7 +913,7 @@ Output JSON schema:
     }}
   ],
   \"synthesis_blueprint\": [
-    \"Concrete instruction for qwen2.5:3b referencing retrieved facts and placeholders (no leading numbers).\",
+    \"Concrete instruction referencing source types like 'the local documents ([D#])', 'the retrieved messages ([M#])', or 'the web results ([W#])' — NEVER raw step IDs like s1/s2/s3/s4, and no leading numbers.\",
     \"Second concise instruction (2-4 total items, explicit about format and what NOT to fabricate).\"
   ]
 }}
@@ -595,7 +924,7 @@ Rules:
 {wa_rule}
 - If the user wants the latest message from a contact/group, emit `search_messages` (with empty `query` and `sender` set to the placeholder) followed by `get_thread` (`thread_id: \"$s1.top_thread_id\"`).
 - For `search_web` after a local message lookup, emit at most ONE `search_web` step (`\"query\": \"$s1.deidentified_query <public topic keywords>\"`, `depends_on: [\"s1\"]`).
-- Keep `synthesis_blueprint` super concrete so a 3B local model executes it flawlessly without rambling or hallucinating.
+- Keep `synthesis_blueprint` super concrete so a small local model executes it flawlessly without rambling or hallucinating.
 {mem_block}
 Pseudonymized user query:
 {sanitized_query}"
@@ -717,16 +1046,102 @@ pub fn parse_and_validate_execution_plan(
     }
 
     // Cap & clean synthesis blueprint items (strip leading numbering like `1. ` or `- ` so
-    // small local models don't echo `- 1. ...` double-bullets).
+    // small local models don't echo `- 1. ...` double-bullets, and rewrite leaked DAG step IDs
+    // like `s1`/`s2` into the real evidence labels `[D#]`/`[M#]`/`[W#]` the synthesizer sees).
+    let step_labels: HashMap<String, &'static str> = plan
+        .steps
+        .iter()
+        .map(|s| (s.id.clone(), step_tool_evidence_label(s.tool)))
+        .collect();
     plan.synthesis_blueprint = plan
         .synthesis_blueprint
         .into_iter()
-        .map(|s| strip_leading_list_marker(s.trim()).to_string())
+        .map(|s| rewrite_blueprint_step_ids(strip_leading_list_marker(s.trim()), &step_labels))
         .filter(|s| !s.is_empty())
         .take(5)
         .collect();
 
     Ok(plan)
+}
+
+fn step_tool_evidence_label(tool: PlanTool) -> &'static str {
+    match tool {
+        PlanTool::SearchDocuments | PlanTool::ReadDocument => "the local documents ([D#])",
+        PlanTool::SearchMessages | PlanTool::GetThread | PlanTool::MailTriage => {
+            "the retrieved messages ([M#])"
+        }
+        PlanTool::SearchWeb => "the web results ([W#])",
+        PlanTool::SearchContacts => "the contact records",
+    }
+}
+
+/// Replaces leaked lowercase DAG step IDs (`s1`, `s1 and s2`, `s1/s2`) in `synthesis_blueprint`
+/// with plain evidence labels matching `[D#]`/`[M#]`/`[W#]`, avoiding uppercase terms like `S3`.
+fn rewrite_blueprint_step_ids(line: &str, step_labels: &HashMap<String, &'static str>) -> String {
+    if step_labels.is_empty() {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut last_label: Option<&'static str> = None;
+
+    while i < bytes.len() {
+        // Match standalone lowercase step ID present in `step_labels` (e.g. `s1`..`s5`).
+        // Disallow `/` immediately before `s#` (file paths like `docs/s1/`) unless it is a
+        // slash-separator right after a previously rewritten step label (`s1/s2`).
+        if bytes[i] == b's' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let prev_is_step_slash = last_label.is_some_and(|lbl| {
+                out.strip_suffix('/')
+                    .or_else(|| out.strip_suffix(" / "))
+                    .is_some_and(|p| p.ends_with(lbl))
+            });
+            let prev_ok = i == 0
+                || prev_is_step_slash
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[i - 1], b'_' | b'$' | b'/'));
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let next_ok =
+                j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            if prev_ok && next_ok {
+                if let Some(&label) = step_labels.get(&line[i..j]) {
+                    // Check if immediately preceded by a connector joining the same label
+                    // (` and `, ` / `, `/`, `, `) so `s1 and s2` collapses cleanly.
+                    let mut collapsed = false;
+                    if let Some(prev) = last_label {
+                        if prev == label {
+                            for sep in [" and ", " / ", "/", ", "] {
+                                if let Some(prefix) = out.strip_suffix(sep) {
+                                    if prefix.ends_with(label) {
+                                        out.truncate(prefix.len());
+                                        collapsed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !collapsed {
+                        out.push_str(label);
+                    }
+                    last_label = Some(label);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Reset duplicate-collapse tracking once text moves past a connector.
+        let ch = line[i..].chars().next().unwrap();
+        if ch.is_alphanumeric() && !matches!(ch, 'a' | 'n' | 'd') {
+            last_label = None;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn strip_leading_list_marker(s: &str) -> &str {
@@ -896,12 +1311,14 @@ pub fn pseudonymize_for_cloud_planner(
     let mut state = MaskState::new();
     let mut text = raw_query.trim().to_string();
 
-    // 1. Mask quoted literal text payloads (e.g. `saying "my blood test came back normal"` -> `[USER_TEXT_1]`)
+    // 1. Scrub any secrets/API tokens/PEMs FIRST (irreversible redaction) so raw secrets can
+    //    never be captured inside quoted `[USER_TEXT_N]` payloads or `reverse_map` (and so the
+    //    round-trip invariant stays consistent with `redact_secrets(raw_query)`).
+    text = redact_secrets(&text);
+
+    // 2. Mask quoted literal text payloads (e.g. `saying "my blood test came back normal"` -> `[USER_TEXT_1]`)
     //    so personal message bodies NEVER leave the device!
     text = mask_quoted_payloads(&text, &mut state);
-
-    // 2. Scrub any secrets/API tokens/PEMs immediately (irreversible redaction).
-    text = redact_secrets(&text);
 
     // 3. Mask explicit email addresses (`alice.smith@corp.com` -> `[EMAIL_1]`).
     text = mask_emails(&text, &mut state);
@@ -1032,7 +1449,27 @@ fn mask_quoted_payloads(input: &str, state: &mut MaskState) -> String {
             _ => None,
         };
         if let Some(closing) = close_quote {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == closing) {
+            let is_single = matches!(closing, '\'' | '\u{2019}');
+            let rel_end = if is_single {
+                // Single quotes only close at a word boundary (never inside contractions like
+                // `doctor's`, `don't`, or `it's`).
+                chars[i + 1..].iter().enumerate().find_map(|(k, &c)| {
+                    if c != closing {
+                        return None;
+                    }
+                    let abs = i + 1 + k;
+                    let next_is_alnum = chars.get(abs + 1).is_some_and(|n| n.is_alphanumeric());
+                    let prev_is_alnum = abs > 0 && chars[abs - 1].is_alphanumeric();
+                    if prev_is_alnum && next_is_alnum {
+                        None
+                    } else {
+                        Some(k)
+                    }
+                })
+            } else {
+                chars[i + 1..].iter().position(|&c| c == closing)
+            };
+            if let Some(rel_end) = rel_end {
                 let end = i + 1 + rel_end;
                 let inner: String = chars[i + 1..end].iter().collect();
                 let trimmed = inner.trim();
@@ -1169,12 +1606,29 @@ fn mask_paths(input: &str, state: &mut MaskState) -> String {
                 || cleaned.starts_with("/home/")
                 || cleaned.starts_with("/Users/")
                 || cleaned.starts_with("/tmp/")
+                || cleaned.starts_with("/etc/")
+                || cleaned.starts_with("/var/")
+                || cleaned.starts_with("/opt/")
                 || cleaned.starts_with("./")
                 || cleaned.starts_with("../")
                 || (cleaned.contains('/')
                     && cleaned.len() >= 5
                     && !cleaned.contains('?')
-                    && !cleaned.starts_with('[')));
+                    && !cleaned.starts_with('[')
+                    && (cleaned.starts_with('/')
+                        || cleaned.matches('/').count() >= 2
+                            && !cleaned
+                                .split('/')
+                                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+                        || cleaned
+                            .rsplit('/')
+                            .next()
+                            .and_then(|base| base.rsplit_once('.'))
+                            .is_some_and(|(stem, ext)| {
+                                !stem.is_empty()
+                                    && (1..=6).contains(&ext.len())
+                                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                            }))));
         if looks_like_path {
             let lead = &tok[..tok.find(cleaned).unwrap_or(0)];
             let trail = &tok[lead.len() + cleaned.len()..];
@@ -1800,6 +2254,81 @@ mod tests {
     }
 
     #[test]
+    fn blueprint_rewrites_leaked_step_ids_and_preserves_uppercase_s3() {
+        let json = r#"{
+            "intent": "compare",
+            "reply_channel": null,
+            "steps": [
+                {"id": "s1", "label": "Find react.rs", "tool": "search_documents", "args": {"query": "react loop"}, "depends_on": []},
+                {"id": "s2", "label": "Read react.rs", "tool": "read_document", "args": {"path": "$s1.top_path", "start_line": 1}, "depends_on": ["s1"]},
+                {"id": "s3", "label": "Search web", "tool": "search_web", "args": {"query": "ReAct error recovery"}, "depends_on": []}
+            ],
+            "synthesis_blueprint": [
+                "Compare loop design from s1 and s2 against AWS S3 notes and docs/s1/foo.rs and s3.",
+                "Flag if details are truncated in s1/s2."
+            ]
+        }"#;
+        let plan = parse_and_validate_execution_plan(json, "test").unwrap();
+        assert_eq!(
+            plan.synthesis_blueprint[0],
+            "Compare loop design from the local documents ([D#]) against AWS S3 notes and docs/s1/foo.rs and the web results ([W#])."
+        );
+        assert_eq!(
+            plan.synthesis_blueprint[1],
+            "Flag if details are truncated in the local documents ([D#])."
+        );
+    }
+
+    #[test]
+    fn deterministic_plan_compiler_handles_multifile_and_cross_channel_and_defers_deep() {
+        let mf = compile_deterministic_plan(
+            "Compare cloud_pricing_2026.csv and vendor_contacts.json",
+            true,
+            false,
+        )
+        .expect("two named files should compile deterministically");
+        assert_eq!(mf.planner_source, "deterministic");
+        assert_eq!(mf.intent, PlanIntent::Compare);
+        assert_eq!(mf.steps.len(), 4, "2 search_documents + 2 read_document");
+
+        // Column nouns like "price" in a 2-file local comparison must NOT falsely trigger web-defer.
+        let mf_price = compile_deterministic_plan(
+            "Compare the database port in meeting_action_items.txt with the managed-postgres price in cloud_pricing_2026.csv",
+            true,
+            false,
+        )
+        .expect("two named files with column noun 'price' should still compile deterministically");
+        assert_eq!(mf_price.planner_source, "deterministic");
+        assert_eq!(mf_price.steps.len(), 4);
+
+        let cross = compile_deterministic_plan(
+            "Check my inbox for any email from clinic support about therapy orders and also check vendor_contacts.json for Northstar Analytics renewal date",
+            true,
+            false,
+        )
+        .expect("inbox + named file should compile deterministically");
+        assert_eq!(cross.planner_source, "deterministic");
+        assert!(cross.steps.iter().any(|s| s.tool == PlanTool::SearchMessages));
+        assert!(cross.steps.iter().any(|s| s.tool == PlanTool::SearchDocuments));
+        assert!(cross.steps.iter().any(|s| s.tool == PlanTool::GetThread));
+        assert!(cross.steps.iter().any(|s| s.tool == PlanTool::ReadDocument));
+
+        // --deep, web verification, and drafting must defer to the full LLM planner.
+        assert!(compile_deterministic_plan(
+            "Compare cloud_pricing_2026.csv and vendor_contacts.json",
+            true,
+            true
+        )
+        .is_none());
+        assert!(compile_deterministic_plan(
+            "Check my inbox for kiran and verify online official helpline",
+            true,
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
     fn pseudonymizer_handles_unclosed_bracket_spaced_phone_possessive_and_double_the() {
         let idx = sample_entity_index();
         let query = "Check [draft note about Alex's message in the Tea Group and call +91 98765 43210 or alice@corp.com";
@@ -2028,5 +2557,34 @@ mod tests {
         assert!(prompt.contains("[URL_1]"));
         assert!(prompt.contains("NEVER pass [URL_n] to `read_document`"));
         assert!(prompt.contains("Me (Self)"));
+    }
+
+    #[test]
+    fn pseudonymizer_handles_quoted_secrets_contractions_and_slash_words() {
+        let idx = EntityIndex::default();
+        // Secret inside quotes is irreversibly redacted BEFORE quote masking (never in reverse_map).
+        let sec_q = "Send email saying \"use sk-1234567890abcdefghijklmnop today\"";
+        let sec_p = pseudonymize_for_cloud_planner(sec_q, &idx, &[], &[]);
+        assert!(!sec_p.sanitized_query.contains("sk-1234567890"));
+        assert!(sec_p
+            .reverse_map
+            .iter()
+            .all(|(_, v)| !v.contains("sk-1234567890")));
+        assert!(sec_p.verify_roundtrip_invariant(sec_q).is_ok());
+
+        // Single-quoted payload containing contraction must not truncate at `doctor's`.
+        let cont_q = "Reply 'confirming doctor's appointment tomorrow'";
+        let cont_p = pseudonymize_for_cloud_planner(cont_q, &idx, &[], &[]);
+        assert!(cont_p.sanitized_query.contains("[USER_TEXT_1]"));
+        assert!(!cont_p.sanitized_query.contains("appointment"));
+
+        // Slash-words like `email/whatsapp` or `2026/12/20` must NOT be masked as `[PATH_1]`.
+        let slash_q = "Compare email/whatsapp pros/cons on 2026/12/20";
+        let slash_p = pseudonymize_for_cloud_planner(slash_q, &idx, &[], &[]);
+        assert!(
+            !slash_p.sanitized_query.contains("[PATH_"),
+            "slash words must not be masked as PATH: {}",
+            slash_p.sanitized_query
+        );
     }
 }

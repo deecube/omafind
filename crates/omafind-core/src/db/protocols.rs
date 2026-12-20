@@ -139,6 +139,25 @@ impl IndexDb {
         }
         Ok(out)
     }
+
+    /// Marks any stale `'running'` protocol runs left behind by a daemon crash/restart as
+    /// `'failed'` so `/p resume` can safely recover them and UI never displays zombie runs.
+    pub fn recover_stale_running_protocols(&self) -> Result<usize, String> {
+        let now = unix_secs();
+        self.conn
+            .execute(
+                "UPDATE protocol_runs
+                 SET status = 'failed',
+                     summary = CASE
+                         WHEN summary = '' THEN 'Interrupted by daemon restart (run /p resume to retry)'
+                         ELSE summary || ' (interrupted by daemon restart)'
+                     END,
+                     updated_at = ?1
+                 WHERE status = 'running'",
+                params![now],
+            )
+            .map_err(|e| format!("Failed recovering stale protocol runs: {e}"))
+    }
 }
 
 fn row_to_protocol_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProtocolRunRecord> {

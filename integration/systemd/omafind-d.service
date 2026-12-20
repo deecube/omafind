@@ -1,12 +1,15 @@
 [Unit]
 Description=omafind Local Knowledge Indexer & IPC Daemon
 After=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/omafind-d
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=5s
+KillMode=mixed
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6

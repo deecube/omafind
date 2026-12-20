@@ -3,8 +3,8 @@
 use crate::db::{
     ArtifactHit, ContactDossier, ContactSummary, DbCompactionStats, DocumentHit, DraftRecord,
     IndexStats, MailAffinityRecord, MailAwaitReplyItem, MailCursor, MailDigest, MailPageResult,
-    MailPruneResult, MailSenderStat, MailTriageStats, MailUndoResult, MessageHit, MessageRecord,
-    RemoteAuditRecord,
+    MailPruneResult, MailSenderStat, MailTriageStats, MailUndoResult, MemoryConsolidationStats,
+    MemoryFactRecord, MessageHit, MessageRecord, RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -98,6 +98,10 @@ pub enum DaemonRequest {
         archived: Option<bool>,
         allow_private: bool,
         limit: usize,
+        /// Temporal intent of the *user's* question ("latest", "most recent"). Carried as a field
+        /// because planner-rewritten tool queries drop such words as stop-words.
+        #[serde(default)]
+        prefer_recent: bool,
     },
     ListContacts {
         query: String,
@@ -171,6 +175,19 @@ pub enum DaemonRequest {
         id: String,
     },
     ClearChatThreads,
+    SearchMemoryFacts {
+        query: String,
+        allow_private: bool,
+        limit: usize,
+    },
+    ListMemoryFacts {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ConsolidateMemory {
+        #[serde(default)]
+        full_rescan: bool,
+    },
     ListDrafts {
         include_closed: bool,
     },
@@ -205,6 +222,11 @@ pub enum DaemonRequest {
         note: Option<String>,
         #[serde(default)]
         dry_run: bool,
+    },
+    /// Resumes a failed protocol run from its failed step (latest failed run when `None`).
+    ResumeProtocol {
+        #[serde(default)]
+        run_id: Option<String>,
     },
     /// Returns zero-LLM email triage counts (personal, receipt, newsletter, automated, promo).
     MailStats,
@@ -468,6 +490,10 @@ pub enum DaemonResponse {
     ChatThreadsList {
         threads_json: Vec<String>,
     },
+    MemoryFacts {
+        facts: Vec<MemoryFactRecord>,
+    },
+    MemoryConsolidated(MemoryConsolidationStats),
     RemoteAuditList {
         entries: Vec<RemoteAuditRecord>,
     },
@@ -550,6 +576,8 @@ impl DaemonRequest {
                 | Self::ListDrafts { .. }
                 | Self::ListPendingApprovals
                 | Self::ListChatThreads { .. }
+                | Self::SearchMemoryFacts { .. }
+                | Self::ListMemoryFacts { .. }
                 | Self::ListRemoteAudit { .. }
                 | Self::ListProtocols { .. }
                 | Self::MailStats
@@ -581,10 +609,19 @@ fn default_timeout_for(req: &DaemonRequest) -> Duration {
             Duration::from_millis(timeout_ms.unwrap_or(25_000).min(65_000) + 5_000)
         }
         DaemonRequest::PlanQuery { .. } => Duration::from_secs(75),
+        // Protocols may run OCR + a long local CPU draft (`[ollama] draft_timeout_secs`, max 900s).
+        DaemonRequest::RunProtocol { .. } | DaemonRequest::ResumeProtocol { .. } => {
+            Duration::from_secs(960)
+        }
         DaemonRequest::Reindex { .. }
         | DaemonRequest::SyncEmail
         | DaemonRequest::MailEnrichHeaders
+        | DaemonRequest::MailTriage { .. }
+        | DaemonRequest::MailPrunePromo { .. }
+        | DaemonRequest::CompactDb { .. }
+        | DaemonRequest::ConsolidateMemory { .. }
         | DaemonRequest::DistillPrivate { .. } => Duration::from_secs(240),
+        DaemonRequest::GetThread { .. } => Duration::from_secs(30),
         _ => Duration::from_secs(15),
     }
 }

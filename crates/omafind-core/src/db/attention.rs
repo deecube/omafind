@@ -491,7 +491,7 @@ pub(crate) fn collect_whatsapp_attention_candidates(
 
     let mut stmt = conn
         .prepare(
-            "SELECT m.thread_id, m.chat_or_folder, m.sender, m.sent_at, m.body_text, m.archived
+            "SELECT m.id, m.thread_id, m.chat_or_folder, m.sender, m.sent_at, m.body_text, m.archived
              FROM messages m
              WHERE m.connector = 'whatsapp'
                AND m.sent_at >= ?1
@@ -505,14 +505,16 @@ pub(crate) fn collect_whatsapp_attention_candidates(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)? != 0,
             ))
         })
         .map_err(|e| e.to_string())?;
 
     struct WaThreadAgg {
+        latest_message_id: String,
         thread_id: String,
         chat_label: String,
         latest_sender: String,
@@ -527,13 +529,15 @@ pub(crate) fn collect_whatsapp_attention_candidates(
 
     let mut by_thread: HashMap<String, WaThreadAgg> = HashMap::new();
     for r in rows {
-        let (tid, chat_label, sender, sent_at, body, archived) = r.map_err(|e| e.to_string())?;
+        let (msg_id, tid, chat_label, sender, sent_at, body, archived) =
+            r.map_err(|e| e.to_string())?;
         if chat_label.eq_ignore_ascii_case("Me (Self)") || body.contains("◆ omafind") {
             continue;
         }
         let is_me = sender.trim().eq_ignore_ascii_case("me")
             || sender.trim().eq_ignore_ascii_case("you");
         let entry = by_thread.entry(tid.clone()).or_insert_with(|| WaThreadAgg {
+            latest_message_id: msg_id,
             thread_id: tid,
             chat_label: chat_label.clone(),
             latest_sender: sender.clone(),
@@ -670,6 +674,7 @@ pub(crate) fn collect_whatsapp_attention_candidates(
         candidates.push(MmrCandidate {
             item: MailAwaitReplyItem {
                 thread_id: th.thread_id.clone(),
+                latest_message_id: th.latest_message_id.clone(),
                 channel: "whatsapp".into(),
                 sender: sender_display,
                 subject: th.chat_label.trim().to_string(),
@@ -1420,7 +1425,9 @@ impl IndexDb {
                 super::preference_model::CorrespondentReciprocity {
                     user_replied: replied_addr,
                     one_way_bulk: inbound_addr >= 4 && !replied_addr,
-                    wa_contact_match: cross_contacts.contains_key(&sender_id.email_addr),
+                    wa_contact_match: !sender_id.display_name.trim().is_empty()
+                        && cross_contacts
+                            .contains_key(&sender_id.display_name.trim().to_ascii_lowercase()),
                 },
             );
             let emb_vec: Option<Vec<f32>> = emb_blob.as_deref().and_then(|b| {
@@ -1463,6 +1470,7 @@ impl IndexDb {
             all_candidates.push(MmrCandidate {
                 item: MailAwaitReplyItem {
                     thread_id,
+                    latest_message_id: msg_id,
                     channel: "email".into(),
                     sender,
                     subject,

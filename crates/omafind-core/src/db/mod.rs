@@ -8,8 +8,11 @@ mod documents;
 mod drafts;
 mod entity_index;
 pub mod envelope;
+pub use mail_mirror::MailMirrorRecord;
 mod hybrid;
+mod mail_mirror;
 mod mail_triage;
+mod memory_facts;
 mod messages;
 pub mod preference_model;
 mod protocols;
@@ -25,7 +28,7 @@ pub use audit::{
 pub use state::REMOTE_ASK_RESET_KV_KEY;
 pub use contacts::{is_automated_email_address, unwrap_privacy_relay_email, ContactSummary};
 pub use documents::DocumentUpsert;
-pub use drafts::DRAFT_TTL_SECS;
+pub use drafts::{draft_content_digest, DRAFT_TTL_SECS};
 pub use entity_index::{EntityIndex, EntityKind, LinkedEntity};
 pub use envelope::{
     compute_recipient_role, detect_esp_fingerprint, EmailEnvelopeMeta, RecipientRole,
@@ -40,8 +43,10 @@ pub use preference_model::{
     classify_email_calibrated, extract_email_features, ClassificationOutcome,
     CorrespondentReciprocity, FtrlModelCache, MailPrototypeCentroids, MailUndoResult,
 };
-pub use messages::MessageFilter;
+pub use memory_facts::{MemoryConsolidationStats, MemoryFactInput, MemoryFactRecord};
+pub use messages::{order_newest_relevant, MessageFilter, MessageOrder, NEWEST_RELEVANT_GATE};
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
+pub use schema::CURRENT_EMBED_VERSION;
 pub use sqlcipher::{
     is_encrypted_sqlite, is_plaintext_sqlite, migrate_sqlite_to_sqlcipher_if_plaintext,
     open_encrypted_connection, open_readonly_encrypted_connection, sqlcipher_key_pragma,
@@ -241,10 +246,41 @@ impl IndexDb {
     /// Opens a `(writer, readonly_wal_reader)` pair with a single Secret Service key lookup
     /// so interactive queries never block behind background sync/index writes.
     pub fn open_pair(path: &Path) -> Result<(Self, Self), String> {
-        let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
-        let writer = Self::open_with_key(path, Some(&key_hex))?;
-        let reader = Self::open_readonly_with_key(path, Some(&key_hex))?;
+        let (writer, mut readers) = Self::open_writer_and_readers(path, 1)?;
+        let reader = readers
+            .pop()
+            .ok_or_else(|| "Failed creating readonly WAL reader".to_string())?;
         Ok((writer, reader))
+    }
+
+    /// Opens one writer plus `reader_count` (clamped 1..=8) read-only SQLite WAL connections
+    /// sharing ONE `VectorCache` in memory (single Secret Service key lookup, 1x RAM footprint,
+    /// N-way concurrent read throughput).
+    pub fn open_writer_and_readers(
+        path: &Path,
+        reader_count: usize,
+    ) -> Result<(Self, Vec<Self>), String> {
+        let key_hex = SecretVault::Keyring.get_or_create_db_key_blocking()?;
+        Self::open_writer_and_readers_with_key(path, Some(&key_hex), reader_count)
+    }
+
+    pub fn open_writer_and_readers_with_key(
+        path: &Path,
+        key_hex: Option<&str>,
+        reader_count: usize,
+    ) -> Result<(Self, Vec<Self>), String> {
+        let writer = Self::open_with_key(path, key_hex)?;
+        let shared_cache = writer.vec_cache.clone();
+        let count = reader_count.clamp(1, 8);
+        let mut readers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let conn = open_readonly_encrypted_connection(path, key_hex)?;
+            readers.push(Self {
+                conn,
+                vec_cache: shared_cache.clone(),
+            });
+        }
+        Ok((writer, readers))
     }
 
     pub fn open_with_key(path: &Path, key_hex: Option<&str>) -> Result<Self, String> {
@@ -749,7 +785,7 @@ mod tests {
         )
         .unwrap();
         let art_hits = db
-            .search_artifacts_hybrid("managed-postgres Q4", None, 5)
+            .search_artifacts_hybrid("managed-postgres Q4", None, true, 5)
             .unwrap();
         assert_eq!(art_hits.len(), 1);
         assert_eq!(art_hits[0].id, "chat:thr-test");
@@ -896,5 +932,96 @@ mod tests {
         assert_eq!(loaded.connector, "whatsapp");
         assert_eq!(loaded.to, vec!["100000000000001@lid".to_string()]);
         assert_eq!(loaded.subject, "Alex Rivera");
+    }
+
+    #[test]
+    fn turn_level_hybrid_retrieval_preserves_distinct_turns_in_same_thread_and_tracks_embed_version()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = IndexDb::open_with_key(&dir.path().join("turn_hybrid.sqlite"), None).unwrap();
+        let now = crate::util::unix_secs();
+        let inputs = vec![
+            MessageInput {
+                id: "conv1:turn1".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Caroline".into(),
+                thread_id: "conv1".into(),
+                sender: "Caroline".into(),
+                recipients: vec!["Melanie".into()],
+                subject: "Session 1".into(),
+                sent_at: now - 300,
+                sensitivity: Sensitivity::Workspace,
+                body_text: "I went to a pottery studio in Portland last weekend.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+            MessageInput {
+                id: "conv1:turn2".into(),
+                connector: "whatsapp".into(),
+                chat_or_folder: "Caroline".into(),
+                thread_id: "conv1".into(),
+                sender: "Caroline".into(),
+                recipients: vec!["Melanie".into()],
+                subject: "Session 1".into(),
+                sent_at: now - 100,
+                sensitivity: Sensitivity::Workspace,
+                body_text: "Also I adopted a rescue greyhound named Milo on Tuesday.".into(),
+                attachments: vec![],
+                archived: false,
+            },
+        ];
+        db.upsert_messages_batch(&inputs).unwrap();
+
+        let encode = |v: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out
+        };
+        // Embed turn 1 along axis 0 (pottery) and turn 2 along axis 1 (greyhound).
+        let v1 = vec![1.0_f32, 0.0, 0.0, 0.0];
+        let v2 = vec![0.0_f32, 1.0, 0.0, 0.0];
+        db.set_message_embedding("conv1:turn1", &encode(&v1))
+            .unwrap();
+        db.set_message_embedding("conv1:turn2", &encode(&v2))
+            .unwrap();
+
+        // Freshly written embeddings carry CURRENT_EMBED_VERSION so stale scan returns empty.
+        assert!(db
+            .list_messages_stale_embeddings(CURRENT_EMBED_VERSION, 10)
+            .unwrap()
+            .is_empty());
+
+        // Simulate legacy embed_version = 1 on turn1 -> stale scan picks it up cleanly.
+        db.conn
+            .execute(
+                "UPDATE messages SET embed_version = 1 WHERE id = 'conv1:turn1'",
+                [],
+            )
+            .unwrap();
+        let stale = db
+            .list_messages_stale_embeddings(CURRENT_EMBED_VERSION, 10)
+            .unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].0, "conv1:turn1");
+
+        // Query lexically mentions "pottery" (matching turn1 in FTS) while the query vector
+        // strongly points at turn2 (axis 1: greyhound). Turn-level hybrid retrieval must NOT
+        // overwrite turn2's message ID onto turn1 and must return BOTH turns from `conv1`.
+        let qv = vec![0.25_f32, 0.968_f32, 0.0, 0.0];
+        let filter = MessageFilter {
+            allow_private: true,
+            limit: 5,
+            ..Default::default()
+        };
+        let hits = db
+            .search_messages_hybrid_by_filter("pottery", Some(&qv), &filter)
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            ids.contains(&"conv1:turn1") && ids.contains(&"conv1:turn2"),
+            "expected both turns in same thread_id to survive hybrid fusion, got: {ids:?}"
+        );
     }
 }

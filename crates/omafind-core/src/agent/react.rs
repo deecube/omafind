@@ -51,7 +51,11 @@ impl<'a> ReactBackend<'a> {
             Self::OpenAi { cfg, api_key } => {
                 stream_openai_raw_with_tools(cfg, api_key, messages, tools_for_schema, on_tok).await
             }
-            Self::Ollama { client, model } => client.chat_stream_raw(model, messages, on_tok).await,
+            Self::Ollama { client, model } => {
+                client
+                    .chat_stream_raw_with_tools(model, messages, tools_for_schema, on_tok)
+                    .await
+            }
         }
     }
 }
@@ -193,7 +197,9 @@ where
     })
 }
 
-/// Streams a final grounded synthesis over accumulated `messages` cleanly (`tools = []`).
+/// Streams a final grounded synthesis over accumulated `messages` cleanly.
+/// When `tools_hint` is supplied, preserves the frozen tool-declaration prefix for KV cache reuse
+/// (MiniMax Code §3.4) and appends an explicit final-answer steering message if not already present.
 pub(crate) async fn stream_react_synthesis<F>(
     backend: ReactBackend<'_>,
     messages: &mut Vec<Value>,
@@ -204,6 +210,20 @@ pub(crate) async fn stream_react_synthesis<F>(
 where
     F: FnMut(AgentEvent) + Send,
 {
+    if tools_hint.is_some_and(|t| !t.is_empty()) {
+        let already_steered = messages.last().is_some_and(|m| {
+            m.get("role").and_then(Value::as_str) == Some("user")
+                && m.get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("without issuing more tool calls"))
+        });
+        if !already_steered {
+            messages.push(json!({
+                "role": "user",
+                "content": "All evidence needed is already above. Write your final grounded response concisely now without issuing more tool calls."
+            }));
+        }
+    }
     compact_messages_to_budget(messages, budget);
     backend
         .stream_synthesis(messages, tools_hint, |tok| {

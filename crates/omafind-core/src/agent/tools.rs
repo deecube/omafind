@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 use super::context::normalize_doc_body_for_llm;
-use super::memory::{hydrate_thread_into_hit, push_front_unique, ConversationMemory};
+use super::memory::{
+    hydrate_thread_into_hit, push_front_unique, strip_shared_leading_lines, ConversationMemory,
+};
 use super::types::{
     append_message_sources, format_local_sources, ipc_call_resilient, truncate_chars, AgentEvent,
     SourceRef,
@@ -25,19 +27,63 @@ use super::types::{
 const LOCAL_TOOL_TIMEOUT: Duration = Duration::from_secs(12);
 const WEB_TOOL_TIMEOUT: Duration = Duration::from_secs(18);
 
+#[allow(dead_code)]
 pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: bool) -> Vec<Value> {
+    tool_schemas_for_query("", allow_private, has_tavily, allow_draft)
+}
+
+/// Intent-scoped tool declarations (MiniMax Code §3.2 / §5.3): freezes a minimal tool surface
+/// for the ReAct window so rarely-used heavy schemas (like `mail_triage`) don't tax every turn.
+pub(crate) fn tool_schemas_for_query(
+    query: &str,
+    allow_private: bool,
+    has_tavily: bool,
+    allow_draft: bool,
+) -> Vec<Value> {
+    let ql = query.trim().to_ascii_lowercase();
+    let include_triage = ql.is_empty()
+        || [
+            "digest",
+            "triage",
+            "receipt",
+            "invoice",
+            "await",
+            "unanswered",
+            "reply",
+            "stats",
+            "hygiene",
+            "inbox",
+            "unread",
+        ]
+        .iter()
+        .any(|k| ql.contains(k));
+    let include_desktop_state = !ql.is_empty()
+        && [
+            "window",
+            "windows",
+            "workspace",
+            "workspaces",
+            "desktop",
+            "open app",
+            "open apps",
+            "running app",
+            "running apps",
+        ]
+        .iter()
+        .any(|k| ql.contains(k));
+
     let mut tools = vec![
         json!({
             "type": "function",
             "function": {
                 "name": "search_documents",
-                "description": "Search indexed local documents, notes, PDFs, and code files.",
+                "description": "Search indexed local notes, PDFs, and code files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Search keywords or filename" },
-                        "path_prefix": { "type": "string", "description": "Optional folder prefix filter" },
-                        "limit": { "type": "integer", "description": "Max hits (1-8)" }
+                        "query": { "type": "string" },
+                        "path_prefix": { "type": "string" },
+                        "limit": { "type": "integer", "description": "1-8" }
                     },
                     "required": ["query"]
                 }
@@ -47,12 +93,12 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
             "type": "function",
             "function": {
                 "name": "read_document",
-                "description": "Read lines from an indexed local file path returned by search_documents.",
+                "description": "Read lines from an indexed file path.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Absolute path to file" },
-                        "start_line": { "type": "integer", "description": "1-based start line" }
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer" }
                     },
                     "required": ["path"]
                 }
@@ -65,11 +111,11 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
             "type": "function",
             "function": {
                 "name": "search_contacts",
-                "description": "Resolve a person's name, nickname, handle, or email across Email and WhatsApp.",
+                "description": "Resolve a person's name, handle, or email across Email/WhatsApp.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Name, handle, email, or alias" }
+                        "query": { "type": "string" }
                     },
                     "required": ["query"]
                 }
@@ -79,14 +125,14 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
             "type": "function",
             "function": {
                 "name": "search_messages",
-                "description": "Search local synced emails and WhatsApp messages.",
+                "description": "Search synced emails and WhatsApp messages.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Keywords (optional if sender provided)" },
-                        "sender": { "type": "string", "description": "Person name, email, or WhatsApp handle" },
+                        "query": { "type": "string" },
+                        "sender": { "type": "string" },
                         "connector": { "type": "string", "enum": ["email", "whatsapp"] },
-                        "limit": { "type": "integer", "description": "Max hits (1-8)" }
+                        "limit": { "type": "integer", "description": "1-8" }
                     }
                 }
             }
@@ -95,7 +141,7 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
             "type": "function",
             "function": {
                 "name": "get_thread",
-                "description": "Read full messages inside an email or WhatsApp thread_id.",
+                "description": "Read full messages for an email or WhatsApp thread_id.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -106,28 +152,30 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
                 }
             }
         }));
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "mail_triage",
-                "description": "Zero-LLM email intelligence: generate high-signal mail digest, list human emails awaiting reply, list recent receipts/invoices, or report inbox hygiene stats.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "mode": { "type": "string", "enum": ["digest", "await_reply", "receipts", "stats"] },
-                        "since_days": { "type": "integer", "description": "Lookback window in days (default 7 for digest/receipts, 30 for await_reply)" },
-                        "limit": { "type": "integer", "description": "Max items per section (1-12)" }
-                    },
-                    "required": ["mode"]
+        if include_triage {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "mail_triage",
+                    "description": "Inbox digest, awaiting-reply emails, receipts, or stats.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["digest", "await_reply", "receipts", "stats"] },
+                            "since_days": { "type": "integer" },
+                            "limit": { "type": "integer", "description": "1-12" }
+                        },
+                        "required": ["mode"]
+                    }
                 }
-            }
-        }));
+            }));
+        }
         if allow_draft {
             tools.push(json!({
                 "type": "function",
                 "function": {
                     "name": "create_email_draft",
-                    "description": "Create a local email draft for user review (never sends automatically).",
+                    "description": "Create an unsent local email draft for review.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -142,16 +190,30 @@ pub(crate) fn tool_schemas(allow_private: bool, has_tavily: bool, allow_draft: b
         }
     }
 
+    if include_desktop_state {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "desktop_state",
+                "description": "Inspect open Hyprland windows and active workspace (read-only, sensitive titles redacted).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }));
+    }
+
     if has_tavily {
         tools.push(json!({
             "type": "function",
             "function": {
                 "name": "search_web",
-                "description": "Search the public web for up-to-date facts (never include personal/private PII).",
+                "description": "Search public web (de-identified query only, no PII).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "De-identified public web query" }
+                        "query": { "type": "string" }
                     },
                     "required": ["query"]
                 }
@@ -212,6 +274,7 @@ pub(crate) struct ToolDispatchEnv {
     pub allow_draft: bool,
     pub wants_images: bool,
     pub verified_recipients: Vec<String>,
+    pub deidentify_clues: Vec<String>,
 }
 
 /// Mutable harness state updated deterministically after each concurrent batch completes.
@@ -236,6 +299,12 @@ pub(crate) struct ToolExecCtx<'a> {
 
 impl<'a> ToolExecCtx<'a> {
     pub fn snapshot_env(&self) -> ToolDispatchEnv {
+        let mut clues = crate::ai::build_web_deidentify_clues(&self.docs, &self.messages);
+        for c in &self.memory.active_contacts {
+            if !c.trim().is_empty() && !clues.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                clues.push(c.clone());
+            }
+        }
         ToolDispatchEnv {
             original_query: self.original_query.clone(),
             own_email: self.cfg.connectors.own_emails_csv(),
@@ -245,10 +314,11 @@ impl<'a> ToolExecCtx<'a> {
             allow_draft: self.allow_draft,
             wants_images: self.wants_images,
             verified_recipients: self.verified_recipients.clone(),
+            deidentify_clues: clues,
         }
     }
 
-    pub fn merge_outcome(&mut self, outcome: &ToolCallOutcome) {
+    pub fn merge_outcome(&mut self, outcome: &mut ToolCallOutcome) {
         if !outcome.docs.is_empty() {
             for d in &outcome.docs {
                 if !self
@@ -287,7 +357,11 @@ impl<'a> ToolExecCtx<'a> {
         for p in &outcome.active_docs {
             push_front_unique(&mut self.memory.active_docs, p.clone(), 5);
         }
+        let own_emails = self.cfg.connectors.own_emails_csv();
         for addr in &outcome.verified_recipients {
+            if !own_emails.is_empty() && crate::config::email_matches_own_list(addr, &own_emails) {
+                continue;
+            }
             if !self
                 .verified_recipients
                 .iter()
@@ -296,8 +370,15 @@ impl<'a> ToolExecCtx<'a> {
                 self.verified_recipients.push(addr.clone());
             }
         }
+        // Track local -> global citation ID remapping (`[D1]` -> `[D3]`, `[M1]` -> `[M2]`, `[W1]` -> `[W4]`)
+        // so multi-call ReAct observations stay 1:1 aligned with `local_sources` & `web_sources`.
+        let mut cite_remap: HashMap<String, String> = HashMap::new();
         for src in &outcome.local_sources {
-            if !self.local_sources.iter().any(|e| e.same_item(src)) {
+            if let Some(existing) = self.local_sources.iter().find(|e| e.same_item(src)) {
+                if src.cite != existing.cite {
+                    cite_remap.insert(src.cite.clone(), existing.cite.clone());
+                }
+            } else {
                 let mut renumbered = src.clone();
                 if renumbered.kind.is_file() {
                     let d_idx = self.local_sources.iter().filter(|s| s.kind.is_file()).count() + 1;
@@ -306,13 +387,28 @@ impl<'a> ToolExecCtx<'a> {
                     let m_idx = self.local_sources.iter().filter(|s| !s.kind.is_file()).count() + 1;
                     renumbered.cite = format!("M{m_idx}");
                 }
+                if src.cite != renumbered.cite {
+                    cite_remap.insert(src.cite.clone(), renumbered.cite.clone());
+                }
                 self.local_sources.push(renumbered);
             }
         }
-        for w in &outcome.web_sources {
-            if !self.web_sources.iter().any(|e| e.url == w.url) {
+        for (i, w) in outcome.web_sources.iter().enumerate() {
+            let old_cite = format!("W{}", i + 1);
+            let actual_idx = if let Some(pos) = self.web_sources.iter().position(|e| e.url == w.url)
+            {
+                pos + 1
+            } else {
                 self.web_sources.push(w.clone());
+                self.web_sources.len()
+            };
+            let new_cite = format!("W{actual_idx}");
+            if old_cite != new_cite {
+                cite_remap.insert(old_cite, new_cite);
             }
+        }
+        if !cite_remap.is_empty() {
+            outcome.observation = remap_citation_tags(&outcome.observation, &cite_remap);
         }
         for img in &outcome.web_images {
             if self.web_images.len() < 4 && !self.web_images.contains(img) {
@@ -350,6 +446,113 @@ pub(crate) struct BatchExecResult {
     pub all_cached: bool,
 }
 
+/// Lossless round-trip tool-argument type repair (MiniMax Code §3.2) for small local models:
+/// coerces numeric/float strings to integers, clamps out-of-range numeric bounds, unwraps
+/// JSON-stringified or object-wrapped arrays for `create_email_draft.to`, lowercases enum values,
+/// and trims surrounding whitespace.
+pub(crate) fn repair_tool_call_args(call: &ToolCallSpec) -> ToolCallSpec {
+    let mut repaired = call.clone();
+    let Some(obj) = repaired.arguments.as_object_mut() else {
+        return repaired;
+    };
+
+    let parse_int_lossless = |v: &Value| -> Option<i64> {
+        if let Some(n) = v.as_i64() {
+            return Some(n);
+        }
+        if let Some(f) = v.as_f64() {
+            if f.is_finite() && f.fract() == 0.0 {
+                return Some(f as i64);
+            }
+        }
+        if let Some(raw) = v.as_str() {
+            let t = raw.trim();
+            if let Ok(n) = t.parse::<i64>() {
+                return Some(n);
+            }
+            if let Ok(f) = t.parse::<f64>() {
+                if f.is_finite() && f.fract() == 0.0 {
+                    return Some(f as i64);
+                }
+            }
+        }
+        None
+    };
+
+    for key in ["limit", "start_line", "since_days", "max_messages"] {
+        if let Some(raw_val) = obj.get(key) {
+            if let Some(mut n) = parse_int_lossless(raw_val) {
+                n = match (repaired.name.as_str(), key) {
+                    ("mail_triage", "limit") => n.clamp(1, 12),
+                    (_, "limit") => n.clamp(1, 8),
+                    (_, "start_line") => n.max(1),
+                    (_, "max_messages") => n.clamp(1, 20),
+                    (_, "since_days") => n.clamp(1, 3650),
+                    _ => n,
+                };
+                obj.insert(key.to_string(), json!(n));
+            }
+        }
+    }
+
+    for key in ["connector", "mode"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                obj.insert(key.to_string(), json!(norm));
+            }
+        }
+    }
+
+    for key in ["query", "sender", "path", "thread_id", "subject"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.len() != raw.len() {
+                obj.insert(key.to_string(), json!(trimmed));
+            }
+        }
+    }
+
+    if repaired.name == "create_email_draft" {
+        let coerced_to = match obj.get("to") {
+            Some(Value::String(raw)) => {
+                let t = raw.trim();
+                if t.starts_with('[') {
+                    serde_json::from_str::<Vec<String>>(t).ok().map(|v| {
+                        v.into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    Some(
+                        t.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }
+            Some(Value::Object(map)) => ["items", "to", "values", "recipients"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_array))
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                }),
+            _ => None,
+        };
+        if let Some(items) = coerced_to {
+            obj.insert("to".to_string(), json!(items));
+        }
+    }
+
+    repaired
+}
+
 /// Executes a batch of tool calls concurrently (bounded by `JoinSet`), using canonical dedup cache
 /// and per-tool timeouts, while emitting clean ordered `ToolStarted`/`ToolFinished` UI events.
 pub(crate) async fn execute_tool_batch<F>(
@@ -369,7 +572,71 @@ where
         Vec::new();
     let env = ctx.snapshot_env();
 
-    for (idx, call) in calls.iter().enumerate() {
+    for (idx, raw_call) in calls.iter().enumerate() {
+        let mut repaired = repair_tool_call_args(raw_call);
+        // AutoHarness deterministic guardrails (Lou et al., 2026) + Hammer irrelevance check
+        // (ICLR 2025): auto-resolve relative paths & subject strings against retrieved context,
+        // and short-circuit vacuous/empty search calls before wasting a daemon round trip.
+        if let Some(obj) = repaired.arguments.as_object_mut() {
+            if repaired.name == "read_document" {
+                if let Some(raw_p) = obj.get("path").and_then(Value::as_str).map(str::to_string) {
+                    if !raw_p.is_empty() && !raw_p.starts_with('/') && !raw_p.starts_with("~/") {
+                        let pl = raw_p.to_ascii_lowercase();
+                        let resolved = ctx
+                            .docs
+                            .iter()
+                            .map(|d| d.path.as_str())
+                            .chain(ctx.memory.active_docs.iter().map(String::as_str))
+                            .find(|cand| {
+                                cand.to_ascii_lowercase().ends_with(&pl)
+                                    || std::path::Path::new(cand)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(&raw_p))
+                            })
+                            .map(String::from);
+                        if let Some(abs_path) = resolved {
+                            obj.insert("path".into(), json!(abs_path));
+                        }
+                    }
+                }
+            } else if repaired.name == "get_thread" {
+                if let Some(raw_tid) = obj
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    let exact_known = ctx.messages.iter().any(|m| m.thread_id == raw_tid)
+                        || ctx
+                            .memory
+                            .active_threads
+                            .iter()
+                            .any(|(id, _)| id == &raw_tid);
+                    if !raw_tid.is_empty() && !exact_known {
+                        let tl = raw_tid.to_ascii_lowercase();
+                        let resolved = ctx
+                            .messages
+                            .iter()
+                            .find(|m| {
+                                m.subject.to_ascii_lowercase().contains(&tl)
+                                    || m.sender.to_ascii_lowercase().contains(&tl)
+                            })
+                            .map(|m| m.thread_id.clone())
+                            .or_else(|| {
+                                ctx.memory
+                                    .active_threads
+                                    .iter()
+                                    .find(|(_, lbl)| lbl.to_ascii_lowercase().contains(&tl))
+                                    .map(|(id, _)| id.clone())
+                            });
+                        if let Some(real_tid) = resolved {
+                            obj.insert("thread_id".into(), json!(real_tid));
+                        }
+                    }
+                }
+            }
+        }
+        let call = &repaired;
         let tid = *next_tool_id;
         *next_tool_id += 1;
         let started = Instant::now();
@@ -378,6 +645,68 @@ where
             tool: call.name.clone(),
             arg: summarize_tool_arg(call),
         });
+
+        // Hammer vacuous-call guardrail: reject empty queries before hitting daemon IPC.
+        let vacuous_err = match call.name.as_str() {
+            "search_documents" | "search_contacts" | "search_web" => call
+                .arguments
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+                .then(|| {
+                    format!(
+                        "Error: '{}' requires a non-empty 'query' argument. Provide specific keywords or synthesize from existing evidence.",
+                        call.name
+                    )
+                }),
+            "search_messages" => {
+                let q_empty = call
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty();
+                let s_empty = call
+                    .arguments
+                    .get("sender")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty();
+                (q_empty && s_empty).then(|| {
+                    "Error: 'search_messages' requires a non-empty 'query' or 'sender' argument. Provide specific keywords/sender or synthesize from existing evidence.".to_string()
+                })
+            }
+            _ => None,
+        };
+        if let Some(err_msg) = vacuous_err {
+            on_event(AgentEvent::ToolFinished {
+                id: tid,
+                summary: "empty query blocked".into(),
+                elapsed_ms: 0,
+                ok: false,
+            });
+            observations[idx] = Some((call.id.clone(), call.name.clone(), err_msg));
+            continue;
+        }
+
+        if let Some(parse_err) = call.arguments.get("__arg_parse_error").and_then(Value::as_str) {
+            on_event(AgentEvent::ToolFinished {
+                id: tid,
+                summary: "invalid args JSON".into(),
+                elapsed_ms: 0,
+                ok: false,
+            });
+            observations[idx] = Some((
+                call.id.clone(),
+                call.name.clone(),
+                format!("Error: {parse_err}. Re-call '{}' with valid JSON object arguments.", call.name),
+            ));
+            continue;
+        }
 
         let ckey = canonical_tool_key(&call.name, &call.arguments);
         if !is_mutating_tool(&call.name) {
@@ -490,8 +819,8 @@ where
         });
     }
 
-    for (idx, (_tid, ckey, web_key, _elapsed, outcome)) in completed {
-        ctx.merge_outcome(&outcome);
+    for (idx, (_tid, ckey, web_key, _elapsed, mut outcome)) in completed {
+        ctx.merge_outcome(&mut outcome);
         if outcome.ok {
             if let Some(wk) = web_key {
                 ctx.executed_web_queries.insert(wk);
@@ -639,6 +968,30 @@ async fn execute_single_tool(call: &ToolCallSpec, env: &ToolDispatchEnv) -> Tool
                 .map(|n| n.max(1) as usize);
             exec_read_document_tool(path, start_line, env.allow_private).await
         }
+        "desktop_state" => {
+            let res = tokio::task::spawn_blocking(crate::desktop_aci::capture_desktop_state)
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            match res {
+                Ok(snap) => {
+                    let count = snap.windows.len();
+                    let compact = snap.render_compact(24);
+                    ToolCallOutcome {
+                        observation: wrap_untrusted("desktop_state", "hyprland", &compact),
+                        ui_summary: format!("ws {} ({count} win)", snap.active_workspace_name),
+                        ok: true,
+                        ..Default::default()
+                    }
+                }
+                Err(err) => ToolCallOutcome {
+                    observation: format!("Desktop state unavailable: {err}"),
+                    ui_summary: "unavailable".into(),
+                    ok: false,
+                    ..Default::default()
+                },
+            }
+        }
         "search_web" => {
             let Some(ref key) = env.tavily_api_key else {
                 return ToolCallOutcome {
@@ -654,7 +1007,39 @@ async fn execute_single_tool(call: &ToolCallSpec, env: &ToolDispatchEnv) -> Tool
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let clean_q = redact_secrets(q);
+            // Fail-closed zero-PII boundary when private local access is active: route outbound
+            // web queries through the daemon's `DeidentifyForWeb` scrubber (matching `dag.rs`).
+            let clean_q = if env.allow_private {
+                match ipc_call_resilient(&DaemonRequest::DeidentifyForWeb {
+                    query: q.to_string(),
+                    snippets: env.deidentify_clues.clone(),
+                })
+                .await
+                {
+                    Ok(DaemonResponse::DeidentifiedQuery { public_query }) => {
+                        let cleaned = public_query.trim().to_string();
+                        if cleaned.is_empty() {
+                            return ToolCallOutcome {
+                                observation: "Blocked outbound web search: query became empty after PII de-identification.".into(),
+                                ui_summary: "blocked (PII)".into(),
+                                ok: false,
+                                ..Default::default()
+                            };
+                        }
+                        cleaned
+                    }
+                    _ => {
+                        return ToolCallOutcome {
+                            observation: "Blocked outbound web search: daemon PII de-identification unavailable (fail-closed).".into(),
+                            ui_summary: "blocked (PII)".into(),
+                            ok: false,
+                            ..Default::default()
+                        };
+                    }
+                }
+            } else {
+                redact_secrets(q)
+            };
             exec_search_web_raw(key, &clean_q, env.web_search_max_results, env.wants_images).await
         }
         "create_email_draft" if env.allow_private && env.allow_draft => {
@@ -802,9 +1187,15 @@ pub(crate) async fn exec_search_contacts(query: &str, limit: usize) -> ToolCallO
             }
             let summary = format!("{} contact(s)", contacts.len());
             let mut active_contacts = Vec::new();
+            let mut verified_recipients = Vec::new();
             let mut out = String::new();
             for c in contacts.iter().take(limit) {
                 active_contacts.push(c.display_name.clone());
+                for em in &c.emails {
+                    if let Some(addr) = extract_email_address(em) {
+                        verified_recipients.push(addr);
+                    }
+                }
                 out.push_str(&format!(
                     "- {} | channels: [{}] | emails: [{}] | handles: [{}] | msgs: {}\n",
                     c.display_name,
@@ -819,6 +1210,7 @@ pub(crate) async fn exec_search_contacts(query: &str, limit: usize) -> ToolCallO
                 ui_summary: summary,
                 ok: true,
                 active_contacts,
+                verified_recipients,
                 ..Default::default()
             }
         }
@@ -847,6 +1239,9 @@ pub(crate) async fn search_messages_with_recovery(
     let q = query.trim().to_string();
     let sender_owned = sender.map(str::to_string);
     let connector_owned = connector.map(str::to_string);
+    // Temporal intent comes from the user's original question: planner-rewritten tool queries
+    // routinely drop "latest"/"most recent" as stop-words.
+    let wants_latest = query_wants_latest(original_query);
 
     let mut hits = match ipc_call_resilient(&DaemonRequest::SearchMessages {
         query: q.clone(),
@@ -856,6 +1251,7 @@ pub(crate) async fn search_messages_with_recovery(
         archived: None,
         allow_private: true,
         limit,
+        prefer_recent: wants_latest,
     })
     .await
     {
@@ -875,6 +1271,7 @@ pub(crate) async fn search_messages_with_recovery(
                 archived: None,
                 allow_private: true,
                 limit,
+                prefer_recent: false,
             })
             .await
         {
@@ -901,6 +1298,7 @@ pub(crate) async fn search_messages_with_recovery(
                             archived: None,
                             allow_private: true,
                             limit,
+                            prefer_recent: false,
                         })
                         .await
                     {
@@ -924,6 +1322,7 @@ pub(crate) async fn search_messages_with_recovery(
                         archived: None,
                         allow_private: true,
                         limit: 4,
+                        prefer_recent: false,
                     })
                     .await
                 {
@@ -949,6 +1348,7 @@ pub(crate) async fn search_messages_with_recovery(
                                 archived: None,
                                 allow_private: true,
                                 limit: 4,
+                                prefer_recent: false,
                             })
                             .await
                         {
@@ -997,7 +1397,8 @@ async fn exec_search_messages_tool(
             let summary = format!("{} message(s)", hits.len());
             let mut verified_recipients = Vec::new();
             let mut out = String::new();
-            for (i, m) in hits.iter().take(5).enumerate() {
+            let shown_n = hits.len().min(5);
+            for (i, m) in hits.iter().take(shown_n).enumerate() {
                 if m.connector == "email" {
                     if let Some(addr) = extract_email_address(&m.sender) {
                         verified_recipients.push(addr);
@@ -1019,13 +1420,19 @@ async fn exec_search_messages_tool(
                     truncate_chars(&m.snippet, 260)
                 ));
             }
+            let clipped = out.chars().count() > 1200;
+            let mut body = truncate_chars(&out, 1200);
+            if hits.len() > shown_n {
+                body.push_str(&format!(
+                    "\n[+{} more message(s) omitted — refine query or filter by sender/connector]",
+                    hits.len() - shown_n
+                ));
+            } else if clipped {
+                body.push_str("\n[output truncated — refine query or call get_thread for full text]");
+            }
             let local_sources = format_local_sources(&[], &hits);
             ToolCallOutcome {
-                observation: wrap_untrusted(
-                    "search_messages",
-                    "index",
-                    &truncate_chars(&out, 1200),
-                ),
+                observation: wrap_untrusted("search_messages", "index", &body),
                 ui_summary: summary,
                 ok: true,
                 messages: hits,
@@ -1066,13 +1473,33 @@ async fn exec_get_thread_tool(
             }
             let summary = format!("{} message(s)", messages.len());
             let mut out = String::new();
-            for m in messages.iter().take(max_messages) {
+            let mut sorted: Vec<_> = messages.iter().collect();
+            sorted.sort_by_key(|m| std::cmp::Reverse(m.sent_at));
+            let latest_body = sorted
+                .first()
+                .map(|m| m.body_text.trim())
+                .unwrap_or("");
+            for (idx, m) in sorted.iter().take(max_messages).enumerate() {
+                let (tag, body_excerpt) = if idx == 0 {
+                    ("LATEST", truncate_chars(m.body_text.trim(), 800))
+                } else {
+                    let (diffed, stripped) =
+                        strip_shared_leading_lines(latest_body, m.body_text.trim());
+                    let excerpt = if stripped && diffed.is_empty() {
+                        "(identical to latest message)".to_string()
+                    } else if stripped {
+                        format!("… {}", truncate_chars(diffed, 220))
+                    } else {
+                        truncate_chars(m.body_text.trim(), 220)
+                    };
+                    ("OLDER", excerpt)
+                };
                 out.push_str(&format!(
-                    "Date: {} | From: {} | Subject: {}\n{}\n---\n",
+                    "[{tag}] Date: {} | From: {} | Subject: {}\n{}\n---\n",
                     format_unix_local(m.sent_at),
                     m.sender,
                     m.subject,
-                    truncate_chars(&m.body_text, 420)
+                    body_excerpt
                 ));
             }
             let latest = messages.last().unwrap();
@@ -1092,12 +1519,36 @@ async fn exec_get_thread_tool(
                 mail_category: String::new(),
             };
             hydrate_thread_into_hit(&mut synth_hit, &messages, own_email);
+            let clipped = out.chars().count() > 1300;
+            let mut body = truncate_chars(&out, 1300);
+            let shown_n = sorted.len().min(max_messages);
+            if sorted.len() > shown_n {
+                body.push_str(&format!(
+                    "\n[+{} older message(s) omitted — increase max_messages to inspect]",
+                    sorted.len() - shown_n
+                ));
+            } else if clipped {
+                body.push_str("\n[thread truncated — narrow max_messages or inspect latest first]");
+            }
             let local_sources = format_local_sources(&[], std::slice::from_ref(&synth_hit));
+            let mut verified_recipients = Vec::new();
+            for m in &messages {
+                if m.connector == "email" {
+                    if let Some(addr) = extract_email_address(&m.sender) {
+                        if own_email.is_empty()
+                            || !crate::config::email_matches_own_list(&addr, own_email)
+                        {
+                            verified_recipients.push(addr);
+                        }
+                    }
+                }
+            }
             ToolCallOutcome {
-                observation: wrap_untrusted("thread", "index", &truncate_chars(&out, 1300)),
+                observation: wrap_untrusted("thread", "index", &body),
                 ui_summary: summary,
                 ok: true,
                 messages: vec![synth_hit],
+                verified_recipients,
                 local_sources,
                 ..Default::default()
             }
@@ -1179,7 +1630,8 @@ async fn exec_search_documents_tool(
             }
             let summary = format!("{} doc(s)", hits.len());
             let mut out = String::new();
-            for (i, d) in hits.iter().take(5).enumerate() {
+            let shown_n = hits.len().min(5);
+            for (i, d) in hits.iter().take(shown_n).enumerate() {
                 out.push_str(&format!(
                     "[D{}] {} ({}:{}-{})\n{}\n\n",
                     i + 1,
@@ -1190,13 +1642,19 @@ async fn exec_search_documents_tool(
                     truncate_chars(&d.snippet, 260)
                 ));
             }
+            let clipped = out.chars().count() > 1200;
+            let mut body = truncate_chars(&out, 1200);
+            if hits.len() > shown_n {
+                body.push_str(&format!(
+                    "\n[+{} more doc(s) omitted — refine query or set path_prefix]",
+                    hits.len() - shown_n
+                ));
+            } else if clipped {
+                body.push_str("\n[output truncated — call read_document on the best path]");
+            }
             let local_sources = format_local_sources(&hits, &[]);
             ToolCallOutcome {
-                observation: wrap_untrusted(
-                    "search_documents",
-                    "index",
-                    &truncate_chars(&out, 1200),
-                ),
+                observation: wrap_untrusted("search_documents", "index", &body),
                 ui_summary: summary,
                 ok: true,
                 docs: hits,
@@ -1229,7 +1687,18 @@ async fn exec_read_document_tool(
     {
         Ok(DaemonResponse::DocumentContent(doc)) => {
             let normalized = normalize_doc_body_for_llm(&doc.source_type, &doc.content);
-            let snippet = truncate_chars(&normalized, 1600);
+            let was_clipped = normalized.chars().count() > 1600;
+            let mut snippet = truncate_chars(&normalized, 1600);
+            if was_clipped {
+                // `snippet` was truncated to 1600 chars, so resume strictly after the shown lines
+                // rather than jumping to `doc.end_line + 1` (which would skip hidden lines).
+                let shown_lines = snippet.lines().count().max(1);
+                let next_line = doc.start_line.saturating_add(shown_lines);
+                snippet.push_str(&format!(
+                    "\n[truncated — call read_document(path={:?}, start_line={next_line}) to continue]",
+                    doc.path
+                ));
+            }
             let observation = wrap_untrusted("document", &doc.path, &snippet);
             let hit = DocumentHit {
                 path: doc.path.clone(),
@@ -1272,6 +1741,36 @@ async fn exec_read_document_tool(
     }
 }
 
+/// Single-pass non-overlapping rewriter for `[D#]`, `[M#]`, and `[W#]` citation markers inside
+/// a tool observation so multi-call ReAct loops never produce colliding `[D1]`/`[M1]`/`[W1]` labels.
+fn remap_citation_tags(text: &str, remap: &HashMap<String, String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && i + 3 < bytes.len() && matches!(bytes[i + 1], b'D' | b'M' | b'W') {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
+                let tag = &text[i + 1..j];
+                if let Some(new_tag) = remap.get(tag) {
+                    out.push('[');
+                    out.push_str(new_tag);
+                    out.push(']');
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub(crate) async fn exec_search_web_raw(
     api_key: &str,
     clean_query: &str,
@@ -1283,7 +1782,8 @@ pub(crate) async fn exec_search_web_raw(
             let count = res.sources.len();
             let img_cnt = res.images.len();
             let mut out = String::new();
-            for (i, w) in res.sources.iter().take(4).enumerate() {
+            let shown_n = res.sources.len().min(4);
+            for (i, w) in res.sources.iter().take(shown_n).enumerate() {
                 out.push_str(&format!(
                     "[W{}] {} ({})\n{}\n\n",
                     i + 1,
@@ -1292,13 +1792,23 @@ pub(crate) async fn exec_search_web_raw(
                     truncate_chars(&w.content, 300)
                 ));
             }
+            let clipped = out.chars().count() > 1300;
+            let mut body = truncate_chars(&out, 1300);
+            if res.sources.len() > shown_n {
+                body.push_str(&format!(
+                    "\n[+{} more web result(s) omitted — refine query]",
+                    res.sources.len() - shown_n
+                ));
+            } else if clipped {
+                body.push_str("\n[output truncated — refine query for specific section]");
+            }
             let summary = if img_cnt > 0 {
                 format!("{count} web · {img_cnt} img")
             } else {
                 format!("{count} web result(s)")
             };
             ToolCallOutcome {
-                observation: wrap_untrusted("web_sources", "tavily", &truncate_chars(&out, 1300)),
+                observation: wrap_untrusted("web_sources", "tavily", &body),
                 ui_summary: summary,
                 ok: true,
                 web_sources: res.sources,
@@ -1499,18 +2009,7 @@ pub(crate) fn detect_mail_triage_fastpath(query: &str) -> Option<(&'static str, 
 }
 
 pub(crate) fn query_wants_latest(query: &str) -> bool {
-    let lower = query.trim().to_ascii_lowercase();
-    [
-        "latest",
-        "newest",
-        "most recent",
-        "last email",
-        "last message",
-        "recent email",
-        "recent message",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue))
+    crate::intent::wants_newest(query)
 }
 
 #[allow(dead_code)]

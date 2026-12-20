@@ -78,6 +78,7 @@ fn main() -> Result<(), String> {
             archived: None,
             allow_private: true,
             limit: 8,
+            order: Default::default(),
         };
         time("search_messages_by_filter (fts)", || {
             db.search_messages_by_filter(q, &filter).map(|h| h.len())

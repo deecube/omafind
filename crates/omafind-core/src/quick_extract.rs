@@ -352,16 +352,18 @@ pub fn validate_unsubscribe_https_url(raw: &str) -> Result<String, String> {
         return Err("Unsubscribe URL contains invalid whitespace or control characters.".into());
     }
     let after_scheme = &trimmed["https://".len()..];
-    let authority = after_scheme.split('/').next().unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err("Unsubscribe URL authority is invalid or contains userinfo.".into());
     }
     let host = if authority.starts_with('[') {
-        authority
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("")
+        let Some((h, _)) = authority[1..].split_once(']') else {
+            return Err("Unsubscribe URL has unclosed IPv6 literal.".into());
+        };
+        h
     } else {
         authority.split(':').next().unwrap_or("")
     };
@@ -383,32 +385,42 @@ pub fn validate_unsubscribe_https_url(raw: &str) -> Result<String, String> {
 }
 
 /// Executes an RFC 8058 one-click `List-Unsubscribe` HTTP POST (`List-Unsubscribe=One-Click`)
-/// with strict HTTPS + DNS-resolved SSRF protection and disabled cross-host redirects.
+/// with strict HTTPS + DNS-pinned SSRF protection and disabled cross-host redirects.
 pub async fn execute_one_click_unsubscribe(raw_url: &str) -> Result<u16, String> {
     let url = validate_unsubscribe_https_url(raw_url)?;
-    let authority = url["https://".len()..].split('/').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("")
+    let authority = url["https://".len()..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let (host, port): (&str, u16) = if authority.starts_with('[') {
+        let (h, rest) = authority[1..]
+            .split_once(']')
+            .ok_or_else(|| "Unsubscribe URL has unclosed IPv6 literal.".to_string())?;
+        let p = rest
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(443);
+        (h, p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|_| "Unsubscribe URL contains invalid port.".to_string())?;
+        (h, p)
     } else {
-        authority.split(':').next().unwrap_or("")
+        (authority, 443)
     };
-    let port: u16 = authority
-        .rsplit_once(':')
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or(443);
 
     let host_owned = host.to_string();
-    let addrs = tokio::task::spawn_blocking(move || (host_owned.as_str(), port).to_socket_addrs())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("DNS resolution failed for unsubscribe host: {e}"))?;
-    let mut saw_addr = false;
-    for sa in addrs {
-        saw_addr = true;
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::task::spawn_blocking(move || (host_owned.as_str(), port).to_socket_addrs())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("DNS resolution failed for unsubscribe host: {e}"))?
+            .collect();
+    if addrs.is_empty() {
+        return Err("Unsubscribe host did not resolve to any address.".into());
+    }
+    for sa in &addrs {
         if is_disallowed_ip(sa.ip()) {
             return Err(format!(
                 "Blocked RFC 8058 unsubscribe pointing to private IP {}",
@@ -416,11 +428,12 @@ pub async fn execute_one_click_unsubscribe(raw_url: &str) -> Result<u16, String>
             ));
         }
     }
-    if !saw_addr {
-        return Err("Unsubscribe host did not resolve to any address.".into());
-    }
 
+    // Pin DNS resolution to the validated socket address (eliminates DNS-rebinding TOCTOU)
+    // and disable env proxies so HTTP_PROXY cannot bypass SSRF checks.
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve_to_addrs(host, &addrs)
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()

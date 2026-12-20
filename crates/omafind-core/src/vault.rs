@@ -324,8 +324,20 @@ impl SecretVault {
             .get_secret("storage", "local", "sqlcipher_master_key")
             .await?
         {
-            Some(existing) if is_valid_hex_key(&existing) => existing,
-            _ => {
+            Some(existing) => {
+                let trimmed = existing.trim();
+                if is_valid_hex_key(trimmed) {
+                    trimmed.to_string()
+                } else {
+                    // Fail closed: NEVER overwrite an existing non-empty master key entry
+                    // (doing so would permanently destroy decryption access to index.db).
+                    return Err(
+                        "Existing sqlcipher_master_key in Secret Service is malformed; refusing to overwrite to prevent index.db data loss."
+                            .into(),
+                    );
+                }
+            }
+            None => {
                 // Serialize first-time master-key generation across processes via `flock`
                 // so two concurrent first-run invocations never overwrite each other's key.
                 let _lock_guard = acquire_master_key_init_lock();
@@ -333,13 +345,18 @@ impl SecretVault {
                     .get_secret("storage", "local", "sqlcipher_master_key")
                     .await?
                 {
-                    if is_valid_hex_key(&existing) {
-                        let derived = derive_device_bound_key(&existing);
+                    let trimmed = existing.trim();
+                    if is_valid_hex_key(trimmed) {
+                        let derived = derive_device_bound_key(trimmed);
                         if let Self::Keyring = self {
                             let _ = KEYRING_DB_KEY_CACHE.set(derived.clone());
                         }
                         return Ok(derived);
                     }
+                    return Err(
+                        "Existing sqlcipher_master_key in Secret Service is malformed; refusing to overwrite."
+                            .into(),
+                    );
                 }
                 let hex = generate_random_hex(32);
                 self.store_secret("storage", "local", "sqlcipher_master_key", &hex)

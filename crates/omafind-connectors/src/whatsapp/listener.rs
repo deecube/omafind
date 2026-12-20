@@ -196,6 +196,8 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
         let backfill_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(Mutex::new(None));
         let backfill_task_on_conn = Arc::clone(&backfill_task);
+        let backfill_task_on_ev = Arc::clone(&backfill_task);
+        let backfill_started_ev = Arc::clone(&backfill_started);
         let sender_on_conn = wa_sender.clone();
         let sender_on_ev = wa_sender.clone();
 
@@ -250,12 +252,23 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                 let closed = Arc::clone(&session_closed_ev);
                 let conn_at = Arc::clone(&connected_at_ev);
                 let h_ev = health_ev.clone();
+                let bf_task = Arc::clone(&backfill_task_on_ev);
+                let bf_started = Arc::clone(&backfill_started_ev);
                 async move {
                     if matches!(
                         &*event,
                         whatsapp_rust::types::events::Event::LoggedOut(_)
                     ) {
                         sender_ev.set_client(None).await;
+                        if let Ok(mut g) = conn_at.lock() {
+                            *g = None;
+                        }
+                        if let Ok(mut g) = bf_task.lock() {
+                            if let Some(jh) = g.take() {
+                                jh.abort();
+                            }
+                        }
+                        bf_started.store(false, Ordering::SeqCst);
                         if let Some(ref h) = h_ev {
                             h.set_error("logged out (re-pair via omafind auth add-whatsapp)");
                         }
@@ -264,6 +277,15 @@ pub async fn run_whatsapp_listener(opts: WhatsAppListenerOptions) {
                         whatsapp_rust::types::events::Event::Disconnected(_)
                     ) {
                         sender_ev.set_client(None).await;
+                        if let Ok(mut g) = conn_at.lock() {
+                            *g = None;
+                        }
+                        if let Ok(mut g) = bf_task.lock() {
+                            if let Some(jh) = g.take() {
+                                jh.abort();
+                            }
+                        }
+                        bf_started.store(false, Ordering::SeqCst);
                         if let Some(ref h) = h_ev {
                             h.set_error("disconnected — reconnecting");
                         }

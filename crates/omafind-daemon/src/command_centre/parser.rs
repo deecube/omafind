@@ -84,6 +84,9 @@ pub enum RemoteCommand {
         run_id: String,
         instruction: String,
     },
+    ProtocolResume {
+        run_id: Option<String>,
+    },
     Unknown {
         verb: String,
         hint: String,
@@ -370,6 +373,9 @@ pub fn parse_remote_command(raw: &str) -> Option<RemoteCommand> {
                 note,
                 dry_run,
             },
+            omafind_core::protocols::ProtocolTrigger::Resume { run_id } => {
+                RemoteCommand::ProtocolResume { run_id }
+            }
         });
     }
 

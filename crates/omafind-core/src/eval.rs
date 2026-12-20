@@ -565,6 +565,7 @@ pub fn run_offline_eval_suite() -> Result<EvalReport, String> {
                 archived: None,
                 allow_private: case.allow_private,
                 limit: case.k,
+                order: Default::default(),
             };
             let hits = db.search_messages_hybrid_by_filter(
                 &case.query,

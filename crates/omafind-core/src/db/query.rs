@@ -34,20 +34,59 @@ pub fn is_common_english_stopword(tok: &str) -> bool {
     COMMON_ENGLISH_STOPWORDS.contains(&tok)
 }
 
-/// Strips quoted user-supplied payload text (e.g. `saying "xyz"`) so literal reply text the user
-/// wants written does not pollute search terms when retrieving the target email or document.
+/// Strips quoted user-supplied payload text ONLY when introduced by a reply/compose/send verb
+/// (e.g. `saying "xyz"`, `reply "sounds good"`), so literal search phrases like
+/// `find "API key" email` remain intact for FTS5 retrieval.
 fn strip_quoted_payloads(raw: &str) -> String {
+    const PAYLOAD_INTRO_WORDS: &[&str] = &[
+        "saying",
+        "say",
+        "writing",
+        "write",
+        "stating",
+        "state",
+        "text",
+        "texting",
+        "reply",
+        "replying",
+        "respond",
+        "responding",
+        "message",
+        "messaging",
+        "ask",
+        "asking",
+        "tell",
+        "telling",
+        "send",
+        "sending",
+        "with",
+        "body",
+    ];
+    let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
-    let mut in_double = false;
-    let mut in_curly = false;
-    for ch in raw.chars() {
-        match ch {
-            '"' if !in_curly => in_double = !in_double,
-            '\u{201c}' if !in_double => in_curly = true,
-            '\u{201d}' if in_curly => in_curly = false,
-            _ if !in_double && !in_curly => out.push(ch),
-            _ => {}
+    let mut i = 0;
+    while i < chars.len() {
+        let closing = match chars[i] {
+            '"' => Some('"'),
+            '\u{201c}' => Some('\u{201d}'),
+            _ => None,
+        };
+        if let Some(close_ch) = closing {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close_ch) {
+                let prev_word: String = out
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| !c.is_alphabetic())
+                    .to_ascii_lowercase();
+                if PAYLOAD_INTRO_WORDS.contains(&prev_word.as_str()) {
+                    i = i + 1 + rel_end + 1;
+                    continue;
+                }
+            }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     if out.trim().is_empty() {
         raw.to_string()
@@ -71,7 +110,7 @@ pub fn extract_search_terms(raw_query: &str) -> Vec<String> {
         }
         if !terms.contains(&lower) {
             terms.push(lower);
-            if terms.len() >= 8 {
+            if terms.len() >= 16 {
                 break;
             }
         }
@@ -133,7 +172,12 @@ pub(crate) fn build_fts_match_for_terms_exact(terms: &[String], use_or: bool) ->
     if terms.is_empty() {
         return None;
     }
-    let formatted: Vec<String> = terms
+    let slice = if use_or {
+        terms
+    } else {
+        &terms[..terms.len().min(8)]
+    };
+    let formatted: Vec<String> = slice
         .iter()
         .map(|t| format!("\"{}\"", t.replace('"', "")))
         .collect();
@@ -154,7 +198,12 @@ pub(crate) fn build_fts_match_for_terms(terms: &[String], use_or: bool) -> Optio
     if terms.is_empty() {
         return None;
     }
-    let formatted: Vec<String> = terms
+    let slice = if use_or {
+        terms
+    } else {
+        &terms[..terms.len().min(8)]
+    };
+    let formatted: Vec<String> = slice
         .iter()
         .map(|t| {
             let escaped = t.replace('"', "");

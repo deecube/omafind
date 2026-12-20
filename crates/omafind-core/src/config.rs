@@ -45,6 +45,30 @@ pub struct OllamaConfig {
     /// Defaults to `false` for fast, low-latency CPU synthesis; structured JSON and tool steps
     /// always suppress thinking automatically.
     pub thinking: bool,
+    /// Wall-clock budget (seconds) for long local schema-constrained drafting calls such as
+    /// protocol `llm_draft` steps. CPU-only machines need minutes for a ~3k-token prompt plus a
+    /// full email body, so this defaults to 240s. Clamped to 30..=900.
+    pub draft_timeout_secs: u64,
+    /// Ollama `keep_alive` duration for interactive chat models (e.g. `"5m"`, `"10m"`).
+    /// Shorter values free multi-GB RAM sooner once idle on laptops.
+    pub keep_alive: String,
+    /// Ollama `keep_alive` duration for the embedding model (e.g. `"5m"`).
+    pub embed_keep_alive: String,
+    /// Optional `options.num_thread` cap passed to Ollama `/api/embed` requests so background
+    /// embeddings never saturate every CPU core on laptops.
+    pub embed_threads: Option<u32>,
+    /// Items embedded per background pass per queue (messages, doc chunks, artifacts).
+    pub bg_embed_batch_size: usize,
+    /// Delay (seconds) between background embedding passes when backlog exists.
+    pub bg_embed_interval_secs: u64,
+    /// Minimum interactive idle period (seconds) before background embedding runs.
+    pub bg_embed_idle_secs: u64,
+    /// Defer background embedding whenever 1-minute load average exceeds `ratio * cpu_count`.
+    pub bg_embed_max_load_ratio: f64,
+    /// If `true`, pause background embedding entirely while discharging on battery.
+    /// Even when `false`, discharging slows background embedding (2x interval, half batch)
+    /// and pauses below 25% battery.
+    pub bg_embed_pause_on_battery: bool,
 }
 
 impl Default for OllamaConfig {
@@ -57,11 +81,59 @@ impl Default for OllamaConfig {
             embed_model: "nomic-embed-text".to_string(),
             fail_closed_on_private: true,
             thinking: false,
+            draft_timeout_secs: 240,
+            keep_alive: "5m".to_string(),
+            embed_keep_alive: "5m".to_string(),
+            embed_threads: None,
+            bg_embed_batch_size: 2,
+            bg_embed_interval_secs: 45,
+            bg_embed_idle_secs: 45,
+            bg_embed_max_load_ratio: 0.75,
+            bg_embed_pause_on_battery: false,
         }
     }
 }
 
 impl OllamaConfig {
+    /// Effective draft timeout, clamped to a sane range.
+    pub fn draft_timeout(&self) -> u64 {
+        self.draft_timeout_secs.clamp(30, 900)
+    }
+
+    pub fn effective_keep_alive(&self) -> &str {
+        let s = self.keep_alive.trim();
+        if s.is_empty() { "5m" } else { s }
+    }
+
+    pub fn effective_embed_keep_alive(&self) -> &str {
+        let s = self.embed_keep_alive.trim();
+        if s.is_empty() { "5m" } else { s }
+    }
+
+    pub fn effective_embed_threads(&self) -> Option<u32> {
+        self.embed_threads.filter(|&n| n > 0).map(|n| n.clamp(1, 64))
+    }
+
+    pub fn bg_batch_size(&self) -> usize {
+        self.bg_embed_batch_size.clamp(1, 16)
+    }
+
+    pub fn bg_interval_secs(&self) -> u64 {
+        self.bg_embed_interval_secs.clamp(10, 600)
+    }
+
+    pub fn bg_idle_secs(&self) -> u64 {
+        self.bg_embed_idle_secs.clamp(10, 600)
+    }
+
+    pub fn bg_max_load_ratio(&self) -> f64 {
+        if self.bg_embed_max_load_ratio.is_finite() {
+            self.bg_embed_max_load_ratio.clamp(0.1, 4.0)
+        } else {
+            0.75
+        }
+    }
+
     /// Selects `deep_chat_model` for deep/multi-source synthesis when configured and installed,
     /// otherwise falls back cleanly to `chat_model`.
     pub fn synth_model_for(&self, use_deep: bool, available_models: &[String]) -> &str {
@@ -85,13 +157,16 @@ impl OllamaConfig {
         self.chat_model.as_str()
     }
 
-    /// Returns `true` for compact local models (`<= 3B` parameters) that benefit from tighter
-    /// global prompt budgets on CPU-bound laptops.
+    /// Returns `true` for compact local models (`<= 3B` effective parameters) that benefit from
+    /// tighter global prompt budgets on CPU-bound laptops.
     pub fn is_small_model(model: &str) -> bool {
         let low = model.trim().to_ascii_lowercase();
-        [":0.5b", ":1b", ":1.5b", ":1.7b", ":2b", ":2.7b", ":3b", "-2b", "-3b", "tiny", "mini"]
-            .iter()
-            .any(|tag| low.contains(tag))
+        [
+            ":0.5b", ":1b", ":1.5b", ":1.7b", ":2b", ":2.7b", ":3b", "-2b", "-3b", ":e2b", "-e2b",
+            "tiny", "mini",
+        ]
+        .iter()
+        .any(|tag| low.contains(tag))
     }
 }
 
@@ -199,6 +274,18 @@ pub struct EmailConnectorConfig {
     pub sync_interval_secs: u64,
     pub sensitivity: Sensitivity,
     pub allow_send: bool,
+    /// Human name for the `From:` header and the deterministic sign-off on generated drafts
+    /// (e.g. `"Alex Rivera"`). Empty = bare address, and no automatic sign-off.
+    pub display_name: String,
+    /// Optional full sign-off block appended to every generated draft body (overrides the
+    /// default `"Best regards,\n<display_name>"`). Use `\n` for line breaks.
+    pub signature: String,
+    /// Mirror pending omafind email drafts into this account's IMAP Drafts folder so they show
+    /// up in native mail apps (replaced on revision, removed when sent/discarded/expired).
+    pub mirror_drafts: bool,
+    /// File a copy of SMTP-sent mail into the IMAP Sent folder: `"auto"` (default; skipped for
+    /// Gmail, whose SMTP already saves to Sent), `"always"`, or `"never"`.
+    pub mirror_sent: String,
 }
 
 impl Default for EmailConnectorConfig {
@@ -220,11 +307,40 @@ impl Default for EmailConnectorConfig {
             sync_interval_secs: 120,
             sensitivity: Sensitivity::PrivateLocal,
             allow_send: true,
+            display_name: String::new(),
+            signature: String::new(),
+            mirror_drafts: true,
+            mirror_sent: "auto".into(),
         }
     }
 }
 
 impl EmailConnectorConfig {
+    /// True when the provider's SMTP submission already files a copy in Sent (Gmail).
+    pub fn provider_auto_saves_sent(&self) -> bool {
+        let h = format!("{} {}", self.smtp_host, self.imap_host).to_ascii_lowercase();
+        h.contains("gmail.com") || h.contains("googlemail.com")
+    }
+
+    /// Whether omafind should APPEND a copy of sent mail into the IMAP Sent folder.
+    pub fn should_mirror_sent(&self) -> bool {
+        match self.mirror_sent.trim().to_ascii_lowercase().as_str() {
+            "always" | "true" | "yes" => true,
+            "never" | "false" | "no" | "off" => false,
+            _ => !self.provider_auto_saves_sent(),
+        }
+    }
+
+    /// Deterministic sign-off appended to generated drafts (`None` when no identity configured).
+    pub fn signoff_block(&self) -> Option<String> {
+        let sig = self.signature.trim();
+        if !sig.is_empty() {
+            return Some(sig.replace("\\n", "\n"));
+        }
+        let name = self.display_name.trim();
+        (!name.is_empty()).then(|| format!("Best regards,\n{name}"))
+    }
+
     pub fn imap_username(&self) -> &str {
         if self.username.trim().is_empty() {
             self.email_address.trim()

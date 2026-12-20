@@ -81,7 +81,9 @@ async fn resolve_archive_folder(
     )
     .await
     {
-        if let Ok(boxes) = stream.try_collect::<Vec<_>>().await {
+        if let Ok(Ok(boxes)) =
+            tokio::time::timeout(Duration::from_secs(15), stream.try_collect::<Vec<_>>()).await
+        {
             if let Some(mb) = boxes.iter().find(|b| is_archive_folder(b.name())) {
                 return Ok(mb.name().to_string());
             }
@@ -120,7 +122,7 @@ pub async fn archive_email_imap(
         source_folder.trim()
     };
     if is_archive_folder(src) {
-        let _ = session.logout().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
         return Ok(archive_folder);
     }
 
@@ -171,22 +173,22 @@ pub async fn archive_email_imap(
         .await
         .map_err(|_| "IMAP UID STORE \\Deleted timed out".to_string())?
         .map_err(|e| format!("IMAP UID STORE \\Deleted failed: {e}"))?;
-        let _ = store_stream.try_collect::<Vec<_>>().await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), store_stream.try_collect::<Vec<_>>()).await;
 
         if has_uidplus {
             if let Ok(Ok(exp)) =
                 tokio::time::timeout(Duration::from_secs(15), session.uid_expunge(&uid_set)).await
             {
-                let _ = exp.try_collect::<Vec<_>>().await;
+                let _ = tokio::time::timeout(Duration::from_secs(15), exp.try_collect::<Vec<_>>()).await;
             }
         } else if let Ok(Ok(exp)) =
             tokio::time::timeout(Duration::from_secs(15), session.expunge()).await
         {
-            let _ = exp.try_collect::<Vec<_>>().await;
+            let _ = tokio::time::timeout(Duration::from_secs(15), exp.try_collect::<Vec<_>>()).await;
         }
     }
 
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
     Ok(archive_folder)
 }
 
@@ -239,8 +241,8 @@ pub async fn set_email_seen_imap(
     .await
     .map_err(|_| "IMAP UID STORE \\Seen timed out".to_string())?
     .map_err(|e| format!("IMAP UID STORE \\Seen failed: {e}"))?;
-    let _ = stream.try_collect::<Vec<_>>().await;
-    let _ = session.logout().await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), stream.try_collect::<Vec<_>>()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
     Ok(())
 }
 

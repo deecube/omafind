@@ -7,6 +7,7 @@ pub mod command_centre;
 mod embedder;
 pub mod indexer;
 mod ipc;
+mod mail_mirror;
 pub mod search;
 pub mod state;
 mod watcher;
@@ -62,15 +63,16 @@ pub async fn run_daemon(
     }
     let _daemon_lock_guard = lock_file;
 
-    let (mut db, db_reader) = IndexDb::open_pair(&db_file)?;
+    const WAL_READER_POOL_SIZE: usize = 3;
+    let (mut db, db_readers) = IndexDb::open_writer_and_readers(&db_file, WAL_READER_POOL_SIZE)?;
     if let Err(e) = db.ensure_contact_identities_populated() {
         eprintln!("[omafind-d] contact graph init warning: {e}");
     }
 
-    let state = Arc::new(DaemonState::new_with_reader(
+    let state = Arc::new(DaemonState::new_with_readers(
         config,
         db,
-        db_reader,
+        db_readers,
         db_file,
         SecretVault::Keyring,
     )?);
@@ -86,9 +88,12 @@ pub async fn run_daemon(
         .map_err(|e| format!("Failed binding {}: {e}", sock_file.display()))?;
     let _ = fs::set_permissions(&sock_file, fs::Permissions::from_mode(0o600));
 
-    // Reconcile any stale `running` remote `agy` sessions left behind by an unclean exit.
+    // Reconcile any stale `running` remote `agy` sessions, interrupted protocol runs, and stuck
+    // `sending` drafts left behind by an unclean daemon exit.
     if let Ok(db) = state.db.lock() {
         let _ = db.reconcile_stale_running_agy_sessions();
+        let _ = db.recover_stale_running_protocols();
+        let _ = db.recover_stale_sending_drafts();
     }
 
     // Pre-warm `IndexStats`, recent chat threads, landing `MailDigest(14, 3)`, and `OllamaHealth`
@@ -171,6 +176,9 @@ pub async fn run_daemon(
         email_listeners.push((email_tx, handle));
     }
 
+    // Mirror omafind email drafts / sent mail into IMAP Drafts & Sent for native mail apps.
+    mail_mirror::spawn_mail_mirror(Arc::clone(&state));
+
     let repair_state = Arc::clone(&state);
     tokio::spawn(async move {
         let enabled: Vec<omafind_core::config::EmailConnectorConfig> = repair_state
@@ -219,11 +227,21 @@ pub async fn run_daemon(
     let emb_handle = embedder::spawn_background_embedder(Arc::clone(&state), emb_rx);
 
     // Asynchronously pre-warm the zero-PII fast `agy` planner session in the background
-    // so the user's first planned query pays 0ms cold-start latency.
+    // so the user's first planned query pays 0ms cold-start latency. Reload any persisted
+    // account-model override from SQLCipher first so we warm the actual available model.
     {
         let warm_state = Arc::clone(&state);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
+            let st_ov = Arc::clone(&warm_state);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = st_ov.db_reader.lock() {
+                    st_ov
+                        .agy_planner
+                        .load_persisted_overrides(&db, &st_ov.config.planner);
+                }
+            })
+            .await;
             warm_state
                 .agy_planner
                 .prewarm_if_enabled(&warm_state.config.planner)
@@ -261,7 +279,8 @@ pub async fn run_daemon(
     });
 
     let (watch_tx, watch_rx) = oneshot::channel::<()>();
-    let (fs_watcher, watch_handle) = watcher::start_fs_watcher(Arc::clone(&state), watch_rx);
+    let (fs_watcher, watch_cancel, watch_handle) =
+        watcher::start_fs_watcher(Arc::clone(&state), watch_rx);
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
@@ -292,8 +311,9 @@ pub async fn run_daemon(
         }
     }
 
+    // Signal EVERY worker & subsystem simultaneously so shutdown finishes well inside
+    // systemd's `TimeoutStopSec` (never sequentially summing per-task timeouts).
     state.command_centre.gate.kill_all_jobs();
-    let _ = tokio::time::timeout(Duration::from_secs(5), state.agy_planner.shutdown()).await;
     let mut email_handles = Vec::with_capacity(email_listeners.len());
     for (tx, handle) in email_listeners {
         let _ = tx.send(());
@@ -302,19 +322,40 @@ pub async fn run_daemon(
     let _ = emb_tx.send(());
     let _ = wa_tx.send(());
     let _ = watch_tx.send(());
-    drop(fs_watcher);
-
-    for h in email_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+    watch_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Actively clear the shared watcher handle (dropping our Arc alone is a no-op while
+    // `watcher_worker` still holds a clone); use `try_lock` so an in-progress dir walk never
+    // blocks shutdown.
+    if let Ok(mut guard) = fs_watcher.try_lock() {
+        *guard = None;
     }
+
+    let shutdown_budget = Duration::from_millis(1400);
+    let agy_shutdown = tokio::time::timeout(shutdown_budget, state.agy_planner.shutdown());
+    let mut join_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    join_handles.extend(email_handles);
     if let Some(h) = emb_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        join_handles.push(h);
     }
     if let Some(h) = wa_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        join_handles.push(h);
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), init_handle).await;
+    join_handles.push(watch_handle);
+    join_handles.push(init_handle);
+
+    let wait_all = async {
+        for h in &mut join_handles {
+            let _ = h.await;
+        }
+    };
+    let _ = tokio::join!(
+        agy_shutdown,
+        tokio::time::timeout(shutdown_budget, wait_all)
+    );
+    // Abort any stragglers that did not exit inside the shutdown budget.
+    for h in &join_handles {
+        h.abort();
+    }
 
     let _ = fs::remove_file(&sock_file);
     Ok(())

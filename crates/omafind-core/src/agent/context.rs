@@ -109,7 +109,21 @@ pub fn compact_messages_to_budget(messages: &mut Vec<Value>, budget: ContextBudg
                 continue;
             }
             let old_len = msg_content_len(msg);
-            let compacted = format!("{COMPACTED_TOOL_PREFIX}{}", truncate_chars(raw, 220));
+            let header = raw
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| truncate_chars(l.trim(), 96))
+                .unwrap_or_default();
+            let preview = if raw.starts_with('<') {
+                // Skip repeated wrapper header line so preview carries actual match data + recovery cue.
+                let body: String = raw.lines().skip(1).collect::<Vec<_>>().join("\n");
+                format!("{header}\n{}", truncate_chars(body.trim(), 160))
+            } else {
+                truncate_chars(raw, 200)
+            };
+            let compacted = format!(
+                "{COMPACTED_TOOL_PREFIX}{preview}\n[omitted — re-call tool with narrower query if needed]"
+            );
             msg["content"] = json!(compacted);
             let new_len = msg_content_len(msg);
             total = total.saturating_add(new_len).saturating_sub(old_len);
@@ -138,14 +152,25 @@ pub fn compact_messages_to_budget(messages: &mut Vec<Value>, budget: ContextBudg
         }
     }
 
-    // Pass 3: Clamp individual oversized tool contents if a single huge response blew the budget.
+    // Pass 3: Clamp individual oversized tool contents if a single huge response blew the budget,
+    // preserving closing `</untrusted_context>` fences and stopping as soon as we fit the budget.
     if total > budget.max_total_chars {
         for msg in messages.iter_mut().skip(1) {
+            if total <= budget.max_total_chars {
+                break;
+            }
             if msg.get("role").and_then(Value::as_str) == Some("tool") {
                 let raw = msg.get("content").and_then(Value::as_str).unwrap_or("");
                 if raw.chars().count() > budget.max_observation_chars {
                     let old_len = msg_content_len(msg);
-                    let trimmed = truncate_chars(raw, budget.max_observation_chars);
+                    let mut trimmed = truncate_chars(raw, budget.max_observation_chars);
+                    let open_cnt = trimmed.matches("<untrusted_context").count();
+                    let close_cnt = trimmed.matches("</untrusted_context>").count();
+                    if open_cnt > close_cnt {
+                        for _ in 0..(open_cnt - close_cnt) {
+                            trimmed.push_str("\n</untrusted_context>");
+                        }
+                    }
                     msg["content"] = json!(trimmed);
                     let new_len = msg_content_len(msg);
                     total = total.saturating_add(new_len).saturating_sub(old_len);

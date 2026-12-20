@@ -206,6 +206,18 @@ impl IndexDb {
         draft_id: &str,
         challenge: Option<&str>,
     ) -> Result<DraftRecord, String> {
+        self.claim_draft_for_send_checked(draft_id, challenge, None)
+    }
+
+    /// Atomically verifies `status`, `expires_at`, optional `challenge` nonce, AND optional
+    /// `expected_digest` inside a single `BEGIN IMMEDIATE` transaction (eliminating TOCTOU races
+    /// between `/ok` digest verification and dispatch).
+    pub fn claim_draft_for_send_checked(
+        &mut self,
+        draft_id: &str,
+        challenge: Option<&str>,
+        expected_digest: Option<&str>,
+    ) -> Result<DraftRecord, String> {
         self.expire_stale_drafts()?;
         let tx = self
             .conn
@@ -243,6 +255,14 @@ impl IndexDb {
                 return Err("Invalid approval challenge token.".to_string());
             }
         }
+        if let Some(exp_digest) = expected_digest {
+            let actual = draft_content_digest(&draft);
+            if actual != exp_digest {
+                return Err(format!(
+                    "Draft '{draft_id}' was modified after the approval challenge was issued."
+                ));
+            }
+        }
 
         let changed = tx
             .execute(
@@ -256,6 +276,17 @@ impl IndexDb {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(draft)
+    }
+
+    /// Recovers any stale `sending` drafts left behind by an unclean daemon crash so they can be
+    /// safely reviewed or discarded instead of staying permanently stuck in `sending`.
+    pub fn recover_stale_sending_drafts(&self) -> Result<usize, String> {
+        self.conn
+            .execute(
+                "UPDATE drafts SET status = 'pending', approval_nonce_hash = NULL WHERE status = 'sending'",
+                [],
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn revert_draft_claim(&self, draft_id: &str) -> Result<(), String> {
@@ -287,6 +318,22 @@ impl IndexDb {
             )
             .map_err(|e| e.to_string())
     }
+}
+
+/// Computes a deterministic SHA-256 digest of a draft's sendable content (`connector`, `to`,
+/// `cc`, `subject`, `body`, `attachments`, `reply_to_message_id`) so remote `/ok` confirmations
+/// cannot dispatch a draft that was modified after the challenge was minted.
+pub fn draft_content_digest(draft: &DraftRecord) -> String {
+    let payload = serde_json::json!({
+        "connector": draft.connector,
+        "to": draft.to,
+        "cc": draft.cc,
+        "subject": draft.subject,
+        "body": draft.body,
+        "attachments": draft.attachments,
+        "reply_to_message_id": draft.reply_to_message_id,
+    });
+    sha256_hex(&payload.to_string())
 }
 
 fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<DraftRecord> {
