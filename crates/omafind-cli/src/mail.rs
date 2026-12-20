@@ -101,7 +101,7 @@ pub enum MailSubcommand {
     },
     /// Teach omafind that a sender or domain is high-signal VIP (boosts search & Await Reply)
     Boost {
-        /// Sender email address or domain (e.g. kiranpapv3@medybizpharma.com)
+        /// Sender email address or domain (e.g. billing@acme.example or acme.example)
         target: String,
         #[arg(long)]
         json: bool,
@@ -124,7 +124,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
         MailSubcommand::Stats { json } => {
             let stats = match send_ipc_request(&DaemonRequest::MailStats).await {
                 Ok(DaemonResponse::MailStats(s)) => s,
-                _ => IndexDb::open(&db_path())?.mail_triage_stats()?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.mail_triage_stats()?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -156,7 +161,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
                 .await
             {
                 Ok(DaemonResponse::MailSenders { senders }) => senders,
-                _ => IndexDb::open(&db_path())?.mail_sender_rollup(promo_only, limit)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.mail_sender_rollup(promo_only, limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -198,7 +208,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MessageResults { hits }) => hits,
-                _ => IndexDb::open(&db_path())?.mail_receipts(days, limit)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.mail_receipts(days, limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -233,11 +248,11 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailAwaitReply { items }) => items,
-                _ => IndexDb::open(&db_path())?.mail_awaiting_reply(
-                    &cfg.connectors.own_emails_csv(),
-                    days,
-                    limit,
-                )?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .mail_awaiting_reply(&cfg.connectors.own_emails_csv(), days, limit)?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -288,7 +303,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             let stats = match send_ipc_request(&DaemonRequest::MailTriage { force_all: force }).await
             {
                 Ok(DaemonResponse::MailStats(s)) => s,
-                _ => IndexDb::open(&db_path())?.triage_all_emails(force)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.triage_all_emails(force)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -317,11 +337,11 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailDigest(d)) => d,
-                _ => IndexDb::open(&db_path())?.mail_digest(
-                    &cfg.connectors.own_emails_csv(),
-                    days,
-                    limit,
-                )?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .mail_digest(&cfg.connectors.own_emails_csv(), days, limit)?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -469,18 +489,27 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailPruned(r)) => r,
-                _ => IndexDb::open(&db_path())?.prune_promo_emails(
-                    sender.as_deref(),
-                    older_than_days,
-                    include_automated,
-                    dry_run,
-                )?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .prune_promo_emails(
+                        sender.as_deref(),
+                        older_than_days,
+                        include_automated,
+                        dry_run,
+                    )?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             let compaction = if !dry_run && vacuum && res.deleted > 0 {
                 let c = match send_ipc_request(&DaemonRequest::CompactDb { full_vacuum: true }).await
                 {
                     Ok(DaemonResponse::DbCompacted(s)) => s,
-                    _ => IndexDb::open(&db_path())?.compact_database(Some(&db_path()), true)?,
+                    Ok(DaemonResponse::Error { message }) => return Err(message),
+                    Err(e) if e.starts_with("Daemon offline") => {
+                        IndexDb::open(&db_path())?.compact_database(Some(&db_path()), true)?
+                    }
+                    Err(e) => return Err(e),
+                    Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
                 };
                 Some(c)
             } else {
@@ -525,7 +554,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
         MailSubcommand::Compact { full_vacuum, json } => {
             let stats = match send_ipc_request(&DaemonRequest::CompactDb { full_vacuum }).await {
                 Ok(DaemonResponse::DbCompacted(s)) => s,
-                _ => IndexDb::open(&db_path())?.compact_database(Some(&db_path()), full_vacuum)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.compact_database(Some(&db_path()), full_vacuum)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -558,13 +592,11 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailAffinity(r)) => r,
-                _ => IndexDb::open(&db_path())?.record_mail_feedback(
-                    &target,
-                    false,
-                    10.0,
-                    Some("promo"),
-                    "cli_mute",
-                )?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .record_mail_feedback(&target, false, 10.0, Some("promo"), "cli_mute")?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -592,13 +624,11 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailAffinity(r)) => r,
-                _ => IndexDb::open(&db_path())?.record_mail_feedback(
-                    &target,
-                    true,
-                    10.0,
-                    Some("personal"),
-                    "cli_boost",
-                )?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .record_mail_feedback(&target, true, 10.0, Some("personal"), "cli_boost")?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -618,7 +648,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
         MailSubcommand::Prefs { limit, json } => {
             let items = match send_ipc_request(&DaemonRequest::MailAffinities { limit }).await {
                 Ok(DaemonResponse::MailAffinities { items }) => items,
-                _ => IndexDb::open(&db_path())?.list_mail_affinities(limit)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.list_mail_affinities(limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if json {
                 println!(
@@ -658,7 +693,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
             .await
             {
                 Ok(DaemonResponse::MailFeedbackCleared { removed }) => removed,
-                _ => IndexDb::open(&db_path())?.clear_mail_feedback(&target)?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.clear_mail_feedback(&target)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             if removed {
                 println!("[omafind] Forgot learned affinity override for {target}.");
@@ -702,7 +742,12 @@ pub async fn cmd_mail(sub: MailSubcommand) -> Result<(), String> {
         MailSubcommand::Undo => {
             let res = match send_ipc_request(&DaemonRequest::MailUndoFeedback).await {
                 Ok(DaemonResponse::MailUndone(r)) => r,
-                _ => IndexDb::open(&db_path())?.undo_last_mail_feedback()?,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.undo_last_mail_feedback()?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
             };
             println!("[omafind] {}", res.summary);
             Ok(())

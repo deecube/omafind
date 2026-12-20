@@ -8,9 +8,10 @@ use omafind_core::agent::{ConversationMemory, PlanSnapshot};
 pub use omafind_core::agent::{PersistedChatThread, PersistedChatTurn, ToolStep};
 use omafind_core::ai::WebSource;
 use omafind_core::db::{
-    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MessageHit, MessageRecord,
-    RemoteAuditRecord,
+    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MemoryFactRecord,
+    MessageHit, MessageRecord, RemoteAuditRecord,
 };
+use omafind_core::desktop_aci::{DesktopStateSnapshot, DesktopWindow};
 use omafind_core::ipc::PendingApprovalEntry;
 use omafind_core::ollama::OllamaHealth;
 use omafind_core::protocols::{ProtocolRunRecord, ProtocolSpec};
@@ -92,6 +93,8 @@ pub enum UiMode {
     Audit,
     Contacts,
     Protocols,
+    Memory,
+    Desktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,6 +747,8 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/audit", "Monitor WhatsApp Command Centre triggers, traces & responses"),
     ("/protocols", "Browse, edit ($EDITOR), or create TOML protocol recipes"),
     ("/p", "Run or edit a protocol (/p <name>, /p edit <name>, /p new <name>)"),
+    ("/memory", "Browse, search & consolidate encrypted episodic memory facts"),
+    ("/desktop", "Inspect Hyprland workspaces & windows and jump directly"),
     ("/history", "Browse, search, resume, or delete previous chats (/history [q])"),
     ("/screen", "Capture screen behind omafind (/screen [region|clear|question])"),
     ("/search", "Browse docs, mail, WhatsApp & drafts"),
@@ -847,6 +852,21 @@ pub struct AppState {
     pub protocols_selected: usize,
     pub protocols_preview_scroll: u16,
     pub protocols_preview_max_scroll: u16,
+
+    // Encrypted episodic memory browser (`UiMode::Memory`)
+    pub memory_facts: Vec<MemoryFactRecord>,
+    pub memory_loaded: bool,
+    pub memory_selected: usize,
+    pub memory_preview_scroll: u16,
+    pub memory_preview_max_scroll: u16,
+
+    // Live Hyprland desktop ACI inspector (`UiMode::Desktop`)
+    pub desktop_snapshot: Option<DesktopStateSnapshot>,
+    pub desktop_error: Option<String>,
+    pub desktop_loaded: bool,
+    pub desktop_selected: usize,
+    pub desktop_preview_scroll: u16,
+    pub desktop_preview_max_scroll: u16,
 
     // Live Recall Peek Strip + expandable split drawer (Tab to expand, Esc to fold)
     pub recall_expanded: bool,
@@ -1016,6 +1036,17 @@ impl AppState {
             protocols_selected: 0,
             protocols_preview_scroll: 0,
             protocols_preview_max_scroll: 0,
+            memory_facts: Vec::new(),
+            memory_loaded: false,
+            memory_selected: 0,
+            memory_preview_scroll: 0,
+            memory_preview_max_scroll: 0,
+            desktop_snapshot: None,
+            desktop_error: None,
+            desktop_loaded: false,
+            desktop_selected: 0,
+            desktop_preview_scroll: 0,
+            desktop_preview_max_scroll: 0,
             recall_expanded: false,
             scope: opts.initial_scope,
             mail_filter: MailFilterTab::All,
@@ -1303,6 +1334,8 @@ impl AppState {
         self.cancel_ai();
         self.cancel_screen();
         self.confirm_delete_chat_id = None;
+        self.source_focus = None;
+        self.mail_triage_bar_open = false;
         self.chat_id = thread.id.clone();
         self.turns = thread
             .turns
@@ -1696,6 +1729,139 @@ impl AppState {
             .protocols_preview_scroll
             .saturating_add(lines)
             .min(self.protocols_preview_max_scroll);
+    }
+
+    pub fn filtered_memory_facts(&self) -> Vec<&MemoryFactRecord> {
+        let q = self.query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        self.memory_facts
+            .iter()
+            .filter(|f| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let ent = f.entity.to_ascii_lowercase();
+                let key = f.fact_key.to_ascii_lowercase();
+                let val = f.fact_value.to_ascii_lowercase();
+                let src = f.source_ref.to_ascii_lowercase();
+                tokens
+                    .iter()
+                    .all(|tok| ent.contains(tok) || key.contains(tok) || val.contains(tok) || src.contains(tok))
+            })
+            .collect()
+    }
+
+    pub fn selected_memory_fact(&self) -> Option<&MemoryFactRecord> {
+        let filtered = self.filtered_memory_facts();
+        if filtered.is_empty() {
+            None
+        } else {
+            filtered
+                .get(self.memory_selected.min(filtered.len() - 1))
+                .copied()
+        }
+    }
+
+    pub fn move_memory_selection(&mut self, delta: isize) {
+        let len = self.filtered_memory_facts().len();
+        if len == 0 {
+            self.memory_selected = 0;
+            return;
+        }
+        let next = (self.memory_selected as isize + delta).rem_euclid(len as isize) as usize;
+        if next != self.memory_selected {
+            self.memory_selected = next;
+            self.memory_preview_scroll = 0;
+        }
+    }
+
+    pub fn scroll_memory_preview_up(&mut self, lines: u16) {
+        let cur = self.memory_preview_scroll.min(self.memory_preview_max_scroll);
+        self.memory_preview_scroll = cur.saturating_sub(lines);
+    }
+
+    pub fn scroll_memory_preview_down(&mut self, lines: u16) {
+        self.memory_preview_scroll = self
+            .memory_preview_scroll
+            .saturating_add(lines)
+            .min(self.memory_preview_max_scroll);
+    }
+
+    pub fn format_selected_memory_text(&self) -> Option<String> {
+        let f = self.selected_memory_fact()?;
+        Some(format!(
+            "{}: {} = {}\nSource: {} ({})",
+            f.entity, f.fact_key, f.fact_value, f.source_ref, f.sensitivity
+        ))
+    }
+
+    pub fn filtered_desktop_windows(&self) -> Vec<&DesktopWindow> {
+        let Some(ref snap) = self.desktop_snapshot else {
+            return Vec::new();
+        };
+        let q = self.query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        snap.windows
+            .iter()
+            .filter(|w| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let cls = w.class.to_ascii_lowercase();
+                let title = w.title.to_ascii_lowercase();
+                let ws = w.workspace_name.to_ascii_lowercase();
+                let addr = w.address.to_ascii_lowercase();
+                tokens
+                    .iter()
+                    .all(|tok| cls.contains(tok) || title.contains(tok) || ws.contains(tok) || addr.contains(tok))
+            })
+            .collect()
+    }
+
+    pub fn selected_desktop_window(&self) -> Option<&DesktopWindow> {
+        let filtered = self.filtered_desktop_windows();
+        if filtered.is_empty() {
+            None
+        } else {
+            filtered
+                .get(self.desktop_selected.min(filtered.len() - 1))
+                .copied()
+        }
+    }
+
+    pub fn move_desktop_selection(&mut self, delta: isize) {
+        let len = self.filtered_desktop_windows().len();
+        if len == 0 {
+            self.desktop_selected = 0;
+            return;
+        }
+        let next = (self.desktop_selected as isize + delta).rem_euclid(len as isize) as usize;
+        if next != self.desktop_selected {
+            self.desktop_selected = next;
+            self.desktop_preview_scroll = 0;
+        }
+    }
+
+    pub fn scroll_desktop_preview_up(&mut self, lines: u16) {
+        let cur = self
+            .desktop_preview_scroll
+            .min(self.desktop_preview_max_scroll);
+        self.desktop_preview_scroll = cur.saturating_sub(lines);
+    }
+
+    pub fn scroll_desktop_preview_down(&mut self, lines: u16) {
+        self.desktop_preview_scroll = self
+            .desktop_preview_scroll
+            .saturating_add(lines)
+            .min(self.desktop_preview_max_scroll);
+    }
+
+    pub fn format_selected_desktop_text(&self) -> Option<String> {
+        let w = self.selected_desktop_window()?;
+        Some(format!(
+            "{} {} — {} (ws {} · {})",
+            w.ref_id, w.class, w.title, w.workspace_name, w.address
+        ))
     }
 
     pub fn cancel_audit_watch(&mut self) {
@@ -2095,6 +2261,12 @@ impl AppState {
             if self.mode == UiMode::Protocols {
                 return self.format_selected_protocol_text().map(|s| (s, "protocol TOML"));
             }
+            if self.mode == UiMode::Memory {
+                return self.format_selected_memory_text().map(|s| (s, "memory fact"));
+            }
+            if self.mode == UiMode::Desktop {
+                return self.format_selected_desktop_text().map(|s| (s, "window info"));
+            }
             let transcript = self.format_active_transcript_text();
             if !transcript.is_empty() {
                 return Some((transcript, "conversation"));
@@ -2141,6 +2313,12 @@ impl AppState {
             UiMode::Protocols => self
                 .format_selected_protocol_text()
                 .map(|s| (s, "protocol TOML")),
+            UiMode::Memory => self
+                .format_selected_memory_text()
+                .map(|s| (s, "memory fact")),
+            UiMode::Desktop => self
+                .format_selected_desktop_text()
+                .map(|s| (s, "window info")),
             UiMode::Chat => {
                 if self.is_live_recall_open() {
                     if let Some(text) = self.format_preview_or_selected_item_text() {

@@ -1447,9 +1447,41 @@ fn layout_invariant_sweep_holds_across_viewports_modes_scopes_and_themes() {
         UiMode::Audit,
         UiMode::Contacts,
         UiMode::Protocols,
+        UiMode::Memory,
+        UiMode::Desktop,
     ];
 
     let mut app = AppState::new(TuiLaunchOptions::default());
+    app.memory_loaded = true;
+    app.memory_facts = vec![omafind_core::db::MemoryFactRecord {
+        id: "mf_1".into(),
+        entity: "CloudOne Hosting".into(),
+        fact_key: "renewal_date".into(),
+        fact_value: "2026-12-15".into(),
+        source_ref: "doc:vendor_contacts.json".into(),
+        source_date: 1_796_900_000,
+        sensitivity: "workspace".into(),
+        updated_at: 1_796_900_000,
+        score: 1.0,
+    }];
+    app.desktop_loaded = true;
+    app.desktop_snapshot = Some(omafind_core::desktop_aci::DesktopStateSnapshot {
+        active_workspace_id: 1,
+        active_workspace_name: "1".into(),
+        active_window_address: Some("0x1234".into()),
+        windows: vec![omafind_core::desktop_aci::DesktopWindow {
+            ref_id: "W1".into(),
+            address: "0x1234".into(),
+            workspace_id: 1,
+            workspace_name: "1".into(),
+            class: "foot".into(),
+            title: "omafind — bash".into(),
+            focused: true,
+            floating: false,
+            hidden: false,
+            sensitive: false,
+        }],
+    });
     app.status.loaded = true;
     app.status.running = true;
     app.status.stats = Some(omafind_core::db::IndexStats {

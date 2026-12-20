@@ -1563,3 +1563,419 @@ pub(super) fn draw_protocols_split(frame: &mut Frame<'_>, app: &mut AppState, ar
         &t,
     );
 }
+
+/// Split-pane encrypted episodic memory inspector (`/memory`).
+pub(super) fn draw_memory_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme.clone();
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(44),
+            Constraint::Length(3),
+            Constraint::Percentage(56),
+        ])
+        .split(area);
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
+
+    let filtered: Vec<omafind_core::db::MemoryFactRecord> = app
+        .filtered_memory_facts()
+        .into_iter()
+        .cloned()
+        .collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.memory_selected.min(filtered.len() - 1)
+    };
+    let selected_fact = filtered.get(selected_idx).cloned();
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let list_detail = format!("{} facts", filtered.len());
+    let list_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "MEMORY",
+        &list_detail,
+        &list_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.memory_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Loading consolidated memory facts…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            if app.memory_facts.is_empty() {
+                "No consolidated memory facts yet"
+            } else {
+                "No memory facts match this filter"
+            },
+            if app.memory_facts.is_empty() {
+                "Press Alt+C to consolidate dated facts from docs, mail & chats."
+            } else {
+                "Press Esc to clear the filter."
+            },
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|f| {
+                let is_priv = f.sensitivity == "private_local";
+                let date_s = if f.source_date > 0 {
+                    format_compact_date(f.source_date, false)
+                } else {
+                    String::new()
+                };
+                NavCard {
+                    status_glyph: None,
+                    tag: if is_priv { "PRIV" } else { "FACT" },
+                    title: format!("{} · {}", f.entity, f.fact_key),
+                    right_meta: date_s,
+                    right_color: None,
+                    subtitle: vec![(f.fact_value.clone(), t.fg_dim)],
+                }
+            })
+            .collect();
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_fact
+        .as_ref()
+        .map(|f| f.sensitivity.clone())
+        .unwrap_or_default();
+
+    if let Some(ref f) = selected_fact {
+        detail_lines.push(Line::styled(
+            f.entity.clone(),
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD),
+        ));
+        detail_lines.push(Line::raw(""));
+        push_meta_kv(
+            &mut detail_lines,
+            "Attribute",
+            &f.fact_key,
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            t.accent,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Value",
+            &f.fact_value,
+            Style::default().fg(t.fg_bright),
+            t.green,
+            &t,
+            inner_w,
+        );
+        if f.source_date > 0 {
+            push_meta_kv(
+                &mut detail_lines,
+                "Fact Date",
+                &format_unix_local(f.source_date),
+                Style::default().fg(t.fg),
+                t.border_muted,
+                &t,
+                inner_w,
+            );
+        }
+        push_meta_kv(
+            &mut detail_lines,
+            "Source",
+            &f.source_ref,
+            Style::default().fg(t.fg_dim),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Scope",
+            &f.sensitivity,
+            Style::default().fg(if f.sensitivity == "private_local" {
+                t.yellow
+            } else {
+                t.cyan
+            }),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Updated",
+            &format_unix_local(f.updated_at),
+            Style::default().fg(t.fg_dim),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Select a memory fact to inspect provenance, date, and privacy scope. Press Alt+C to consolidate.",
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+
+    render_right_scroll_pane(
+        frame,
+        right_rows[0],
+        right_rows[1],
+        "MEMORY FACT",
+        &header_detail,
+        detail_lines,
+        &mut app.memory_preview_scroll,
+        &mut app.memory_preview_max_scroll,
+        &t,
+    );
+}
+
+/// Split-pane live Hyprland desktop ACI inspector (`/desktop`).
+pub(super) fn draw_desktop_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme.clone();
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(46),
+            Constraint::Length(3),
+            Constraint::Percentage(54),
+        ])
+        .split(area);
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
+
+    let filtered: Vec<omafind_core::desktop_aci::DesktopWindow> = app
+        .filtered_desktop_windows()
+        .into_iter()
+        .cloned()
+        .collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.desktop_selected.min(filtered.len() - 1)
+    };
+    let selected_win = filtered.get(selected_idx).cloned();
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let list_detail = format!("{} visible", filtered.len());
+    let list_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "WINDOWS",
+        &list_detail,
+        &list_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.desktop_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Inspecting Hyprland workspaces and windows…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        let primary = app
+            .desktop_error
+            .as_deref()
+            .unwrap_or("No windows match this filter");
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            primary,
+            "Press Ctrl+R to refresh or Esc to clear filter.",
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|w| {
+                let status_glyph = if w.focused {
+                    Some(("●", t.green))
+                } else if w.floating {
+                    Some(("◇", t.cyan))
+                } else {
+                    Some(("○", t.fg_dim))
+                };
+                let ws_label = format!("ws {}", w.workspace_name);
+                NavCard {
+                    status_glyph,
+                    tag: if w.sensitive { "PRIV" } else { "WIN" },
+                    title: if w.class.is_empty() {
+                        w.address.clone()
+                    } else {
+                        w.class.clone()
+                    },
+                    right_meta: ws_label,
+                    right_color: if w.focused { Some(t.green) } else { None },
+                    subtitle: vec![(w.title.clone(), t.fg_dim)],
+                }
+            })
+            .collect();
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'_>> = Vec::new();
+    let header_detail = selected_win
+        .as_ref()
+        .map(|w| format!("{} · ws {}", w.ref_id, w.workspace_name))
+        .unwrap_or_default();
+
+    if let Some(ref w) = selected_win {
+        detail_lines.push(Line::styled(
+            if w.title.is_empty() {
+                w.class.clone()
+            } else {
+                w.title.clone()
+            },
+            Style::default()
+                .fg(t.fg_bright)
+                .add_modifier(Modifier::BOLD),
+        ));
+        detail_lines.push(Line::raw(""));
+        push_meta_kv(
+            &mut detail_lines,
+            "Ref",
+            &w.ref_id,
+            Style::default().fg(t.cyan).add_modifier(Modifier::BOLD),
+            t.cyan,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Class",
+            &w.class,
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            t.accent,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Workspace",
+            &format!("{} (id {})", w.workspace_name, w.workspace_id),
+            Style::default().fg(t.fg),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Address",
+            &w.address,
+            Style::default().fg(t.fg_dim),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        let mut flags = Vec::new();
+        if w.focused {
+            flags.push("focused");
+        }
+        if w.floating {
+            flags.push("floating");
+        }
+        if w.hidden {
+            flags.push("hidden");
+        }
+        if w.sensitive {
+            flags.push("sensitive-redacted");
+        }
+        if !flags.is_empty() {
+            push_meta_kv(
+                &mut detail_lines,
+                "State",
+                &flags.join(" · "),
+                Style::default().fg(t.green),
+                t.green,
+                &t,
+                inner_w,
+            );
+        }
+    } else if let Some(ref snap) = app.desktop_snapshot {
+        detail_lines.push(Line::styled(
+            format!(
+                "Active workspace: {} (id {}) · {} window(s)",
+                snap.active_workspace_name,
+                snap.active_workspace_id,
+                snap.windows.len()
+            ),
+            Style::default().fg(t.fg),
+        ));
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Select a window and press Enter to focus it in Hyprland, or Ctrl+R to refresh.",
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+
+    render_right_scroll_pane(
+        frame,
+        right_rows[0],
+        right_rows[1],
+        "WINDOW DETAIL",
+        &header_detail,
+        detail_lines,
+        &mut app.desktop_preview_scroll,
+        &mut app.desktop_preview_max_scroll,
+        &t,
+    );
+}

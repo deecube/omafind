@@ -3,6 +3,7 @@
 
 mod ask;
 mod auth;
+mod bench;
 mod context;
 mod doctor;
 mod drafts;
@@ -68,11 +69,26 @@ enum Commands {
         #[arg(long)]
         non_interactive: bool,
     },
-    /// Run a retrieval quality (Recall@K / MRR / leaks) and latency benchmark
+    /// Run a retrieval quality (Recall@K / MRR / leaks) or universal public benchmark suite
     Eval {
         /// Run the deterministic offline synthetic SQLCipher + semantic vector eval suite
         #[arg(long)]
         offline: bool,
+        /// Run an isolated universal benchmark suite: `beir`, `locomo`, `longmemeval`, `security`, or `all`
+        #[arg(long)]
+        suite: Option<String>,
+        /// Cap number of evaluated queries/cases per universal suite (stratified across categories)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Enable Ollama vector embeddings (hybrid FTS5 + semantic RRF) during universal benchmarks
+        #[arg(long)]
+        hybrid: bool,
+        /// Skip LLM answer synthesis during `locomo`, `longmemeval`, or `security` suites (retrieval/structural only)
+        #[arg(long = "no-llm")]
+        no_llm: bool,
+        /// Override local Ollama chat model for benchmarking (e.g. `gemma4:e2b-text`, `qwen3:4b`)
+        #[arg(long)]
+        model: Option<String>,
         /// Evaluate a labeled JSON dataset (`Vec<EvalCase>`) against live omafind-d
         #[arg(long)]
         dataset: Option<String>,
@@ -268,6 +284,81 @@ enum Commands {
         #[arg(long)]
         new_window: bool,
     },
+    /// Inspect, search, or consolidate encrypted episodic memory facts (LightMem / SimpleMem)
+    Memory {
+        #[command(subcommand)]
+        sub: MemorySubcommand,
+    },
+    /// Inspect Hyprland desktop state or run safe gated window/workspace actions (Agent-S ACI)
+    Desktop {
+        #[command(subcommand)]
+        sub: DesktopSubcommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemorySubcommand {
+    /// List consolidated episodic memory facts (newest first)
+    List {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search episodic memory facts via FTS5 (<1ms)
+    Search {
+        query: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Hide `private_local` facts (mirrors cloud/workspace privacy boundary)
+        #[arg(long)]
+        public_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run episodic memory consolidation over indexed messages, docs, and saved chats
+    Consolidate {
+        /// Rescan from the beginning instead of only new items since the last cursor
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DesktopSubcommand {
+    /// Show compact Hyprland workspace & window snapshot (redacts sensitive windows)
+    State {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Focus an open window by ref (e.g. w1), address (0x...), class, or title
+    Focus {
+        target: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Switch to a Hyprland workspace (1..=20)
+    Workspace {
+        id: i32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Launch a desktop or Omarchy web app and report the post-action desktop diff
+    Open {
+        query: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close an open window (fails closed unless --confirm is passed; blocks sensitive windows)
+    Close {
+        target: Vec<String>,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -300,6 +391,8 @@ enum ProtocolSubcommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Resume a failed protocol run from its failed step (defaults to the latest failed run)
+    Resume { run_id: Option<String> },
     /// Scaffold a new starter TOML recipe in ~/.config/omafind/protocols/<name>.toml
     New {
         name: String,
@@ -633,7 +726,7 @@ async fn cmd_roots(sub: RootsSubcommand) -> Result<(), String> {
             Ok(())
         }
         RootsSubcommand::Add { path, sensitivity } => {
-            let sens = Sensitivity::from_str_loose(&sensitivity);
+            let sens = Sensitivity::parse_strict(&sensitivity)?;
             let msg = add_indexed_root(&path, sens)?;
             println!("[omafind] {msg}");
             Ok(())
@@ -1091,6 +1184,7 @@ fn main() {
                 Err(format!("No application matching \"{q}\"."))
             }
         }
+        Some(Commands::Desktop { sub }) => cmd_desktop(sub),
         other => run_async(dispatch_async_command(other)),
     };
 
@@ -1107,10 +1201,29 @@ async fn dispatch_async_command(command: Option<Commands>) -> Result<(), String>
         Some(Commands::Doctor) => cmd_doctor().await,
         Some(Commands::Eval {
             offline,
+            suite,
+            limit,
+            hybrid,
+            no_llm,
+            model,
             dataset,
             json,
             queries,
-        }) => cmd_eval(offline, dataset, json, queries).await,
+        }) => {
+            if let Some(suite_name) = suite {
+                bench::cmd_bench_suite(bench::BenchSuiteOptions {
+                    suite: suite_name,
+                    limit,
+                    hybrid,
+                    no_llm,
+                    model_override: model,
+                    as_json: json,
+                })
+                .await
+            } else {
+                cmd_eval(offline, dataset, json, queries).await
+            }
+        }
         Some(Commands::Reindex { messages, json }) => cmd_reindex(messages, json).await,
         Some(Commands::Sync { json }) => cmd_sync(json).await,
         Some(Commands::Search {
@@ -1241,12 +1354,14 @@ async fn dispatch_async_command(command: Option<Commands>) -> Result<(), String>
             follow,
             json,
         }) => cmd_audit(limit, status, follow, json).await,
+        Some(Commands::Memory { sub }) => cmd_memory(sub).await,
         Some(
             Commands::Daemon
             | Commands::Context { .. }
             | Commands::McpSetup { .. }
             | Commands::Handoff { .. }
-            | Commands::Apps { .. },
+            | Commands::Apps { .. }
+            | Commands::Desktop { .. },
         ) => Ok(()),
     }
 }
@@ -1330,19 +1445,24 @@ async fn cmd_protocol(sub: ProtocolSubcommand) -> Result<(), String> {
             }
             Ok(())
         }
-        ProtocolSubcommand::Run {
-            name,
-            note,
-            dry_run,
-        } => {
-            let note_str = note.join(" ").trim().to_string();
-            match send_ipc_request(&DaemonRequest::RunProtocol {
-                name: name.clone(),
-                note: (!note_str.is_empty()).then_some(note_str),
-                dry_run,
-            })
-            .await?
-            {
+        ProtocolSubcommand::Run { .. } | ProtocolSubcommand::Resume { .. } => {
+            let req = match sub {
+                ProtocolSubcommand::Run {
+                    name,
+                    note,
+                    dry_run,
+                } => {
+                    let note_str = note.join(" ").trim().to_string();
+                    DaemonRequest::RunProtocol {
+                        name,
+                        note: (!note_str.is_empty()).then_some(note_str),
+                        dry_run,
+                    }
+                }
+                ProtocolSubcommand::Resume { run_id } => DaemonRequest::ResumeProtocol { run_id },
+                _ => unreachable!(),
+            };
+            match send_ipc_request(&req).await? {
                 DaemonResponse::ProtocolRunOutcome { run } => {
                     println!(
                         "Protocol `{}` [{}] — {}",
@@ -1523,20 +1643,27 @@ async fn cmd_audit(
     };
 
     loop {
-        if let Ok(DaemonResponse::UpdateNotification {
-            seq: next_seq,
-            changed,
-            ..
-        }) = send_ipc_request(&DaemonRequest::WaitForUpdate {
+        match send_ipc_request(&DaemonRequest::WaitForUpdate {
             since_seq: seq,
             timeout_ms: Some(15_000),
         })
         .await
         {
-            seq = next_seq;
-            if !changed {
-                continue;
+            Ok(DaemonResponse::UpdateNotification {
+                seq: next_seq,
+                changed,
+                ..
+            }) => {
+                seq = next_seq;
+                if !changed {
+                    continue;
+                }
             }
+            Err(_) => {
+                // Avoid a busy-wait spin when `omafind-d` is restarting or offline.
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Ok(_) => {}
         }
         if let Ok(mut entries) = fetch(limit.max(20), status.clone()).await {
             entries.reverse();
@@ -1547,6 +1674,201 @@ async fn cmd_audit(
                     seen.insert(e.id, sig);
                 }
             }
+        }
+    }
+}
+
+fn cmd_desktop(sub: DesktopSubcommand) -> Result<(), String> {
+    use omafind_core::desktop_aci::{
+        capture_desktop_state, close_window, focus_window, launch_app_with_diff, switch_workspace,
+    };
+    match sub {
+        DesktopSubcommand::State { json } => {
+            let snap = capture_desktop_state()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", snap.render_compact(40));
+            }
+            Ok(())
+        }
+        DesktopSubcommand::Focus { target, json } => {
+            let t = target.join(" ");
+            let res = focus_window(t.trim())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
+        DesktopSubcommand::Workspace { id, json } => {
+            let res = switch_workspace(id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
+        DesktopSubcommand::Open { query, json } => {
+            let q = query.join(" ");
+            let res = launch_app_with_diff(q.trim())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
+        DesktopSubcommand::Close {
+            target,
+            confirm,
+            json,
+        } => {
+            let t = target.join(" ");
+            let res = close_window(t.trim(), confirm)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_memory(sub: MemorySubcommand) -> Result<(), String> {
+    use omafind_core::util::format_unix_local;
+
+    let print_facts = |facts: &[omafind_core::db::MemoryFactRecord], as_json: bool| -> Result<(), String> {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(facts).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        if facts.is_empty() {
+            println!("No episodic memory facts recorded yet. Run: omafind memory consolidate --full");
+            return Ok(());
+        }
+        println!("Episodic Memory Facts ({})", facts.len());
+        println!("--------------------------");
+        for f in facts {
+            let dt = if f.source_date > 0 {
+                format_unix_local(f.source_date)
+            } else {
+                "undated".to_string()
+            };
+            println!(
+                "  [{}] {}: {} = {}  ({} · {})",
+                f.sensitivity, f.entity, f.fact_key, f.fact_value, dt, f.source_ref
+            );
+        }
+        Ok(())
+    };
+
+    match sub {
+        MemorySubcommand::List { limit, json } => {
+            let facts = match send_ipc_request(&DaemonRequest::ListMemoryFacts {
+                limit: Some(limit),
+            })
+            .await
+            {
+                Ok(DaemonResponse::MemoryFacts { facts }) => facts,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.list_memory_facts(limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            print_facts(&facts, json)
+        }
+        MemorySubcommand::Search {
+            query,
+            limit,
+            public_only,
+            json,
+        } => {
+            let q = query.join(" ").trim().to_string();
+            if q.is_empty() {
+                return Err("Provide a search query, e.g. `omafind memory search \"CloudOne\"`".into());
+            }
+            let allow_private = !public_only;
+            let facts = match send_ipc_request(&DaemonRequest::SearchMemoryFacts {
+                query: q.clone(),
+                allow_private,
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MemoryFacts { facts }) => facts,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.search_memory_facts(&q, allow_private, limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            print_facts(&facts, json)
+        }
+        MemorySubcommand::Consolidate { full, json } => {
+            let stats = match send_ipc_request(&DaemonRequest::ConsolidateMemory {
+                full_rescan: full,
+            })
+            .await
+            {
+                Ok(DaemonResponse::MemoryConsolidated(stats)) => stats,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    let db = IndexDb::open(&db_path())?;
+                    db.consolidate_episodic_memory(
+                        if full { 500 } else { 150 },
+                        if full { 200 } else { 80 },
+                        if full { 50 } else { 20 },
+                        full,
+                    )?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&stats).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Episodic memory consolidated: {} message(s), {} doc(s), {} chat(s) scanned -> {} fact(s) upserted ({} total in encrypted store).",
+                    stats.messages_scanned,
+                    stats.docs_scanned,
+                    stats.threads_scanned,
+                    stats.facts_upserted,
+                    stats.total_facts
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -1597,6 +1919,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"omafind_get_screen_context"));
+        assert!(names.contains(&"omafind_desktop_state"));
         assert!(names.contains(&"omafind_search_documents"));
         assert!(names.contains(&"omafind_read_document"));
         assert!(names.contains(&"omafind_search_messages"));
@@ -1605,6 +1928,9 @@ mod tests {
         assert!(names.contains(&"omafind_create_email_draft"));
         assert!(names.contains(&"omafind_create_whatsapp_draft"));
         assert!(names.contains(&"omafind_send_email_draft"));
+        assert!(names.contains(&"omafind_search_memory"));
+        assert!(names.contains(&"omafind_mail_triage"));
+        assert!(names.contains(&"omafind_list_contacts"));
         assert!(!names.contains(&"files_search"));
         assert!(!names.contains(&"clipboard_search_history"));
     }

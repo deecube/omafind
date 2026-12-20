@@ -1,306 +1,35 @@
 //! Keyboard & slash-command handler for conversational `Chat` mode and `Search` drawer.
 
-use crate::clipboard::{copy_to_clipboard, expand_word_selection, extract_selected_text};
 use crate::state::{
-    new_chat_session_id, AppAction, AppState, ChatTurn, LandingJumpAction, LayoutRegions,
-    MailFilterTab, PreviewContent, ResultItem, ScopeTab, TextSelection, UiMode,
+    new_chat_session_id, AppAction, AppState, ChatTurn, MailFilterTab, PreviewContent, ResultItem,
+    ScopeTab, UiMode,
 };
 use crate::worker::{
-    spawn_ai_turn, spawn_audit_watcher, spawn_create_quick_reply_draft, spawn_delete_chat_thread,
-    spawn_load_chat_history, spawn_load_contact_messages, spawn_load_contacts,
-    spawn_load_more_mail, spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_archive,
-    spawn_mail_digest, spawn_mail_feedback, spawn_mail_implicit_signal, spawn_mail_move_category,
-    spawn_mail_set_read, spawn_mail_snooze, spawn_mail_undo, spawn_mail_unsubscribe, spawn_preview,
-    spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex, spawn_resolve_draft,
-    spawn_roots_command, spawn_screen_capture, spawn_search, WorkerEvent,
+    spawn_ai_turn, spawn_audit_watcher, spawn_create_quick_reply_draft, spawn_load_chat_history,
+    spawn_load_desktop_state, spawn_load_memory_facts, spawn_load_more_mail,
+    spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_archive, spawn_mail_digest,
+    spawn_mail_feedback, spawn_mail_implicit_signal, spawn_mail_move_category,
+    spawn_mail_set_read, spawn_mail_snooze, spawn_mail_undo, spawn_mail_unsubscribe,
+    spawn_preview, spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex,
+    spawn_resolve_draft, spawn_search, WorkerEvent,
 };
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-const DOUBLE_CLICK_MS: u64 = 400;
+mod mouse;
+mod slash;
+mod subviews;
 
-fn copy_text_with_banner(app: &mut AppState, text: &str, label: &str) {
-    match copy_to_clipboard(text) {
-        Ok(chars) => {
-            let line_count = text.lines().count();
-            app.status_banner = Some(if line_count > 1 {
-                format!("Copied {label} ({line_count} lines · {chars} chars)")
-            } else {
-                format!("Copied {label} ({chars} chars)")
-            });
-        }
-        Err(err) => {
-            app.status_banner = Some(format!("Copy failed: {err}"));
-        }
-    }
-}
+pub use mouse::handle_mouse_event;
+pub use subviews::maybe_load_selected_contact_messages;
 
-fn copy_current_context(app: &mut AppState, mode_arg: Option<&str>) {
-    match app.copyable_context_text(mode_arg) {
-        Some((text, label)) => copy_text_with_banner(app, &text, label),
-        None => {
-            app.status_banner = Some("Nothing to copy in current view.".into());
-        }
-    }
-}
-
-pub fn handle_mouse_event(
-    app: &mut AppState,
-    mouse: MouseEvent,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) {
-    match mouse.kind {
-        MouseEventKind::Down(MouseButton::Left) => {
-            let bounds = app.last_layout.pane_for_point(
-                mouse.column,
-                mouse.row,
-                app.show_observability,
-            );
-            let now = Instant::now();
-            let is_double_click = app.last_click.is_some_and(|(at, lc, lr)| {
-                now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
-                    && lr == mouse.row
-                    && lc.abs_diff(mouse.column) <= 1
-            });
-            if is_double_click {
-                app.last_click = None;
-                if let Some((a, b)) = expand_word_selection(
-                    &app.last_frame_snapshot,
-                    mouse.column,
-                    mouse.row,
-                    bounds,
-                ) {
-                    app.selection = Some(TextSelection {
-                        anchor: a,
-                        cursor: b,
-                        bounds,
-                        dragging: false,
-                        has_span: true,
-                    });
-                    let text = extract_selected_text(&app.last_frame_snapshot, a, b, bounds);
-                    if !text.trim().is_empty() {
-                        copy_text_with_banner(app, &text, "selection");
-                    }
-                    return;
-                }
-            }
-            app.last_click = Some((now, mouse.column, mouse.row));
-            app.selection = Some(TextSelection {
-                anchor: (mouse.column, mouse.row),
-                cursor: (mouse.column, mouse.row),
-                bounds,
-                dragging: true,
-                has_span: false,
-            });
-            return;
-        }
-        MouseEventKind::Drag(MouseButton::Left) => {
-            if let Some(ref mut sel) = app.selection {
-                if sel.dragging {
-                    sel.cursor = (mouse.column, mouse.row);
-                    if sel.cursor != sel.anchor {
-                        sel.has_span = true;
-                    }
-                }
-            }
-            return;
-        }
-        MouseEventKind::Up(MouseButton::Left) => {
-            if let Some(mut sel) = app.selection {
-                if sel.dragging {
-                    sel.dragging = false;
-                    sel.cursor = (mouse.column, mouse.row);
-                    if sel.has_span || sel.cursor != sel.anchor {
-                        sel.has_span = true;
-                        app.selection = Some(sel);
-                        let text = extract_selected_text(
-                            &app.last_frame_snapshot,
-                            sel.anchor,
-                            sel.cursor,
-                            sel.bounds,
-                        );
-                        if !text.trim().is_empty() {
-                            copy_text_with_banner(app, &text, "selection");
-                        }
-                    } else {
-                        app.selection = None;
-                        if app.mode == UiMode::Search && app.scope == ScopeTab::Mail {
-                            if let Some(&(_, _, _, tab)) =
-                                app.mail_filter_hitboxes.iter().find(|&&(r, x0, x1, _)| {
-                                    mouse.row == r && mouse.column >= x0 && mouse.column < x1
-                                })
-                            {
-                                app.sources_view = false;
-                                app.confirm_prune_promo = false;
-                                app.mail_filter = tab;
-                                trigger_search(app, tx);
-                                return;
-                            }
-                        }
-                        if app.mode == UiMode::Chat && !app.show_observability {
-                            if app.turns.is_empty() {
-                                if let Some(&(_, action)) =
-                                    app.landing_hitboxes.iter().find(|&&(r, _)| r == mouse.row)
-                                {
-                                    match action {
-                                        LandingJumpAction::Digest => {
-                                            app.status_banner =
-                                                Some("Generating 14d cross-channel digest…".into());
-                                            spawn_mail_digest(tx.clone(), 14);
-                                        }
-                                        LandingJumpAction::MailAwaitReply => {
-                                            app.mail_filter = MailFilterTab::AwaitReply;
-                                            open_search_scope(app, ScopeTab::Mail, String::new(), tx);
-                                        }
-                                        LandingJumpAction::MailReceipts => {
-                                            app.mail_filter = MailFilterTab::Receipts;
-                                            open_search_scope(app, ScopeTab::Mail, String::new(), tx);
-                                        }
-                                        LandingJumpAction::Drafts => {
-                                            open_search_scope(app, ScopeTab::Drafts, String::new(), tx);
-                                        }
-                                        LandingJumpAction::QuickCopy(idx) => {
-                                            if let Some(qa) = app
-                                                .status
-                                                .attention_digest
-                                                .as_ref()
-                                                .and_then(|d| d.quick_actions.get(idx))
-                                                .cloned()
-                                            {
-                                                copy_text_with_banner(
-                                                    app,
-                                                    &qa.value,
-                                                    &format!("{} {}", qa.kind.badge(), qa.value),
-                                                );
-                                            }
-                                        }
-                                        LandingJumpAction::QuickOpen(idx) => {
-                                            if let Some(qa) = app
-                                                .status
-                                                .attention_digest
-                                                .as_ref()
-                                                .and_then(|d| d.quick_actions.get(idx))
-                                                .cloned()
-                                            {
-                                                let _ = std::process::Command::new("xdg-open")
-                                                    .arg(&qa.value)
-                                                    .stdin(std::process::Stdio::null())
-                                                    .stdout(std::process::Stdio::null())
-                                                    .stderr(std::process::Stdio::null())
-                                                    .spawn();
-                                                app.status_banner = Some(format!(
-                                                    "Opened {}: {}",
-                                                    qa.kind.badge(),
-                                                    qa.label
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    return;
-                                }
-                            }
-                            crate::sources_nav::click(app, mouse.row, tx);
-                        }
-                    }
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
-
-    if app.show_observability {
-        return;
-    }
-
-    let delta: i8 = match mouse.kind {
-        MouseEventKind::ScrollUp => -1,
-        MouseEventKind::ScrollDown => 1,
-        _ => return,
-    };
-    app.clear_selection();
-
-    match app.mode {
-        UiMode::Chat => {
-            if app.is_live_recall_open() {
-                if LayoutRegions::contains(
-                    app.last_layout.recall_preview,
-                    mouse.column,
-                    mouse.row,
-                ) {
-                    if delta < 0 {
-                        app.scroll_preview_up(3);
-                    } else {
-                        app.scroll_preview_down(3);
-                    }
-                    return;
-                }
-                if LayoutRegions::contains(app.last_layout.recall_list, mouse.column, mouse.row)
-                    && app.items.len() > 1
-                {
-                    app.move_selection(delta as isize);
-                    maybe_load_selected_preview_debounced(app, tx);
-                    return;
-                }
-            }
-            if delta < 0 {
-                app.scroll_chat_up(3);
-            } else {
-                app.scroll_chat_down(3);
-            }
-        }
-        UiMode::Search => {
-            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
-                app.move_selection(delta as isize);
-                record_selected_mail_opened(app);
-                maybe_prefetch_more_mail(app, tx);
-                maybe_load_selected_preview_debounced(app, tx);
-            } else if delta < 0 {
-                app.scroll_preview_up(3);
-            } else {
-                app.scroll_preview_down(3);
-            }
-        }
-        UiMode::History => {
-            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
-                app.move_history_selection(delta as isize);
-            } else if delta < 0 {
-                app.scroll_history_preview_up(3);
-            } else {
-                app.scroll_history_preview_down(3);
-            }
-        }
-        UiMode::Audit => {
-            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
-                app.move_audit_selection(delta as isize);
-            } else if delta < 0 {
-                app.scroll_audit_preview_up(3);
-            } else {
-                app.scroll_audit_preview_down(3);
-            }
-        }
-        UiMode::Contacts => {
-            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
-                app.move_contacts_selection(delta as isize);
-                maybe_load_selected_contact_messages(app, tx);
-            } else if delta < 0 {
-                app.scroll_contacts_preview_up(3);
-            } else {
-                app.scroll_contacts_preview_down(3);
-            }
-        }
-        UiMode::Protocols => {
-            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
-                app.move_protocols_selection(delta as isize);
-            } else if delta < 0 {
-                app.scroll_protocols_preview_up(3);
-            } else {
-                app.scroll_protocols_preview_down(3);
-            }
-        }
-    }
-}
+use mouse::copy_current_context;
+use slash::{execute_slash_command, make_handoff_action};
+use subviews::{
+    handle_audit_key, handle_contacts_key, handle_desktop_key, handle_history_key,
+    handle_memory_key, handle_protocols_key,
+};
 
 pub fn handle_key_event(
     app: &mut AppState,
@@ -482,10 +211,12 @@ pub fn handle_key_event(
         UiMode::Audit => handle_audit_key(app, key, tx),
         UiMode::Contacts => handle_contacts_key(app, key, tx),
         UiMode::Protocols => handle_protocols_key(app, key, tx),
+        UiMode::Memory => handle_memory_key(app, key, tx),
+        UiMode::Desktop => handle_desktop_key(app, key, tx),
     }
 }
 
-fn on_query_edited(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+pub(super) fn on_query_edited(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     if app.mode == UiMode::History {
         app.history_selected = 0;
         app.history_preview_scroll = 0;
@@ -500,43 +231,17 @@ fn on_query_edited(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) 
     } else if app.mode == UiMode::Protocols {
         app.protocols_selected = 0;
         app.protocols_preview_scroll = 0;
+    } else if app.mode == UiMode::Memory {
+        app.memory_selected = 0;
+        app.memory_preview_scroll = 0;
+    } else if app.mode == UiMode::Desktop {
+        app.desktop_selected = 0;
+        app.desktop_preview_scroll = 0;
     } else {
         schedule_search(app);
     }
 }
 
-pub fn maybe_load_selected_contact_messages(
-    app: &mut AppState,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) {
-    if app.mode != UiMode::Contacts {
-        return;
-    }
-    let Some(c) = app.selected_contact().cloned() else {
-        app.cancel_contacts_recent();
-        app.contacts_recent_key = None;
-        app.contacts_recent_messages.clear();
-        app.contacts_dossier = None;
-        return;
-    };
-    let key = AppState::contact_primary_key(&c);
-    if app.contacts_recent_key.as_deref() == Some(key.as_str()) {
-        return;
-    }
-    app.cancel_contacts_recent();
-    app.contacts_recent_key = Some(key.clone());
-    app.contacts_recent_messages.clear();
-    app.contacts_dossier = None;
-    app.contacts_recent_loading = true;
-    app.contacts_recent_task = Some(spawn_load_contact_messages(
-        tx.clone(),
-        key,
-        c.raw_senders.clone(),
-        c.emails.clone(),
-        c.display_name.clone(),
-        AppState::contact_lookup_token(&c),
-    ));
-}
 
 fn latest_pending_chat_draft(app: &AppState) -> Option<omafind_core::db::DraftRecord> {
     app.turns
@@ -644,12 +349,34 @@ fn handle_draft_shortcut(
     }
 }
 
-fn finalize_cancelled_streaming_turn(app: &mut AppState) {
+pub(super) fn finalize_cancelled_streaming_turn(app: &mut AppState) {
     let record_mem = if let Some(turn) = app.active_streaming_turn_mut() {
+        let was_unfinished = !turn.generation_finished;
         turn.streaming = false;
+        turn.generation_finished = true;
         turn.revealed_bytes = turn.answer.len();
+        if let Some(ref mut plan) = turn.plan {
+            plan.compiling = false;
+            for step in &mut plan.steps {
+                if step.status == omafind_core::agent::PlanStepStatus::Running {
+                    step.status = omafind_core::agent::PlanStepStatus::Failed;
+                    if step.summary.is_none() {
+                        step.summary = Some("cancelled".into());
+                    }
+                }
+            }
+            if plan.synth_status == omafind_core::agent::PlanStepStatus::Running {
+                plan.synth_status = omafind_core::agent::PlanStepStatus::Failed;
+            }
+        }
+        for ts in &mut turn.tool_steps {
+            if ts.summary.is_none() {
+                ts.summary = Some("cancelled".into());
+                ts.ok = false;
+            }
+        }
         turn.invalidate_cache();
-        if !turn.generation_finished {
+        if was_unfinished {
             if !turn.answer.trim().is_empty() {
                 let clean = omafind_core::ai::strip_inline_draft(&turn.answer);
                 Some((turn.query.clone(), clean))
@@ -971,6 +698,9 @@ fn handle_chat_key(
                     } => {
                         crate::worker::spawn_run_protocol(tx.clone(), name, note, dry_run);
                     }
+                    omafind_core::protocols::ProtocolTrigger::Resume { run_id } => {
+                        crate::worker::spawn_resume_protocol(tx.clone(), run_id);
+                    }
                 }
                 return AppAction::None;
             }
@@ -1046,7 +776,7 @@ fn collect_skipped_above_ids(app: &AppState, engaged_id: &str) -> Vec<String> {
     skipped
 }
 
-fn record_selected_mail_opened(app: &mut AppState) {
+pub(super) fn record_selected_mail_opened(app: &mut AppState) {
     flush_mail_dwell_signal(app);
     if app.scope == ScopeTab::Mail {
         if let Some(ResultItem::Message(m)) = app.selected_item() {
@@ -1058,7 +788,7 @@ fn record_selected_mail_opened(app: &mut AppState) {
     }
 }
 
-fn maybe_prefetch_more_mail(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+pub(super) fn maybe_prefetch_more_mail(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     if app.scope != ScopeTab::Mail
         || app.mail_filter == MailFilterTab::AwaitReply
         || !app.mail_has_more
@@ -1228,19 +958,20 @@ fn handle_search_key(
         }
         (KeyCode::Char('o'), KeyModifiers::ALT) if app.scope == ScopeTab::Mail => {
             if let Some((msg_id, url)) = extract_primary_email_link(&app.preview) {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                app.mail_preview_dwell_recorded = true;
-                let skipped = collect_skipped_above_ids(app, &msg_id);
-                spawn_mail_implicit_signal(msg_id, "copy_or_open_link", skipped);
-                app.status_banner = Some(format!(
-                    "Opened link: {}",
-                    crate::link_preview::clean_display_url(&url)
-                ));
+                match crate::sources_nav::open_external(&url, true) {
+                    Ok(()) => {
+                        app.mail_preview_dwell_recorded = true;
+                        let skipped = collect_skipped_above_ids(app, &msg_id);
+                        spawn_mail_implicit_signal(msg_id, "copy_or_open_link", skipped);
+                        app.status_banner = Some(format!(
+                            "Opened link: {}",
+                            crate::link_preview::clean_display_url(&url)
+                        ));
+                    }
+                    Err(e) => {
+                        app.status_banner = Some(format!("Link blocked: {e}"));
+                    }
+                }
             } else {
                 app.status_banner = Some("No actionable link found in this email.".into());
             }
@@ -1532,343 +1263,8 @@ fn handle_search_key(
     }
 }
 
-fn handle_history_key(
-    app: &mut AppState,
-    key: KeyEvent,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> AppAction {
-    match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            if app.confirm_delete_chat_id.is_some() {
-                app.confirm_delete_chat_id = None;
-            } else if !app.query.is_empty() {
-                app.clear_query();
-                app.history_selected = 0;
-                app.history_preview_scroll = 0;
-            } else {
-                leave_subview(app, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
-            app.move_history_selection(1);
-            AppAction::None
-        }
-        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
-            app.move_history_selection(-1);
-            AppAction::None
-        }
-        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-            app.scroll_history_preview_down(10);
-            AppAction::None
-        }
-        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-            app.scroll_history_preview_up(10);
-            AppAction::None
-        }
-        (KeyCode::Char('x'), KeyModifiers::CONTROL) => {
-            if let Some(th) = app.selected_history_thread().cloned() {
-                let id = th.id.clone();
-                if app.confirm_delete_chat_id.as_deref() == Some(id.as_str()) {
-                    app.confirm_delete_chat_id = None;
-                    app.history_threads.retain(|t| t.id != id);
-                    let len = app.filtered_history_threads().len();
-                    if len == 0 {
-                        app.history_selected = 0;
-                    } else {
-                        app.history_selected = app.history_selected.min(len - 1);
-                    }
-                    app.history_preview_scroll = 0;
-                    spawn_delete_chat_thread(tx.clone(), id);
-                } else {
-                    app.confirm_delete_chat_id = Some(id);
-                }
-            }
-            AppAction::None
-        }
-        (KeyCode::Enter, _) => {
-            if let Some(th) = app.selected_history_thread().cloned() {
-                app.load_chat_thread(&th);
-                app.chat_origin = Some(UiMode::History);
-                app.nav_back = None;
-                for turn in &app.turns {
-                    for img in &turn.images {
-                        if !img.is_remote && img.loaded.is_none() {
-                            crate::worker::spawn_chat_image_load(
-                                tx.clone(),
-                                0,
-                                img.source.clone(),
-                                false,
-                            );
-                        }
-                    }
-                }
-            } else {
-                leave_subview(app, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            app.insert_char(ch);
-            app.history_selected = 0;
-            app.history_preview_scroll = 0;
-            AppAction::None
-        }
-        _ => AppAction::None,
-    }
-}
 
-fn handle_audit_key(
-    app: &mut AppState,
-    key: KeyEvent,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> AppAction {
-    match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            if !app.query.is_empty() {
-                app.clear_query();
-                app.audit_selected = 0;
-                app.audit_preview_scroll = 0;
-            } else if app.audit_status_filter_idx != 0 {
-                app.audit_status_filter_idx = 0;
-                app.audit_selected = 0;
-                app.audit_preview_scroll = 0;
-            } else {
-                leave_subview(app, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Tab, _) => {
-            app.cycle_audit_status_filter(1);
-            AppAction::None
-        }
-        (KeyCode::BackTab, _) => {
-            app.cycle_audit_status_filter(-1);
-            AppAction::None
-        }
-        (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
-            app.move_audit_selection(1);
-            AppAction::None
-        }
-        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
-            app.move_audit_selection(-1);
-            AppAction::None
-        }
-        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-            app.scroll_audit_preview_down(10);
-            AppAction::None
-        }
-        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-            app.scroll_audit_preview_up(10);
-            AppAction::None
-        }
-        (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-            spawn_load_remote_audit(tx.clone());
-            app.status_banner = Some("Refreshing Command Centre audit log…".into());
-            AppAction::None
-        }
-        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            app.insert_char(ch);
-            app.audit_selected = 0;
-            app.audit_preview_scroll = 0;
-            AppAction::None
-        }
-        _ => AppAction::None,
-    }
-}
-
-fn handle_contacts_key(
-    app: &mut AppState,
-    key: KeyEvent,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> AppAction {
-    match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            if !app.query.is_empty() {
-                app.clear_query();
-                app.contacts_selected = 0;
-                app.contacts_preview_scroll = 0;
-                maybe_load_selected_contact_messages(app, tx);
-            } else if app.contacts_filter_idx != 0 {
-                app.contacts_filter_idx = 0;
-                app.contacts_selected = 0;
-                app.contacts_preview_scroll = 0;
-                maybe_load_selected_contact_messages(app, tx);
-            } else {
-                leave_subview(app, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Tab, _) => {
-            app.cycle_contacts_filter(1);
-            maybe_load_selected_contact_messages(app, tx);
-            AppAction::None
-        }
-        (KeyCode::BackTab, _) => {
-            app.cycle_contacts_filter(-1);
-            maybe_load_selected_contact_messages(app, tx);
-            AppAction::None
-        }
-        (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => {
-            app.move_contacts_selection(1);
-            maybe_load_selected_contact_messages(app, tx);
-            AppAction::None
-        }
-        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
-            app.move_contacts_selection(-1);
-            maybe_load_selected_contact_messages(app, tx);
-            AppAction::None
-        }
-        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-            app.scroll_contacts_preview_down(10);
-            AppAction::None
-        }
-        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-            app.scroll_contacts_preview_up(10);
-            AppAction::None
-        }
-        (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-            app.contacts_recent_key = None;
-            app.contacts_loaded = false;
-            spawn_load_contacts(tx.clone());
-            app.status_banner = Some("Refreshing contacts…".into());
-            AppAction::None
-        }
-        (KeyCode::Char('r'), KeyModifiers::ALT) => {
-            if let Some(c) = app.selected_contact().cloned() {
-                let target = c
-                    .emails
-                    .first()
-                    .or_else(|| c.handles.first())
-                    .cloned()
-                    .unwrap_or_else(|| c.display_name.clone());
-                let via = if c.emails.is_empty() && !c.handles.is_empty() {
-                    "WhatsApp message"
-                } else {
-                    "email"
-                };
-                let prompt = format!(
-                    "Draft a concise {via} to {} ({target}) following up on our latest thread.",
-                    c.display_name
-                );
-                app.mode = UiMode::Chat;
-                app.clear_query();
-                app.record_input_history(&prompt);
-                trigger_ai(app, prompt, false, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Enter, _) => {
-            if let Some(c) = app.selected_contact().cloned() {
-                let has_mail = c.channels.iter().any(|ch| ch == "email");
-                let has_wa = c.channels.iter().any(|ch| ch == "whatsapp");
-                let scope = match (has_mail, has_wa) {
-                    (true, false) => ScopeTab::Mail,
-                    (false, true) => ScopeTab::WhatsApp,
-                    _ => ScopeTab::All,
-                };
-                let query = AppState::contact_lookup_token(&c);
-                open_search_scope(app, scope, query, tx);
-                app.select_first_hit_on_results = true;
-            }
-            AppAction::None
-        }
-        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            app.insert_char(ch);
-            on_query_edited(app, tx);
-            AppAction::None
-        }
-        _ => AppAction::None,
-    }
-}
-
-fn handle_protocols_key(
-    app: &mut AppState,
-    key: KeyEvent,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> AppAction {
-    match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) => {
-            if !app.query.is_empty() {
-                app.clear_query();
-                app.protocols_selected = 0;
-                app.protocols_preview_scroll = 0;
-            } else {
-                leave_subview(app, tx);
-            }
-            AppAction::None
-        }
-        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
-            app.move_protocols_selection(1);
-            AppAction::None
-        }
-        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
-            app.move_protocols_selection(-1);
-            AppAction::None
-        }
-        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-            app.scroll_protocols_preview_down(10);
-            AppAction::None
-        }
-        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-            app.scroll_protocols_preview_up(10);
-            AppAction::None
-        }
-        (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-            app.protocols_loaded = false;
-            spawn_load_protocols_view(tx.clone());
-            app.status_banner = Some("Reloading protocol recipes…".into());
-            AppAction::None
-        }
-        (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-            let candidate = app.query.trim().to_string();
-            if candidate.is_empty() {
-                app.status_banner = Some(
-                    "Type a protocol name in the filter bar, then press Ctrl+N (or use /p new <name>).".into(),
-                );
-                return AppAction::None;
-            }
-            match omafind_core::protocols::write_protocol_scaffold(&candidate) {
-                Ok(path) => {
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&candidate)
-                        .to_string();
-                    app.clear_query();
-                    spawn_load_protocols_view(tx.clone());
-                    AppAction::EditProtocolInEditor { name, path }
-                }
-                Err(e) => {
-                    app.status_banner = Some(e);
-                    AppAction::None
-                }
-            }
-        }
-        (KeyCode::Enter, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-            if let Some(p) = app.selected_protocol().cloned() {
-                if p.file_path.trim().is_empty() {
-                    app.status_banner =
-                        Some(format!("Protocol `{}` has no backing file path.", p.name));
-                    return AppAction::None;
-                }
-                return AppAction::EditProtocolInEditor {
-                    name: p.name,
-                    path: std::path::PathBuf::from(p.file_path),
-                };
-            }
-            AppAction::None
-        }
-        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            app.insert_char(ch);
-            on_query_edited(app, tx);
-            AppAction::None
-        }
-        _ => AppAction::None,
-    }
-}
-
-fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+pub(super) fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let was_history = app.mode == UiMode::History;
     app.cancel_audit_watch();
     app.cancel_contacts_recent();
@@ -1897,6 +1293,10 @@ fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
         maybe_load_selected_contact_messages(app, tx);
     } else if target == UiMode::Protocols {
         spawn_load_protocols_view(tx.clone());
+    } else if target == UiMode::Memory {
+        spawn_load_memory_facts(tx.clone());
+    } else if target == UiMode::Desktop {
+        spawn_load_desktop_state(tx.clone());
     } else if target == UiMode::Audit {
         app.audit_watch_task = Some(spawn_audit_watcher(tx.clone()));
         spawn_load_remote_audit(tx.clone());
@@ -1956,7 +1356,7 @@ fn reset_to_landing(
     spawn_load_chat_history(tx.clone());
 }
 
-fn reset_to_landing_clean(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
+pub(super) fn reset_to_landing_clean(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     let from_saved_chat =
         app.mode == UiMode::Chat && app.turns.iter().any(|t| !t.is_system_note);
     reset_to_landing(app, tx, true);
@@ -1967,7 +1367,13 @@ fn reset_to_landing_clean(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerE
 
 fn navigate_back(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     match app.mode {
-        UiMode::Search | UiMode::History | UiMode::Audit | UiMode::Contacts | UiMode::Protocols => {
+        UiMode::Search
+        | UiMode::History
+        | UiMode::Audit
+        | UiMode::Contacts
+        | UiMode::Protocols
+        | UiMode::Memory
+        | UiMode::Desktop => {
             leave_subview(app, tx);
         }
         UiMode::Chat => {
@@ -1995,410 +1401,6 @@ fn toggle_mode(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
     }
 }
 
-fn execute_slash_command(
-    app: &mut AppState,
-    raw: &str,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) -> AppAction {
-    let mut parts = raw.splitn(2, char::is_whitespace);
-    let mut cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-    let rest = parts.next().unwrap_or("").trim().to_string();
-
-    // If user typed a partial slash prefix (e.g. `/dr`) and pressed Enter, resolve selected match.
-    let matches = app.matching_slash_commands();
-    if !matches.is_empty() && !matches.iter().any(|(c, _)| *c == cmd) {
-        let idx = app.slash_selected.min(matches.len() - 1);
-        cmd = matches[idx].0.to_string();
-    }
-
-    app.clear_query();
-
-    match cmd.as_str() {
-        "/audit" => {
-            app.cancel_audit_watch();
-            app.nav_back = Some(app.mode);
-            app.mode = UiMode::Audit;
-            app.set_query_text(rest);
-            app.audit_selected = 0;
-            app.audit_preview_scroll = 0;
-            app.audit_status_filter_idx = 0;
-            app.audit_loaded = false;
-            spawn_load_remote_audit(tx.clone());
-            app.audit_watch_task = Some(spawn_audit_watcher(tx.clone()));
-            AppAction::None
-        }
-        "/p" | "/proto" | "/protocol" | "/protocols" => {
-            let trimmed_rest = rest.trim();
-            let mut rest_parts = trimmed_rest.splitn(2, char::is_whitespace);
-            let sub = rest_parts.next().unwrap_or("").to_ascii_lowercase();
-            let arg = rest_parts.next().unwrap_or("").trim();
-
-            if matches!(sub.as_str(), "edit" | "new" | "create") {
-                if arg.is_empty() {
-                    app.cancel_audit_watch();
-                    app.cancel_contacts_recent();
-                    app.nav_back = Some(app.mode);
-                    app.mode = UiMode::Protocols;
-                    app.clear_query();
-                    app.protocols_selected = 0;
-                    app.protocols_preview_scroll = 0;
-                    app.protocols_loaded = false;
-                    spawn_load_protocols_view(tx.clone());
-                    app.status_banner = Some(if sub == "edit" {
-                        "Select a protocol and press Enter or Ctrl+E to edit in $EDITOR.".into()
-                    } else {
-                        "Type a protocol name and press Ctrl+N to create & edit.".into()
-                    });
-                    return AppAction::None;
-                }
-                let target_path = if sub == "edit" {
-                    if let Some(spec) = omafind_core::protocols::find_protocol(arg) {
-                        Ok(std::path::PathBuf::from(spec.file_path))
-                    } else {
-                        omafind_core::protocols::write_protocol_scaffold(arg)
-                    }
-                } else {
-                    omafind_core::protocols::write_protocol_scaffold(arg)
-                };
-                return match target_path {
-                    Ok(path) => {
-                        let name = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(arg)
-                            .to_string();
-                        AppAction::EditProtocolInEditor { name, path }
-                    }
-                    Err(e) => {
-                        app.status_banner = Some(e);
-                        AppAction::None
-                    }
-                };
-            }
-
-            let full = if trimmed_rest.is_empty() {
-                cmd.to_string()
-            } else {
-                format!("{cmd} {trimmed_rest}")
-            };
-            if cmd == "/protocols"
-                || trimmed_rest.is_empty()
-                || sub == "list"
-                || sub == "ls"
-            {
-                app.cancel_audit_watch();
-                app.cancel_contacts_recent();
-                app.nav_back = Some(app.mode);
-                app.mode = UiMode::Protocols;
-                let filter_q = if matches!(sub.as_str(), "list" | "ls") {
-                    arg.to_string()
-                } else {
-                    trimmed_rest.to_string()
-                };
-                app.set_query_text(filter_q);
-                app.protocols_selected = 0;
-                app.protocols_preview_scroll = 0;
-                app.protocols_loaded = false;
-                spawn_load_protocols_view(tx.clone());
-                return AppAction::None;
-            }
-
-            app.mode = UiMode::Chat;
-            match omafind_core::protocols::parse_protocol_trigger(&full) {
-                Some(omafind_core::protocols::ProtocolTrigger::Run {
-                    name,
-                    note,
-                    dry_run,
-                }) => {
-                    crate::worker::spawn_run_protocol(tx.clone(), name, note, dry_run);
-                }
-                _ => {
-                    crate::worker::spawn_list_protocols(tx.clone());
-                }
-            }
-            AppAction::None
-        }
-        "/history" | "/chats" | "/resume" => {
-            app.history_from_landing = app.mode == UiMode::Chat && app.turns.is_empty();
-            app.nav_back = Some(app.mode);
-            app.mode = UiMode::History;
-            app.set_query_text(rest);
-            app.history_selected = 0;
-            app.history_preview_scroll = 0;
-            app.history_loaded = false;
-            spawn_load_chat_history(tx.clone());
-            AppAction::None
-        }
-        "/screen" => {
-            app.cancel_screen();
-            let gen = app.screen_gen;
-            if rest.eq_ignore_ascii_case("clear") || rest.eq_ignore_ascii_case("off") {
-                app.screen_context_text = None;
-                app.screen_window_label = None;
-                app.status_banner = Some("Screen context cleared.".into());
-            } else if rest.eq_ignore_ascii_case("region") {
-                app.screen_task = Some(spawn_screen_capture(tx.clone(), gen, true, None));
-            } else if let Some(after_region) = rest
-                .strip_prefix("region ")
-                .or_else(|| rest.strip_prefix("REGION "))
-            {
-                let q = after_region.trim();
-                app.screen_task = Some(spawn_screen_capture(
-                    tx.clone(),
-                    gen,
-                    true,
-                    (!q.is_empty()).then(|| q.to_string()),
-                ));
-            } else {
-                let followup = (!rest.is_empty()).then_some(rest);
-                app.screen_task = Some(spawn_screen_capture(tx.clone(), gen, false, followup));
-            }
-            AppAction::None
-        }
-        "/search" => {
-            open_search_scope(app, ScopeTab::All, rest, tx);
-            AppAction::None
-        }
-        "/contacts" => {
-            app.cancel_audit_watch();
-            app.cancel_contacts_recent();
-            app.nav_back = Some(app.mode);
-            app.mode = UiMode::Contacts;
-            app.set_query_text(rest);
-            app.contacts_selected = 0;
-            app.contacts_preview_scroll = 0;
-            app.contacts_filter_idx = 0;
-            app.contacts_recent_key = None;
-            app.contacts_recent_messages.clear();
-            app.contacts_loaded = false;
-            spawn_load_contacts(tx.clone());
-            AppAction::None
-        }
-        "/apps" | "/app" => {
-            open_search_scope(app, ScopeTab::Apps, rest, tx);
-            AppAction::None
-        }
-        "/open" => {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                open_search_scope(app, ScopeTab::Apps, String::new(), tx);
-                return AppAction::None;
-            }
-            let hits = omafind_core::apps::search_desktop_apps_cached(trimmed, 5);
-            if let Some(top) = hits.first() {
-                if top.score >= 50.0 {
-                    app.record_input_history(&format!("/open {trimmed}"));
-                    app.clear_query();
-                    return AppAction::LaunchApp(top.app.clone());
-                }
-                open_search_scope(app, ScopeTab::Apps, trimmed.to_string(), tx);
-            } else {
-                app.status_banner = Some(format!("No app matching \"{trimmed}\"."));
-            }
-            AppAction::None
-        }
-        "/docs" => {
-            open_search_scope(app, ScopeTab::Docs, rest, tx);
-            AppAction::None
-        }
-        "/images" => {
-            open_search_scope(app, ScopeTab::Images, rest, tx);
-            AppAction::None
-        }
-        "/img" | "/image" => {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() {
-                app.status_banner =
-                    Some("Usage: /img <path> [question]  (or /images to browse indexed images)".into());
-            } else {
-                let (raw_path, followup) = split_first_path_token(trimmed);
-                let expanded = omafind_core::paths::expand_home(&raw_path);
-                if !expanded.is_file() {
-                    app.status_banner = Some(format!("Image not found: {}", expanded.display()));
-                } else if !omafind_core::extract::is_image_file(&expanded) {
-                    app.status_banner = Some(format!(
-                        "Unsupported image format: {} (png/jpg/webp/gif/bmp)",
-                        expanded.display()
-                    ));
-                } else {
-                    let canon = std::fs::canonicalize(&expanded)
-                        .unwrap_or(expanded)
-                        .to_string_lossy()
-                        .into_owned();
-                    app.mode = UiMode::Chat;
-                    if followup.is_empty() {
-                        app.clear_query();
-                        crate::worker::spawn_local_image_inspect(tx.clone(), canon);
-                    } else {
-                        let prompt = format!("\"{canon}\" {followup}");
-                        trigger_ai_opts(app, prompt, false, false, false, tx);
-                    }
-                }
-            }
-            AppAction::None
-        }
-        "/mail" => {
-            if let Some((tab, q)) = MailFilterTab::from_arg(&rest) {
-                app.mail_filter = tab;
-                open_search_scope(app, ScopeTab::Mail, q, tx);
-            } else {
-                app.mail_filter = MailFilterTab::All;
-                open_search_scope(app, ScopeTab::Mail, rest, tx);
-            }
-            AppAction::None
-        }
-        "/receipts" => {
-            app.mail_filter = MailFilterTab::Receipts;
-            open_search_scope(app, ScopeTab::Mail, rest, tx);
-            AppAction::None
-        }
-        "/digest" => {
-            let days = rest
-                .trim()
-                .trim_end_matches('d')
-                .parse::<u32>()
-                .unwrap_or(7)
-                .clamp(1, 90);
-            app.status_banner = Some(format!("Generating {days}d cross-channel digest…"));
-            spawn_mail_digest(tx.clone(), days);
-            AppAction::None
-        }
-        "/wa" => {
-            open_search_scope(app, ScopeTab::WhatsApp, rest, tx);
-            AppAction::None
-        }
-        "/drafts" => {
-            open_search_scope(app, ScopeTab::Drafts, rest, tx);
-            AppAction::None
-        }
-        "/copy" => {
-            let arg = (!rest.is_empty()).then_some(rest.as_str());
-            copy_current_context(app, arg);
-            AppAction::None
-        }
-        "/plan" => {
-            if rest.is_empty() {
-                app.status_banner = Some("Usage: /plan [--high] <question>".into());
-            } else {
-                let (deep, clean_q) = if let Some(after) = rest
-                    .strip_prefix("--high ")
-                    .or_else(|| rest.strip_prefix("--deep "))
-                    .or_else(|| rest.strip_prefix("deep "))
-                {
-                    (true, after.trim().to_string())
-                } else {
-                    (false, rest.clone())
-                };
-                if clean_q.is_empty() {
-                    app.status_banner = Some("Usage: /plan [--high] <question>".into());
-                } else {
-                    app.record_input_history(&format!("/plan {rest}"));
-                    trigger_ai_opts(app, clean_q, true, true, deep, tx);
-                }
-            }
-            AppAction::None
-        }
-        "/deep" => {
-            if rest.is_empty() {
-                app.status_banner = Some("Usage: /deep <question>".into());
-            } else {
-                app.record_input_history(&rest);
-                trigger_ai(app, rest, true, tx);
-            }
-            AppAction::None
-        }
-        "/roots" => {
-            spawn_roots_command(tx.clone(), rest);
-            AppAction::None
-        }
-        "/reindex" => {
-            spawn_reindex(tx.clone());
-            AppAction::None
-        }
-        "/stats" => {
-            app.show_observability = true;
-            AppAction::None
-        }
-        "/agy" => make_handoff_action(app, (!rest.is_empty()).then_some(rest)),
-        "/clear" | "/new" => {
-            reset_to_landing_clean(app, tx);
-            AppAction::None
-        }
-        "/help" => {
-            app.turns.push(ChatTurn::system_note(
-                "/help",
-                "Commands:\n\
-                 - `/audit [q]` — live monitor of WhatsApp Command Centre triggers, `/ok` gates, traces & responses\n\
-                 - `/history [q]` (`/chats`) — browse, filter, resume, or delete previous chats\n\
-                 - `/screen [region|clear|question]` — zero-flash window, exact doc/tmux, or region capture\n\
-                 - `/apps [q]` | `/open <name>` — fuzzy-search & launch desktop and Omarchy web apps (`Alt+Enter` from Live Recall)\n\
-                 - `/search [q]`, `/docs`, `/mail [core|reply|receipts|promo]`, `/receipts`, `/wa`, `/drafts` — full-screen index browser (`Ctrl+F`)\n\
-                 - `/digest [days]` — zero-LLM cross-channel digest across Email & WhatsApp (awaiting replies, active chats, receipts)\n\
-                 - `/contacts [q]` — inspect unified Email + WhatsApp contact graph & aliases\n\
-                 - `/protocols [q]` (`/p edit <name>`, `/p new <name>`) — browse, edit (`$EDITOR`), or create TOML recipes\n\
-                 - `/p [--dry-run] <name> [note]` — execute or dry-run a composable TOML protocol\n\
-                 - `/drafts` — review, edit (`$EDITOR`), or send pending email & WhatsApp drafts\n\
-                 - `/copy [code|all]` — copy selection, active split pane, latest answer, code block, or full chat (`Ctrl+Y`)\n\
-                 - `/plan [--high] <q>` — zero-PII Gemini 4 Neon DAG planning + local Qwen execution\n\
-                 - `/deep <q>` — force full LLM reasoning (`Ctrl+R` re-runs last turn deeply)\n\
-                 - `/roots` | `/roots add ~/path` | `/roots remove ~/path` — manage indexed folders\n\
-                 - `/reindex` — scan configured folders now\n\
-                 - `/stats` — observability & index health (`Ctrl+O`)\n\
-                 - `/agy [task]` — hand off full session to Antigravity CLI (`Ctrl+G`)\n\
-                 - `/new` | `/clear` — clear back to home (`Ctrl+L`)   ·   `/quit` — exit (`Ctrl+C`)\n\n\
-                 Shortcuts:\n\
-                 - `Ctrl+L` clear to home   ·   `Alt+←` back   ·   `Esc` fold/back/quit (on home)\n\
-                 - `Drag` / `Double-click` select & copy   ·   `Ctrl+Y` copy view   ·   `Ctrl+S` sources\n\
-                 - `Ctrl+T` trace/plan   ·   `Ctrl+F` browse   ·   `Alt+H` / `F1` inline hints   ·   `↑`/`↓` scroll/history   ·   `Ctrl+W` del word",
-            ));
-            app.chat_auto_scroll = true;
-            AppAction::None
-        }
-        "/quit" | "/exit" => AppAction::Quit,
-        _ => {
-            app.status_banner = Some(format!("Unknown command '{cmd}'. Type /help."));
-            AppAction::None
-        }
-    }
-}
-
-fn open_search_scope(
-    app: &mut AppState,
-    scope: ScopeTab,
-    query: String,
-    tx: &mpsc::UnboundedSender<WorkerEvent>,
-) {
-    app.sources_view = false;
-    app.confirm_prune_promo = false;
-    app.select_first_hit_on_results = false;
-    app.nav_back = Some(app.mode);
-    app.mode = UiMode::Search;
-    app.scope = scope;
-    app.set_query_text(query);
-    trigger_search(app, tx);
-}
-
-fn make_handoff_action(app: &AppState, override_query: Option<String>) -> AppAction {
-    let query = override_query
-        .or_else(|| {
-            let trimmed = app.query.trim();
-            (!trimmed.is_empty() && !trimmed.starts_with('/')).then(|| trimmed.to_string())
-        })
-        .or_else(|| {
-            app.turns
-                .iter()
-                .rev()
-                .find(|t| !t.is_system_note)
-                .map(|t| t.query.clone())
-        })
-        .unwrap_or_default();
-
-    AppAction::HandoffAgy {
-        query,
-        transcript: app.format_transcript_for_handoff(),
-        screen_context: app.screen_context_text.clone(),
-    }
-}
 
 pub fn schedule_search(app: &mut AppState) {
     // Typing in Search turns the pinned Sources list back into a normal live search.
@@ -2441,22 +1443,6 @@ pub fn trigger_search(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent
     ));
 }
 
-fn split_first_path_token(s: &str) -> (String, String) {
-    let trimmed = s.trim_start();
-    if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
-        let inner = &trimmed[q.len_utf8()..];
-        if let Some(end) = inner.find(q) {
-            return (
-                inner[..end].to_string(),
-                inner[end + q.len_utf8()..].trim().to_string(),
-            );
-        }
-    }
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => (trimmed[..idx].to_string(), trimmed[idx..].trim().to_string()),
-        None => (trimmed.to_string(), String::new()),
-    }
-}
 
 pub fn trigger_ai(
     app: &mut AppState,
@@ -2564,7 +1550,7 @@ fn load_selected_preview_inner(
 mod tests {
     use super::*;
     use crate::state::TuiLaunchOptions;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 
     #[tokio::test]
     async fn sources_drawer_keyboard_focus_opens_thread_inspector_and_releases_on_typing() {

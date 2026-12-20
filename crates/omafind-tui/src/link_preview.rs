@@ -159,6 +159,30 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
             let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            // IPv4-compatible IPv6 (`::a.b.c.d`, deprecated) — check embedded IPv4!
+            if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+                && (segs[6] != 0 || segs[7] > 1)
+            {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_public_ipv4(embedded);
+            }
+            // 6to4 (`2002:aabb:ccdd::/48`) — check embedded IPv4!
+            if segs[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    (segs[1] & 0xff) as u8,
+                    (segs[2] >> 8) as u8,
+                    (segs[2] & 0xff) as u8,
+                );
+                return is_public_ipv4(embedded);
+            }
             let is_nat64_well_known = segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && segs[2] == 0
@@ -181,6 +205,8 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 && !is_link_local
                 && !is_site_local
                 && !is_doc
+                && !is_discard
+                && !is_teredo
         }
     }
 }
@@ -245,6 +271,7 @@ pub(crate) async fn fetch_public_https_checked(
 
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(user_agent);
 

@@ -289,7 +289,7 @@ pub fn copy(app: &mut AppState, ti: usize, si: usize) {
     });
 }
 
-fn open_external(target: &str, is_web: bool) -> Result<(), String> {
+pub(crate) fn open_external(target: &str, is_web: bool) -> Result<(), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err("Invalid external target".into());

@@ -342,30 +342,70 @@ pub async fn edit_draft_in_editor(draft: &DraftRecord) -> Result<DraftRecord, St
     let status = spawn_user_editor(&editor, &tmp)?;
 
     let edited = fs::read_to_string(&tmp).unwrap_or_default();
-    let _ = fs::remove_file(&tmp);
 
     if !status.success() {
-        return Err(format!("Editor '{editor}' exited with non-zero status"));
+        return Err(format!(
+            "Editor '{editor}' exited with non-zero status (draft preserved at {})",
+            tmp.display()
+        ));
     }
     if edited == initial {
+        let _ = fs::remove_file(&tmp);
         return Ok(draft.clone());
     }
 
-    let parsed = parse_editable_draft(&edited)?;
-    match send_ipc_request(&DaemonRequest::UpdateDraft {
+    let parsed = parse_editable_draft(&edited).map_err(|e| {
+        format!(
+            "{e} (your edits are preserved at {})",
+            tmp.display()
+        )
+    })?;
+    let updated = match send_ipc_request(&DaemonRequest::UpdateDraft {
         draft_id: draft.draft_id.clone(),
-        to: parsed.to,
-        cc: parsed.cc,
-        subject: parsed.subject,
-        body: parsed.body,
-        attachments: Some(parsed.attachments),
+        to: parsed.to.clone(),
+        cc: parsed.cc.clone(),
+        subject: parsed.subject.clone(),
+        body: parsed.body.clone(),
+        attachments: Some(parsed.attachments.clone()),
     })
-    .await?
+    .await
     {
-        DaemonResponse::DraftUpdated { draft } => Ok(draft),
-        DaemonResponse::Error { message } => Err(message),
-        other => Err(format!("Unexpected daemon response: {other:?}")),
-    }
+        Ok(DaemonResponse::DraftUpdated { draft }) => draft,
+        Ok(DaemonResponse::Error { message }) => {
+            return Err(format!(
+                "{message} (your edits are preserved at {})",
+                tmp.display()
+            ));
+        }
+        Err(ipc_err) if ipc_err.starts_with("Daemon offline") => {
+            let db = IndexDb::open(&db_path()).map_err(|e| {
+                format!("{e} (your edits are preserved at {})", tmp.display())
+            })?;
+            db.update_draft(
+                &draft.draft_id,
+                &parsed.to,
+                &parsed.cc,
+                &parsed.subject,
+                &parsed.body,
+                Some(&parsed.attachments),
+            )
+            .map_err(|e| format!("{e} (your edits are preserved at {})", tmp.display()))?
+        }
+        Err(e) => {
+            return Err(format!(
+                "{e} (your edits are preserved at {})",
+                tmp.display()
+            ));
+        }
+        Ok(other) => {
+            return Err(format!(
+                "Unexpected daemon response: {other:?} (your edits are preserved at {})",
+                tmp.display()
+            ));
+        }
+    };
+    let _ = fs::remove_file(&tmp);
+    Ok(updated)
 }
 
 async fn load_draft(draft_id: &str) -> Result<DraftRecord, String> {

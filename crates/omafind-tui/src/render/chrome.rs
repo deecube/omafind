@@ -172,6 +172,45 @@ pub(super) fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Style::default().fg(t.fg_dim),
             ));
         }
+        UiMode::Memory => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "Memory",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            let n = app.memory_facts.len();
+            left_spans.push(Span::styled(
+                format!("{n} fact{}", if n == 1 { "" } else { "s" }),
+                Style::default().fg(t.fg_dim),
+            ));
+        }
+        UiMode::Desktop => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "Desktop",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            let n = app
+                .desktop_snapshot
+                .as_ref()
+                .map(|s| s.windows.len())
+                .unwrap_or(0);
+            let ws = app
+                .desktop_snapshot
+                .as_ref()
+                .map(|s| format!("ws {} · ", s.active_workspace_name))
+                .unwrap_or_default();
+            left_spans.push(Span::styled(
+                format!("{ws}{n} window{}", if n == 1 { "" } else { "s" }),
+                Style::default().fg(t.fg_dim),
+            ));
+        }
     }
 
     if app.screen_context_text.is_some() {
@@ -534,6 +573,14 @@ pub(super) fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect)
             let n = app.filtered_protocols().len();
             (None, format!("{n} recipe{}  ", if n == 1 { "" } else { "s" }))
         }
+        UiMode::Memory => {
+            let n = app.filtered_memory_facts().len();
+            (None, format!("{n} fact{}  ", if n == 1 { "" } else { "s" }))
+        }
+        UiMode::Desktop => {
+            let n = app.filtered_desktop_windows().len();
+            (None, format!("{n} win{}  ", if n == 1 { "" } else { "s" }))
+        }
     };
 
     let hint_total_chars = right_hint.chars().count() + usize::from(hint_dot.is_some()) * 2;
@@ -593,6 +640,8 @@ pub(super) fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect)
                 "Filter or name a recipe…"
             }
         }
+        UiMode::Memory => "Filter consolidated facts by entity, attribute, value, or source…",
+        UiMode::Desktop => "Filter open Hyprland windows by class, title, or workspace…",
     };
 
     let lead_glyph = if scroll_byte > 0 { "‹" } else { "❯" };
@@ -849,6 +898,22 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ("Ctrl+D/U", "scroll"),
                 ("Ctrl+Y", "copy"),
                 ("Ctrl+R", "reload"),
+                ("Esc", "back"),
+            ],
+            UiMode::Memory => vec![
+                ("↑↓", "select"),
+                ("Alt+C", "consolidate"),
+                ("Ctrl+D/U", "scroll"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+R", "refresh"),
+                ("Esc", "back"),
+            ],
+            UiMode::Desktop => vec![
+                ("Enter", "focus"),
+                ("↑↓", "select"),
+                ("Ctrl+D/U", "scroll"),
+                ("Ctrl+Y", "copy"),
+                ("Ctrl+R", "refresh"),
                 ("Esc", "back"),
             ],
         };

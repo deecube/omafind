@@ -114,7 +114,7 @@ fn send_wl_msg_with_fd(
         );
     }
 
-    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, 0) };
+    let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
     if sent < 0 {
         return Err(format!(
             "Wayland sendmsg(SCM_RIGHTS) failed: {}",
@@ -222,47 +222,48 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
 
+    // Share ONE persistent `EventReader` across all three protocol phases so coalesced events
+    // arriving in the same recv() buffer are never discarded between phases.
+    let mut reader = EventReader::new(&mut stream);
+
     // wl_display.get_registry(2) + wl_display.sync(3)
-    send_wl_msg(&mut stream, WL_DISPLAY_ID, 1, &WL_REGISTRY_ID.to_le_bytes())?;
-    send_wl_msg(&mut stream, WL_DISPLAY_ID, 0, &WL_CALLBACK_ID.to_le_bytes())?;
+    send_wl_msg(reader.stream, WL_DISPLAY_ID, 1, &WL_REGISTRY_ID.to_le_bytes())?;
+    send_wl_msg(reader.stream, WL_DISPLAY_ID, 0, &WL_CALLBACK_ID.to_le_bytes())?;
 
     let mut has_shm = false;
     let mut has_export = false;
     let mut pending_binds: Vec<Vec<u8>> = Vec::new();
 
-    {
-        let mut reader = EventReader::new(&mut stream);
-        loop {
-            let (oid, op, pkt) = reader.next_event()?;
-            if oid == WL_REGISTRY_ID && op == 0 && pkt.len() >= 12 {
-                let global_name = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
-                let str_len = u32::from_le_bytes(pkt[4..8].try_into().unwrap()) as usize;
-                let padded = (str_len + 3) & !3;
-                if pkt.len() >= 8 + padded + 4 && str_len > 0 {
-                    let iface = String::from_utf8_lossy(&pkt[8..8 + str_len - 1]);
-                    let ver =
-                        u32::from_le_bytes(pkt[8 + padded..12 + padded].try_into().unwrap());
-                    if iface == "wl_shm" && !has_shm {
-                        has_shm = true;
-                        let mut p = Vec::new();
-                        p.extend_from_slice(&global_name.to_le_bytes());
-                        pack_wl_string("wl_shm", &mut p);
-                        p.extend_from_slice(&1u32.to_le_bytes());
-                        p.extend_from_slice(&WL_SHM_ID.to_le_bytes());
-                        pending_binds.push(p);
-                    } else if iface == "hyprland_toplevel_export_manager_v1" && !has_export {
-                        has_export = true;
-                        let mut p = Vec::new();
-                        p.extend_from_slice(&global_name.to_le_bytes());
-                        pack_wl_string("hyprland_toplevel_export_manager_v1", &mut p);
-                        p.extend_from_slice(&ver.min(2).to_le_bytes());
-                        p.extend_from_slice(&EXPORT_MGR_ID.to_le_bytes());
-                        pending_binds.push(p);
-                    }
+    loop {
+        let (oid, op, pkt) = reader.next_event()?;
+        if oid == WL_REGISTRY_ID && op == 0 && pkt.len() >= 12 {
+            let global_name = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+            let str_len = u32::from_le_bytes(pkt[4..8].try_into().unwrap()) as usize;
+            let padded = (str_len + 3) & !3;
+            if pkt.len() >= 8 + padded + 4 && str_len > 0 {
+                let iface = String::from_utf8_lossy(&pkt[8..8 + str_len - 1]);
+                let ver =
+                    u32::from_le_bytes(pkt[8 + padded..12 + padded].try_into().unwrap());
+                if iface == "wl_shm" && !has_shm {
+                    has_shm = true;
+                    let mut p = Vec::new();
+                    p.extend_from_slice(&global_name.to_le_bytes());
+                    pack_wl_string("wl_shm", &mut p);
+                    p.extend_from_slice(&1u32.to_le_bytes());
+                    p.extend_from_slice(&WL_SHM_ID.to_le_bytes());
+                    pending_binds.push(p);
+                } else if iface == "hyprland_toplevel_export_manager_v1" && !has_export {
+                    has_export = true;
+                    let mut p = Vec::new();
+                    p.extend_from_slice(&global_name.to_le_bytes());
+                    pack_wl_string("hyprland_toplevel_export_manager_v1", &mut p);
+                    p.extend_from_slice(&ver.min(2).to_le_bytes());
+                    p.extend_from_slice(&EXPORT_MGR_ID.to_le_bytes());
+                    pending_binds.push(p);
                 }
-            } else if oid == WL_CALLBACK_ID && op == 0 {
-                break;
             }
+        } else if oid == WL_CALLBACK_ID && op == 0 {
+            break;
         }
     }
 
@@ -270,7 +271,7 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
         return Err("Compositor does not advertise hyprland_toplevel_export_manager_v1".into());
     }
     for bind_payload in pending_binds {
-        send_wl_msg(&mut stream, WL_REGISTRY_ID, 0, &bind_payload)?;
+        send_wl_msg(reader.stream, WL_REGISTRY_ID, 0, &bind_payload)?;
     }
 
     // hyprland_toplevel_export_manager_v1.capture_toplevel(frame=6, overlay_cursor=0, handle=u32)
@@ -278,42 +279,39 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
     cap_payload.extend_from_slice(&EXPORT_FRAME_ID.to_le_bytes());
     cap_payload.extend_from_slice(&0u32.to_le_bytes());
     cap_payload.extend_from_slice(&handle_u32.to_le_bytes());
-    send_wl_msg(&mut stream, EXPORT_MGR_ID, 0, &cap_payload)?;
+    send_wl_msg(reader.stream, EXPORT_MGR_ID, 0, &cap_payload)?;
 
     let mut chosen_fmt: Option<(u32, u32, u32, u32)> = None;
     let mut y_invert = false;
 
-    {
-        let mut reader = EventReader::new(&mut stream);
-        loop {
-            let (oid, op, pkt) = reader.next_event()?;
-            if oid == EXPORT_FRAME_ID {
-                match op {
-                    0 if pkt.len() >= 16 => {
-                        // buffer(format, width, height, stride)
-                        let fmt = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
-                        let w = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
-                        let h = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
-                        let stride = u32::from_le_bytes(pkt[12..16].try_into().unwrap());
-                        if matches!(
-                            fmt,
-                            WL_SHM_FORMAT_ARGB8888
-                                | WL_SHM_FORMAT_XRGB8888
-                                | WL_SHM_FORMAT_ABGR8888
-                                | WL_SHM_FORMAT_XBGR8888
-                        ) {
-                            chosen_fmt = Some((fmt, w, h, stride));
-                        }
+    loop {
+        let (oid, op, pkt) = reader.next_event()?;
+        if oid == EXPORT_FRAME_ID {
+            match op {
+                0 if pkt.len() >= 16 => {
+                    // buffer(format, width, height, stride)
+                    let fmt = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+                    let w = u32::from_le_bytes(pkt[4..8].try_into().unwrap());
+                    let h = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
+                    let stride = u32::from_le_bytes(pkt[12..16].try_into().unwrap());
+                    if matches!(
+                        fmt,
+                        WL_SHM_FORMAT_ARGB8888
+                            | WL_SHM_FORMAT_XRGB8888
+                            | WL_SHM_FORMAT_ABGR8888
+                            | WL_SHM_FORMAT_XBGR8888
+                    ) {
+                        chosen_fmt = Some((fmt, w, h, stride));
                     }
-                    2 if pkt.len() >= 4 => {
-                        // flags(flags)
-                        let flags = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
-                        y_invert = (flags & 1) != 0;
-                    }
-                    4 => return Err("Compositor failed window capture".into()),
-                    6 => break, // buffer_done
-                    _ => {}
                 }
+                2 if pkt.len() >= 4 => {
+                    // flags(flags)
+                    let flags = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+                    y_invert = (flags & 1) != 0;
+                }
+                4 => return Err("Compositor failed window capture".into()),
+                6 => break, // buffer_done
+                _ => {}
             }
         }
     }
@@ -334,7 +332,7 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
     let mut pool_payload = Vec::with_capacity(8);
     pool_payload.extend_from_slice(&WL_SHM_POOL_ID.to_le_bytes());
     pool_payload.extend_from_slice(&(byte_size as i32).to_le_bytes());
-    send_wl_msg_with_fd(&stream, WL_SHM_ID, 0, &pool_payload, memfd.fd)?;
+    send_wl_msg_with_fd(reader.stream, WL_SHM_ID, 0, &pool_payload, memfd.fd)?;
 
     // wl_shm_pool.create_buffer(buffer_id=8, offset=0, width, height, stride, format)
     let mut buf_payload = Vec::with_capacity(24);
@@ -344,31 +342,29 @@ pub fn capture_hyprland_window_buffer(address_hex: &str) -> Result<RawWindowFram
     buf_payload.extend_from_slice(&(height as i32).to_le_bytes());
     buf_payload.extend_from_slice(&(stride as i32).to_le_bytes());
     buf_payload.extend_from_slice(&format.to_le_bytes());
-    send_wl_msg(&mut stream, WL_SHM_POOL_ID, 0, &buf_payload)?;
+    send_wl_msg(reader.stream, WL_SHM_POOL_ID, 0, &buf_payload)?;
 
     // hyprland_toplevel_export_frame_v1.copy(buffer=8, ignore_damage=1)
     let mut copy_payload = Vec::with_capacity(8);
     copy_payload.extend_from_slice(&WL_BUFFER_ID.to_le_bytes());
     copy_payload.extend_from_slice(&1i32.to_le_bytes());
-    send_wl_msg(&mut stream, EXPORT_FRAME_ID, 0, &copy_payload)?;
+    send_wl_msg(reader.stream, EXPORT_FRAME_ID, 0, &copy_payload)?;
 
-    {
-        let mut reader = EventReader::new(&mut stream);
-        loop {
-            let (oid, op, pkt) = reader.next_event()?;
-            if oid == EXPORT_FRAME_ID {
-                match op {
-                    2 if pkt.len() >= 4 => {
-                        let flags = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
-                        y_invert = (flags & 1) != 0;
-                    }
-                    3 => break, // ready
-                    4 => return Err("Compositor failed copying window frame".into()),
-                    _ => {}
+    loop {
+        let (oid, op, pkt) = reader.next_event()?;
+        if oid == EXPORT_FRAME_ID {
+            match op {
+                2 if pkt.len() >= 4 => {
+                    let flags = u32::from_le_bytes(pkt[0..4].try_into().unwrap());
+                    y_invert = (flags & 1) != 0;
                 }
+                3 => break, // ready
+                4 => return Err("Compositor failed copying window frame".into()),
+                _ => {}
             }
         }
     }
+    drop(reader);
 
     let ptr = unsafe {
         libc::mmap(

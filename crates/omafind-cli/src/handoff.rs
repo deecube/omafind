@@ -611,7 +611,12 @@ fn find_foot_server_socket() -> Option<PathBuf> {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if s.starts_with("foot-") && s.ends_with(".sock") {
-            return Some(entry.path());
+            let path = entry.path();
+            // Probe socket liveness so stale `foot-*.sock` files from crashed sessions never
+            // hijack `SUPER + SPACE` HUD launch.
+            if UnixStream::connect(&path).is_ok() {
+                return Some(path);
+            }
         }
     }
     None

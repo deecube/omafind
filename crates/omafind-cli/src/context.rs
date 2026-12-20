@@ -463,8 +463,54 @@ fn capture_tmux_scrollback(chain: &[i32]) -> Option<String> {
     }
     let start = non_empty.len().saturating_sub(65);
     let joined = non_empty[start..].join("\n");
-    let scrubbed: String = redact_secrets(&joined).chars().take(3500).collect();
+    let scrubbed = compact_screen_text(&joined, 2800);
     (!scrubbed.is_empty()).then_some(scrubbed)
+}
+
+/// Compacts raw terminal/OCR screen captures (MiniMax Code §3.6): drops empty/separator chrome,
+/// collapses consecutive duplicate lines (`line (×N)`), redacts secrets, and appends an explicit
+/// omission notice when exceeding `max_chars`.
+fn compact_screen_text(raw: &str, max_chars: usize) -> String {
+    let is_decorative = |l: &str| -> bool {
+        l.chars().count() >= 6
+            && l.chars().all(|c| {
+                matches!(
+                    c,
+                    '-' | '=' | '_' | '~' | '─' | '━' | '═' | '│' | '┃' | '┌' | '┐' | '└' | '┘'
+                        | '├' | '┤' | '┬' | '┴' | '┼' | '·' | '•' | ' '
+                )
+            })
+    };
+    let mut lines: Vec<(String, usize)> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end();
+        let core = trimmed.trim();
+        if core.is_empty() || is_decorative(core) {
+            continue;
+        }
+        if let Some((prev, count)) = lines.last_mut() {
+            if prev == trimmed {
+                *count += 1;
+                continue;
+            }
+        }
+        lines.push((trimmed.to_string(), 1));
+    }
+    let rendered: Vec<String> = lines
+        .into_iter()
+        .map(|(l, n)| if n > 1 { format!("{l} (×{n})") } else { l })
+        .collect();
+    let scrubbed = redact_secrets(&rendered.join("\n"));
+    let total_chars = scrubbed.chars().count();
+    if total_chars <= max_chars {
+        scrubbed
+    } else {
+        let head: String = scrubbed.chars().take(max_chars).collect();
+        format!(
+            "{head}\n[truncated — {} chars omitted]",
+            total_chars - max_chars
+        )
+    }
 }
 
 fn is_readable_doc_path(path: &Path, home: &Path) -> bool {
@@ -505,6 +551,7 @@ fn inspect_open_document(
     class_lower: &str,
     terminal_fg_pid: Option<i32>,
     tree: &ProcTree,
+    allow_private: bool,
 ) -> Option<(String, String, bool)> {
     if root_pid <= 1 {
         return None;
@@ -600,7 +647,7 @@ fn inspect_open_document(
             Some(1),
             Some(3500),
             true,
-            false,
+            allow_private,
             cfg.indexer.max_file_size_mb,
         ) {
             if !doc.content.trim().is_empty() {
@@ -640,13 +687,8 @@ fn run_tuned_tesseract(image_bytes: &[u8]) -> Option<String> {
         image_bytes,
     )?;
 
-    let cleaned: String = String::from_utf8_lossy(&tess_bytes)
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let scrubbed: String = redact_secrets(&cleaned).chars().take(4000).collect();
+    let raw_ocr = String::from_utf8_lossy(&tess_bytes);
+    let scrubbed = compact_screen_text(&raw_ocr, 3000);
     (!scrubbed.is_empty()).then_some(scrubbed)
 }
 
@@ -956,7 +998,20 @@ pub fn capture_region_context() -> ScreenContextPayload {
 /// - Zero-flash native Wayland offscreen window buffer capture (no window stashing or flicker!)
 /// - Exact-text-first extraction (`tmux` scrollback, open local docs/PDFs, selection, clipboard)
 /// - Tuned in-process PGM -> Tesseract OCR fallback when needed
+///
+/// Defaults to `allow_private = false` for open-document reads so private-local files are never
+/// surfaced unless the caller explicitly authorizes local-private access.
 pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenContextPayload {
+    capture_screen_context_with_policy(behind_overlay, do_ocr, false)
+}
+
+/// Captures on-demand Wayland screen context with an explicit `allow_private` policy flag for
+/// Layer 2 open-document reads.
+pub fn capture_screen_context_with_policy(
+    behind_overlay: bool,
+    do_ocr: bool,
+    allow_private: bool,
+) -> ScreenContextPayload {
     let monitors = run_json_cmd("hyprctl", &["monitors", "-j"])
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default();
@@ -1045,8 +1100,21 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
         .unwrap_or("")
         .to_string();
 
-    if is_sensitive_window(&cls, &title) {
-        let label = if !cls.is_empty() { &cls } else { &title };
+    let init_cls = target
+        .and_then(|t| t.get("initialClass"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let init_title = target
+        .and_then(|t| t.get("initialTitle"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    if is_sensitive_window(&cls, &title) || is_sensitive_window(init_cls, init_title) {
+        let label = if !cls.is_empty() {
+            cls.as_str()
+        } else {
+            "sensitive window"
+        };
         return ScreenContextPayload {
             blocked: true,
             reason: Some(format!("Sensitive window protected ({label})")),
@@ -1054,7 +1122,7 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
             capture_method: None,
             window: Some(ScreenWindowInfo {
                 class_name: cls,
-                title,
+                title: "[REDACTED SENSITIVE WINDOW]".to_string(),
                 workspace: None,
             }),
             visible_windows: None,
@@ -1105,7 +1173,7 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
     // Layer 2: Exact local document/PDF extraction from open file descriptors & cmdline.
     let (document_path, document_excerpt, doc_is_complete) =
         if let (Some(pid), Some(ref tree)) = (target_pid, &proc_tree) {
-            match inspect_open_document(pid, &cls_lower, terminal_fg_pid, tree) {
+            match inspect_open_document(pid, &cls_lower, terminal_fg_pid, tree, allow_private) {
                 Some((p, excerpt, complete)) => (Some(p), Some(excerpt), complete),
                 None => (None, None, false),
             }
@@ -1154,12 +1222,16 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
         .filter_map(|c| {
             let c_cls = c.get("class").and_then(Value::as_str).unwrap_or("");
             let c_title = c.get("title").and_then(Value::as_str).unwrap_or("");
-            if is_sensitive_window(c_cls, c_title) {
+            let c_init_cls = c.get("initialClass").and_then(Value::as_str).unwrap_or("");
+            let c_init_title = c.get("initialTitle").and_then(Value::as_str).unwrap_or("");
+            if is_sensitive_window(c_cls, c_title)
+                || is_sensitive_window(c_init_cls, c_init_title)
+            {
                 return None;
             }
             Some(ScreenWindowInfo {
                 class_name: c_cls.to_string(),
-                title: c_title.to_string(),
+                title: redact_secrets(c_title),
                 workspace: None,
             })
         })
@@ -1169,7 +1241,7 @@ pub fn capture_screen_context(behind_overlay: bool, do_ocr: bool) -> ScreenConte
     let window = if !cls.is_empty() || !title.is_empty() {
         Some(ScreenWindowInfo {
             class_name: cls,
-            title,
+            title: redact_secrets(&title),
             workspace: target
                 .and_then(|t| t.pointer("/workspace/name"))
                 .and_then(Value::as_str)
@@ -1237,6 +1309,17 @@ mod tests {
         let (sock, pane) = parse_tmux_env(env);
         assert_eq!(sock.as_deref(), Some("/tmp/tmux-1000/default"));
         assert_eq!(pane.as_deref(), Some("%3"));
+    }
+
+    #[test]
+    fn compact_screen_text_strips_chrome_collapses_dupes_and_notes_truncation() {
+        let raw = "──────────\n\nline ok\nline ok\nline ok\n========\nend";
+        let out = compact_screen_text(raw, 200);
+        assert_eq!(out, "line ok (×3)\nend");
+
+        let long = "abcdefghij".repeat(5);
+        let clipped = compact_screen_text(&long, 12);
+        assert!(clipped.starts_with("abcdefghijab\n[truncated — 38 chars omitted]"));
     }
 
     #[test]

@@ -291,9 +291,6 @@ where
                         turn.streaming = false;
                         turn.invalidate_cache();
                     }
-                    if let Some(snapshot) = app.build_persisted_chat_thread() {
-                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
-                    }
                     needs_redraw = true;
                 }
             } else if !has_unrevealed {
@@ -304,9 +301,6 @@ where
                     if let Some(turn) = app.active_streaming_turn_mut() {
                         turn.streaming = false;
                         turn.invalidate_cache();
-                    }
-                    if let Some(snapshot) = app.build_persisted_chat_thread() {
-                        app.save_task = Some(worker::spawn_save_chat_thread(snapshot));
                     }
                     needs_redraw = true;
                 } else if last_anim_tick.elapsed() >= Duration::from_millis(SPINNER_FRAME_MS) {
@@ -804,16 +798,13 @@ fn apply_worker_event(
                 app.confirm_unsub_msg_id = None;
                 if mode == "browser" {
                     if let Some(ref u) = url {
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg(u)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        app.status_banner = Some(format!(
-                            "Opened unsubscribe page: {}",
-                            crate::link_preview::clean_display_url(u)
-                        ));
+                        app.status_banner = Some(match crate::sources_nav::open_external(u, true) {
+                            Ok(()) => format!(
+                                "Opened unsubscribe page: {}",
+                                crate::link_preview::clean_display_url(u)
+                            ),
+                            Err(e) => format!("Unsubscribe link blocked: {e}"),
+                        });
                     } else {
                         app.status_banner = Some(summary);
                     }
@@ -1073,42 +1064,44 @@ fn apply_worker_event(
             local_images,
             web_images,
         } => {
-            if let Some(turn) = find_turn_mut(app, gen) {
-                for p in local_images {
-                    if !turn.images.iter().any(|img| img.source == p) {
-                        let caption = std::path::Path::new(&p)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&p)
-                            .to_string();
-                        turn.images.push(state::ChatTurnImage {
-                            source: p,
-                            caption,
-                            is_remote: false,
-                            loaded: None,
-                            error: None,
-                        });
+            if gen == app.ai_gen {
+                if let Some(turn) = find_turn_mut(app, gen) {
+                    for p in local_images {
+                        if !turn.images.iter().any(|img| img.source == p) {
+                            let caption = std::path::Path::new(&p)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&p)
+                                .to_string();
+                            turn.images.push(state::ChatTurnImage {
+                                source: p,
+                                caption,
+                                is_remote: false,
+                                loaded: None,
+                                error: None,
+                            });
+                        }
                     }
-                }
-                for url in web_images {
-                    if !turn.images.iter().any(|img| img.source == url) {
-                        let caption = url
-                            .split('?')
-                            .next()
-                            .and_then(|u| u.rsplit('/').next())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("web image")
-                            .to_string();
-                        turn.images.push(state::ChatTurnImage {
-                            source: url,
-                            caption,
-                            is_remote: true,
-                            loaded: None,
-                            error: None,
-                        });
+                    for url in web_images {
+                        if !turn.images.iter().any(|img| img.source == url) {
+                            let caption = url
+                                .split('?')
+                                .next()
+                                .and_then(|u| u.rsplit('/').next())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("web image")
+                                .to_string();
+                            turn.images.push(state::ChatTurnImage {
+                                source: url,
+                                caption,
+                                is_remote: true,
+                                loaded: None,
+                                error: None,
+                            });
+                        }
                     }
+                    turn.invalidate_cache();
                 }
-                turn.invalidate_cache();
             }
         }
         WorkerEvent::ChatImageLoaded {
@@ -1116,11 +1109,12 @@ fn apply_worker_event(
             source,
             result,
         } => {
-            let mut updated = false;
+            let mut any_updated = false;
             for turn in &mut app.turns {
                 if gen != 0 && turn.gen != gen {
                     continue;
                 }
+                let mut turn_updated = false;
                 for img in &mut turn.images {
                     if img.source == source {
                         match &result {
@@ -1132,14 +1126,15 @@ fn apply_worker_event(
                                 img.error = Some(err.clone());
                             }
                         }
-                        updated = true;
+                        turn_updated = true;
                     }
                 }
-                if updated {
+                if turn_updated {
                     turn.invalidate_cache();
+                    any_updated = true;
                 }
             }
-            if updated {
+            if any_updated {
                 app.sixel_dirty = true;
             }
         }
@@ -1173,6 +1168,11 @@ fn apply_worker_event(
         WorkerEvent::AiFinished {
             gen,
             elapsed_ms,
+            final_answer,
+            route_label,
+            model_label,
+            local_sources,
+            web_sources,
             created_draft,
             memory,
         } => {
@@ -1184,8 +1184,41 @@ fn apply_worker_event(
                     if let Some(ref mut plan) = turn.plan {
                         plan.synth_status = omafind_core::agent::PlanStepStatus::Completed;
                     }
-                    if created_draft.is_some() || turn.answer.contains("<omafind_draft>") {
+                    if !route_label.is_empty() {
+                        turn.route_label = route_label;
+                    }
+                    if !model_label.is_empty() {
+                        turn.model_label = model_label;
+                    }
+                    if !local_sources.is_empty() {
+                        turn.local_sources = local_sources;
+                    }
+                    if !web_sources.is_empty() {
+                        turn.web_sources = web_sources;
+                    }
+                    // Reconcile the post-processed authoritative answer (phantom citations
+                    // stripped, inline draft block removed, fallback summary populated) so UI
+                    // rendering and SQLCipher persistence stay 100% consistent with agent audit.
+                    if !final_answer.is_empty() || created_draft.is_some() {
+                        let clean_final = omafind_core::ai::strip_inline_draft(&final_answer);
+                        if clean_final != turn.answer {
+                            turn.answer = clean_final;
+                            // Clamp `revealed_bytes` safely on a UTF-8 char boundary.
+                            let mut rev = turn.revealed_bytes.min(turn.answer.len());
+                            while rev > 0 && !turn.answer.is_char_boundary(rev) {
+                                rev -= 1;
+                            }
+                            turn.revealed_bytes = rev;
+                            turn.invalidate_cache();
+                        }
+                    } else if turn.answer.contains("<omafind_draft>") {
                         turn.answer = omafind_core::ai::strip_inline_draft(&turn.answer);
+                        let mut rev = turn.revealed_bytes.min(turn.answer.len());
+                        while rev > 0 && !turn.answer.is_char_boundary(rev) {
+                            rev -= 1;
+                        }
+                        turn.revealed_bytes = rev;
+                        turn.invalidate_cache();
                     }
                     if created_draft.is_some() {
                         turn.created_draft = created_draft;
@@ -1397,6 +1430,56 @@ fn apply_worker_event(
                 }
             } else {
                 app.protocols_selected = app.protocols_selected.min(filtered.len() - 1);
+            }
+        }
+        WorkerEvent::MemoryFactsLoaded { facts } => {
+            let prev_id = app.selected_memory_fact().map(|f| f.id.clone());
+            app.memory_facts = facts;
+            app.memory_loaded = true;
+            let filtered = app.filtered_memory_facts();
+            if filtered.is_empty() {
+                app.memory_selected = 0;
+                app.memory_preview_scroll = 0;
+            } else if let Some(ref pid) = prev_id {
+                if let Some(pos) = filtered.iter().position(|f| &f.id == pid) {
+                    app.memory_selected = pos;
+                } else {
+                    app.memory_selected = app.memory_selected.min(filtered.len() - 1);
+                    app.memory_preview_scroll = 0;
+                }
+            } else {
+                app.memory_selected = app.memory_selected.min(filtered.len() - 1);
+            }
+        }
+        WorkerEvent::MemoryConsolidated { summary } => {
+            app.status_banner = Some(summary);
+        }
+        WorkerEvent::DesktopStateLoaded { result } => {
+            let prev_addr = app.selected_desktop_window().map(|w| w.address.clone());
+            app.desktop_loaded = true;
+            match result {
+                Ok(snap) => {
+                    app.desktop_snapshot = Some(snap);
+                    app.desktop_error = None;
+                }
+                Err(err) => {
+                    app.desktop_snapshot = None;
+                    app.desktop_error = Some(err);
+                }
+            }
+            let filtered = app.filtered_desktop_windows();
+            if filtered.is_empty() {
+                app.desktop_selected = 0;
+                app.desktop_preview_scroll = 0;
+            } else if let Some(ref addr) = prev_addr {
+                if let Some(pos) = filtered.iter().position(|w| &w.address == addr) {
+                    app.desktop_selected = pos;
+                } else {
+                    app.desktop_selected = app.desktop_selected.min(filtered.len() - 1);
+                    app.desktop_preview_scroll = 0;
+                }
+            } else {
+                app.desktop_selected = app.desktop_selected.min(filtered.len() - 1);
             }
         }
         WorkerEvent::MailDigestLoaded { digest } => {

@@ -380,11 +380,16 @@ pub async fn cmd_setup(non_interactive: bool) -> Result<(), String> {
             if extra.trim().is_empty() {
                 break;
             }
-            let tier_raw = prompt_line(
-                "Sensitivity for this folder [workspace / private_local]",
-                Some("workspace"),
-            );
-            let sens = Sensitivity::from_str_loose(&tier_raw);
+            let sens = loop {
+                let tier_raw = prompt_line(
+                    "Sensitivity for this folder [workspace / private_local / public]",
+                    Some("workspace"),
+                );
+                match Sensitivity::parse_strict(&tier_raw) {
+                    Ok(s) => break s,
+                    Err(e) => println!("  {} {e}", yellow("[warn]")),
+                }
+            };
             match crate::add_indexed_root(&extra, sens) {
                 Ok(msg) => println!("  {} {msg}", green("[ok]")),
                 Err(e) => println!("  {} {e}", yellow("[warn]")),

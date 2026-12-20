@@ -264,15 +264,21 @@ fn try_pipe_clipboard(bin: &str, args: &[&str], text: &str) -> bool {
                 }
                 drop(stdin);
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(240);
+            // Clipboard daemons (`wl-copy`, `xclip`, `xsel`) intentionally stay alive after
+            // reading stdin to serve X11/Wayland paste requests until another owner takes over.
+            // Wait briefly to catch immediate exit failures (missing display / invalid flags);
+            // if still running cleanly after 80ms, report success and let this thread reap it
+            // naturally when ownership ends rather than killing our own clipboard content!
+            let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => return status.success(),
                     Ok(None) => {
-                        if std::time::Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return false;
+                        if std::time::Instant::now() >= probe_deadline {
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            return true;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }

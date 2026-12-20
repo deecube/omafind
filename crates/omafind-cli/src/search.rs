@@ -85,6 +85,7 @@ pub async fn run_search_messages(
         archived,
         allow_private: include_private,
         limit,
+        prefer_recent: false,
     };
     match send_ipc_request(&req).await {
         Ok(DaemonResponse::MessageResults { hits }) => Ok(hits),
@@ -100,6 +101,7 @@ pub async fn run_search_messages(
                     archived,
                     allow_private: include_private,
                     limit,
+                    order: Default::default(),
                 },
             )
         }

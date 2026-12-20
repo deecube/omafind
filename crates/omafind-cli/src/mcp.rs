@@ -1,7 +1,7 @@
 //! Hardened concurrent stdio MCP server (JSON-RPC 2.0) with typed tool inputs,
 //! direct in-process screen context capture, centralized audit logging, and `-32700` parse errors.
 
-use crate::context::capture_screen_context;
+use crate::context::capture_screen_context_with_policy;
 use crate::search::{run_read, run_search_docs, run_search_messages};
 use omafind_core::audit::append_audit;
 use omafind_core::config::{load_or_init_config, OmafindConfig};
@@ -17,6 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +105,47 @@ struct SendEmailDraftArgs {
     draft_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchMemoryArgs {
+    #[serde(default)]
+    query: String,
+    #[serde(default = "default_limit_10")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MailTriageArgs {
+    #[serde(default = "default_triage_mode")]
+    mode: String,
+    #[serde(default = "default_since_days_7")]
+    since_days: u32,
+    #[serde(default = "default_limit_10")]
+    limit: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListContactsArgs {
+    #[serde(default)]
+    query: String,
+    #[serde(default = "default_limit_15")]
+    limit: usize,
+}
+
+fn default_triage_mode() -> String {
+    "digest".to_string()
+}
+
+fn default_since_days_7() -> u32 {
+    7
+}
+
+fn default_limit_15() -> usize {
+    15
+}
+
 fn default_true() -> bool {
     true
 }
@@ -120,13 +165,24 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_get_screen_context",
                 "title": "Get Screen Context",
-                "description": "Capture the currently visible Wayland window (or window behind overlay), terminal working directory/command, active primary selection, visible windows, and in-memory dark-mode OCR text. Automatically blocks password managers and private browser windows.",
+                "description": "Capture active Wayland window (or behind overlay), terminal cwd/cmd, selection, and OCR text. Blocks password managers/private windows.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "behind": { "type": "boolean", "description": "Ignore active omafind overlay and inspect visible workspace window behind it (default true)." },
-                        "include_ocr": { "type": "boolean", "description": "Run zero-flash native Wayland offscreen capture + OCR when exact text isn't available (default true)." }
+                        "behind": { "type": "boolean", "description": "Inspect window behind omafind overlay (default true)." },
+                        "include_ocr": { "type": "boolean", "description": "Offscreen OCR fallback (default true)." }
                     },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_desktop_state",
+                "title": "Get Hyprland Desktop State",
+                "description": "Inspect open Hyprland workspaces and windows in a compact structured snapshot (read-only; redacts password managers and private windows).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": true, "openWorldHint": false }
@@ -134,18 +190,17 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_search_documents",
                 "title": "Search Personal Documents",
-                "description": "Full-text BM25 + semantic search across indexed Markdown notes, PDFs, text, and code files. Returns ranked line ranges and bounded snippets inside <untrusted_context> delimiters.",
+                "description": "Hybrid BM25+semantic search over indexed Markdown, PDF, text, and code files.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Keywords or phrase to search inside document contents and titles." },
-                        "path_prefix": { "type": "string", "description": "Optional directory prefix filter such as '~/Desktop' or '~/Documents/Notes'." },
+                        "query": { "type": "string", "description": "Keywords or phrase." },
+                        "path_prefix": { "type": "string", "description": "Dir prefix (e.g. ~/Documents)." },
                         "file_types": {
                             "type": "array",
-                            "items": { "type": "string", "enum": ["markdown", "pdf", "text", "code"] },
-                            "description": "Optional source_type filter."
+                            "items": { "type": "string", "enum": ["markdown", "pdf", "text", "code"] }
                         },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum number of documents to return (default 10)." }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Default 10." }
                     },
                     "required": ["query"],
                     "additionalProperties": false
@@ -155,13 +210,13 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_read_document",
                 "title": "Read Personal Document",
-                "description": "Read a bounded text slice from a local file or PDF (extracted cleanly via pdftotext). Enforces secret path blocking and sensitivity rules.",
+                "description": "Read a bounded slice from a local file or PDF (respects secret blocks).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Absolute or ~-prefixed path to the document." },
-                        "start_line": { "type": "integer", "minimum": 1, "description": "1-based start line (default 1)." },
-                        "max_chars": { "type": "integer", "minimum": 200, "maximum": 32000, "description": "Maximum characters to return (default 12000)." }
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer", "minimum": 1, "description": "Default 1." },
+                        "max_chars": { "type": "integer", "minimum": 200, "maximum": 32000, "description": "Default 12000." }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -171,15 +226,15 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_search_messages",
                 "title": "Search Personal Messages & Emails",
-                "description": "Full-text + semantic search across synced emails and WhatsApp messages in the local index. Respects privacy sensitivity policy and returns redacted snippets inside <untrusted_context> tags.",
+                "description": "Hybrid search across synced emails and WhatsApp messages (privacy-filtered).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Keywords to search inside subject, sender, chat/folder, or body." },
-                        "source": { "type": "string", "enum": ["all", "email", "whatsapp"], "description": "Connector source filter (default all)." },
-                        "sender": { "type": "string", "description": "Optional substring filter on sender name, phone, or email." },
-                        "since_days": { "type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional lookback window in days." },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum number of messages to return (default 10)." }
+                        "query": { "type": "string" },
+                        "source": { "type": "string", "enum": ["all", "email", "whatsapp"], "description": "Default all." },
+                        "sender": { "type": "string" },
+                        "since_days": { "type": "integer", "minimum": 1, "maximum": 3650 },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Default 10." }
                     },
                     "required": ["query"],
                     "additionalProperties": false
@@ -189,12 +244,12 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_query_private",
                 "title": "Query Private Context Locally (Ollama Distillation)",
-                "description": "Safely ask a question about private_local emails, WhatsApp chats, or tax/private folders using local Ollama on-device without leaking raw private messages into cloud context.",
+                "description": "Answer a question over private_local mail/WhatsApp/files locally via Ollama without leaking raw PII to cloud.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "question": { "type": "string", "description": "Specific factual question to answer locally using Ollama." },
-                        "max_sources": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Maximum local chunks/messages inspected (default 4)." }
+                        "question": { "type": "string" },
+                        "max_sources": { "type": "integer", "minimum": 1, "maximum": 6, "description": "Default 4." }
                     },
                     "required": ["question"],
                     "additionalProperties": false
@@ -204,12 +259,12 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_get_thread",
                 "title": "Get Message Thread",
-                "description": "Retrieve chronological messages belonging to an email/message thread_id.",
+                "description": "Fetch chronological messages for a thread_id.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "thread_id": { "type": "string", "description": "Thread identifier returned by omafind_search_messages." },
-                        "max_messages": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum messages in chronological order (default 20)." }
+                        "thread_id": { "type": "string" },
+                        "max_messages": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 20." }
                     },
                     "required": ["thread_id"],
                     "additionalProperties": false
@@ -219,16 +274,16 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_create_email_draft",
                 "title": "Create Email Draft",
-                "description": "Create a local email draft for review without sending it. Validates attachment paths against security exclusions and returns a draft_id and rendered preview.",
+                "description": "Create an unsent local email draft (validates attachments).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "to": { "type": "array", "items": { "type": "string" }, "description": "Recipient email addresses." },
-                        "cc": { "type": "array", "items": { "type": "string" }, "description": "Optional CC recipients." },
-                        "subject": { "type": "string", "description": "Email subject line." },
-                        "body": { "type": "string", "description": "Plain-text email body." },
-                        "attachments": { "type": "array", "items": { "type": "string" }, "description": "Optional local file paths to attach (validated against secret exclusions)." },
-                        "reply_to_message_id": { "type": "string", "description": "Optional RFC Message-ID or internal message id being replied to." }
+                        "to": { "type": "array", "items": { "type": "string" } },
+                        "cc": { "type": "array", "items": { "type": "string" } },
+                        "subject": { "type": "string" },
+                        "body": { "type": "string" },
+                        "attachments": { "type": "array", "items": { "type": "string" } },
+                        "reply_to_message_id": { "type": "string" }
                     },
                     "required": ["to", "subject", "body"],
                     "additionalProperties": false
@@ -238,14 +293,14 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_create_whatsapp_draft",
                 "title": "Create WhatsApp Draft",
-                "description": "Create a local WhatsApp message draft for review without sending it. Requires [connectors.whatsapp] read_only = false and returns a draft_id for explicit human confirmation.",
+                "description": "Create an unsent WhatsApp draft (requires read_only=false).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "jid": { "type": "string", "description": "Target WhatsApp JID (e.g. '15550109999@s.whatsapp.net' or '... @g.us') from omafind_search_messages." },
-                        "chat_name": { "type": "string", "description": "Optional human-readable contact or group display name." },
-                        "body": { "type": "string", "description": "Plain-text WhatsApp message body." },
-                        "reply_to_message_id": { "type": "string", "description": "Optional internal WhatsApp message id being replied to." }
+                        "jid": { "type": "string", "description": "WhatsApp JID from search_messages." },
+                        "chat_name": { "type": "string" },
+                        "body": { "type": "string" },
+                        "reply_to_message_id": { "type": "string" }
                     },
                     "required": ["jid", "body"],
                     "additionalProperties": false
@@ -255,16 +310,63 @@ pub fn build_mcp_tools_list() -> Value {
             {
                 "name": "omafind_send_email_draft",
                 "title": "Send Pending Draft (Human Confirmed)",
-                "description": "Initiate sending an existing pending draft_id (email over SMTP or WhatsApp over active session). Opens the out-of-band human review gate and waits for explicit approval before dispatching.",
+                "description": "Open human confirmation gate and send a pending email/WhatsApp draft_id.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "draft_id": { "type": "string", "description": "Draft ID returned by omafind_create_email_draft or omafind_create_whatsapp_draft." }
+                        "draft_id": { "type": "string" }
                     },
                     "required": ["draft_id"],
                     "additionalProperties": false
                 },
                 "annotations": { "destructiveHint": true, "openWorldHint": true }
+            },
+            {
+                "name": "omafind_search_memory",
+                "title": "Search Consolidated Episodic Memory",
+                "description": "Search or list consolidated dated facts extracted from local documents, emails, and chats (privacy-filtered; never stores OTPs or secrets).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional keywords to search; omit to list recent facts." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_mail_triage",
+                "title": "Cross-Channel Mail & WhatsApp Triage",
+                "description": "Fetch cross-channel attention digest, threads awaiting reply, recent receipts/invoices, or email index hygiene stats.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["digest", "await_reply", "receipts", "stats"],
+                            "description": "Default digest."
+                        },
+                        "since_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Default 7." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 25, "description": "Default 10." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_list_contacts",
+                "title": "List or Search Unified Contacts",
+                "description": "Search resolved cross-channel contacts (Email + WhatsApp + configured aliases) with handles and message counts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional name, email, or alias filter." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 15." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
             }
         ]
     })
@@ -282,16 +384,18 @@ async fn handle_mcp_tool_call(
                 .map_err(|e| format!("Invalid arguments: {e}"))?;
             let behind = input.behind;
             let ocr = input.include_ocr;
-            let payload =
-                tokio::task::spawn_blocking(move || capture_screen_context(behind, ocr))
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let payload = tokio::task::spawn_blocking(move || {
+                capture_screen_context_with_policy(behind, ocr, allow_private)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
             let mut val = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
             if let Some(obj) = val.as_object_mut() {
                 for key in [
                     "ocrText",
                     "terminalOutput",
                     "documentExcerpt",
+                    "documentPath",
                     "selection",
                     "clipboard",
                 ] {
@@ -299,8 +403,57 @@ async fn handle_mcp_tool_call(
                         obj.insert(key.into(), Value::String(wrap_untrusted("screen", key, &s)));
                     }
                 }
+                if let Some(win) = obj.get_mut("window").and_then(Value::as_object_mut) {
+                    if let Some(t) = win.get("title").and_then(Value::as_str).map(str::to_string) {
+                        win.insert(
+                            "title".into(),
+                            Value::String(wrap_untrusted("screen", "window_title", &t)),
+                        );
+                    }
+                }
+                if let Some(term) = obj.get_mut("terminal").and_then(Value::as_object_mut) {
+                    for tk in ["cwd", "command"] {
+                        if let Some(s) = term.get(tk).and_then(Value::as_str).map(str::to_string) {
+                            term.insert(
+                                tk.into(),
+                                Value::String(wrap_untrusted("screen", tk, &s)),
+                            );
+                        }
+                    }
+                }
+                if let Some(arr) = obj.get_mut("visibleWindows").and_then(Value::as_array_mut) {
+                    for w in arr {
+                        if let Some(wo) = w.as_object_mut() {
+                            if let Some(t) =
+                                wo.get("title").and_then(Value::as_str).map(str::to_string)
+                            {
+                                wo.insert(
+                                    "title".into(),
+                                    Value::String(wrap_untrusted("screen", "visible_window", &t)),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             (text_result(&val), format!("behind={behind} ocr={ocr}"))
+        }
+        "omafind_desktop_state" => {
+            let _: EmptyArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let snap = tokio::task::spawn_blocking(omafind_core::desktop_aci::capture_desktop_state)
+                .await
+                .map_err(|e| e.to_string())??;
+            let count = snap.windows.len();
+            let ws = snap.active_workspace_name.clone();
+            let compact = snap.render_compact(32);
+            let val = json!({
+                "activeWorkspaceId": snap.active_workspace_id,
+                "activeWorkspaceName": snap.active_workspace_name,
+                "windowCount": count,
+                "compactText": wrap_untrusted("desktop_state", "hyprland", &compact),
+            });
+            (text_result(&val), format!("ws={ws} windows={count}"))
         }
         "omafind_search_documents" => {
             let input: SearchDocumentsArgs = serde_json::from_value(args)
@@ -514,16 +667,21 @@ async fn handle_mcp_tool_call(
             )
         }
         "omafind_create_whatsapp_draft" => {
-            if cfg.connectors.whatsapp.read_only {
+            if !cfg.connectors.whatsapp.can_send() {
                 return Err(
-                    "WhatsApp sending is disabled (`[connectors.whatsapp] read_only = true` in config.toml)."
+                    "WhatsApp sending is disabled (`[connectors.whatsapp] enabled = true, read_only = false` required in config.toml)."
                         .into(),
                 );
             }
             let input: CreateWhatsappDraftArgs = serde_json::from_value(args)
                 .map_err(|e| format!("Invalid arguments: {e}"))?;
-            let jid = input.jid.trim().to_string();
-            if jid.is_empty() || !jid.contains('@') {
+            let jid = input
+                .jid
+                .trim()
+                .strip_prefix("wa:")
+                .unwrap_or(input.jid.trim())
+                .to_string();
+            if jid.is_empty() || !jid.contains('@') || jid.chars().any(char::is_whitespace) {
                 return Err("Invalid WhatsApp 'jid' (expected '<id>@s.whatsapp.net', '<id>@g.us', or '<id>@lid')".into());
             }
             if input.body.trim().is_empty() {
@@ -588,6 +746,260 @@ async fn handle_mcp_tool_call(
             };
             let detail = format!("draft_id={} outcome={}", outcome.draft_id, outcome.outcome);
             (text_result(&outcome), detail)
+        }
+        "omafind_search_memory" => {
+            let input: SearchMemoryArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let limit = input.limit.clamp(1, 50);
+            let q = input.query.trim().to_string();
+            let facts = if q.is_empty() {
+                let raw = match send_ipc_request(&DaemonRequest::ListMemoryFacts {
+                    limit: Some(limit),
+                })
+                .await
+                {
+                    Ok(DaemonResponse::MemoryFacts { facts }) => facts,
+                    Ok(DaemonResponse::Error { message }) => return Err(message),
+                    Err(e) if e.starts_with("Daemon offline") => {
+                        IndexDb::open(&db_path())?.list_memory_facts(limit)?
+                    }
+                    Err(e) => return Err(e),
+                    Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                };
+                if allow_private {
+                    raw
+                } else {
+                    raw.into_iter()
+                        .filter(|f| f.sensitivity != "private_local")
+                        .collect()
+                }
+            } else {
+                match send_ipc_request(&DaemonRequest::SearchMemoryFacts {
+                    query: q.clone(),
+                    allow_private,
+                    limit,
+                })
+                .await
+                {
+                    Ok(DaemonResponse::MemoryFacts { facts }) => facts,
+                    Ok(DaemonResponse::Error { message }) => return Err(message),
+                    Err(e) if e.starts_with("Daemon offline") => {
+                        IndexDb::open(&db_path())?.search_memory_facts(&q, allow_private, limit)?
+                    }
+                    Err(e) => return Err(e),
+                    Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                }
+            };
+            let wrapped: Vec<Value> = facts
+                .iter()
+                .map(|f| {
+                    json!({
+                        "id": f.id,
+                        "entity": wrap_untrusted("memory_entity", &f.id, &f.entity),
+                        "factKey": f.fact_key,
+                        "factValue": wrap_untrusted("memory_fact", &f.id, &f.fact_value),
+                        "sourceRef": f.source_ref,
+                        "sourceDate": f.source_date,
+                        "sensitivity": f.sensitivity,
+                    })
+                })
+                .collect();
+            let detail = format!("query={:?} facts={}", redact_secrets(&q), wrapped.len());
+            (
+                text_result(&json!({ "count": wrapped.len(), "facts": wrapped })),
+                detail,
+            )
+        }
+        "omafind_mail_triage" => {
+            if !allow_private {
+                return Err(
+                    "Blocked: omafind_mail_triage requires private_local access (`privacy.allow_private_in_mcp = true` in config.toml)."
+                        .into(),
+                );
+            }
+            let input: MailTriageArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let mode = input.mode.trim().to_ascii_lowercase();
+            let since_days = input.since_days.clamp(1, 365);
+            let limit = input.limit.clamp(1, 25);
+            let own = cfg.connectors.own_emails_csv();
+            let payload = match mode.as_str() {
+                "stats" => {
+                    let s = match send_ipc_request(&DaemonRequest::MailStats).await {
+                        Ok(DaemonResponse::MailStats(s)) => s,
+                        Ok(DaemonResponse::Error { message }) => return Err(message),
+                        Err(e) if e.starts_with("Daemon offline") => {
+                            IndexDb::open(&db_path())?.mail_triage_stats()?
+                        }
+                        Err(e) => return Err(e),
+                        Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                    };
+                    json!({ "mode": "stats", "stats": s })
+                }
+                "await_reply" => {
+                    let items = match send_ipc_request(&DaemonRequest::MailAwaitReply {
+                        since_days,
+                        limit,
+                    })
+                    .await
+                    {
+                        Ok(DaemonResponse::MailAwaitReply { items }) => items,
+                        Ok(DaemonResponse::Error { message }) => return Err(message),
+                        Err(e) if e.starts_with("Daemon offline") => {
+                            IndexDb::open(&db_path())?.mail_awaiting_reply(&own, since_days, limit)?
+                        }
+                        Err(e) => return Err(e),
+                        Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                    };
+                    let wrapped: Vec<Value> = items
+                        .iter()
+                        .map(|w| {
+                            json!({
+                                "threadId": w.thread_id,
+                                "latestMessageId": w.latest_message_id,
+                                "channel": w.channel,
+                                "sender": wrap_untrusted("sender", &w.thread_id, &w.sender),
+                                "subject": wrap_untrusted("subject", &w.thread_id, &w.subject),
+                                "sentAt": w.sent_at,
+                                "daysWaiting": w.days_waiting,
+                                "signalScore": w.signal_score,
+                                "signalReason": w.signal_reason,
+                                "snippet": wrap_untrusted("snippet", &w.thread_id, &w.snippet),
+                            })
+                        })
+                        .collect();
+                    json!({ "mode": "await_reply", "count": wrapped.len(), "items": wrapped })
+                }
+                "receipts" => {
+                    let hits = match send_ipc_request(&DaemonRequest::MailReceipts {
+                        since_days: Some(since_days),
+                        limit,
+                    })
+                    .await
+                    {
+                        Ok(DaemonResponse::MessageResults { hits }) => hits,
+                        Ok(DaemonResponse::Error { message }) => return Err(message),
+                        Err(e) if e.starts_with("Daemon offline") => {
+                            IndexDb::open(&db_path())?.mail_receipts(Some(since_days), limit)?
+                        }
+                        Err(e) => return Err(e),
+                        Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                    };
+                    let wrapped: Vec<Value> = hits
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "id": h.id,
+                                "threadId": h.thread_id,
+                                "sender": wrap_untrusted("sender", &h.id, &h.sender),
+                                "subject": wrap_untrusted("subject", &h.id, &h.subject),
+                                "sentAt": h.sent_at,
+                                "snippet": wrap_untrusted("snippet", &h.id, &h.snippet),
+                            })
+                        })
+                        .collect();
+                    json!({ "mode": "receipts", "count": wrapped.len(), "items": wrapped })
+                }
+                _ => {
+                    let digest = match send_ipc_request(&DaemonRequest::MailDigest {
+                        since_days,
+                        limit,
+                    })
+                    .await
+                    {
+                        Ok(DaemonResponse::MailDigest(d)) => d,
+                        Ok(DaemonResponse::Error { message }) => return Err(message),
+                        Err(e) if e.starts_with("Daemon offline") => {
+                            IndexDb::open(&db_path())?.mail_digest(&own, since_days, limit)?
+                        }
+                        Err(e) => return Err(e),
+                        Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+                    };
+                    let awaiting: Vec<Value> = digest
+                        .awaiting_reply
+                        .iter()
+                        .map(|w| {
+                            json!({
+                                "threadId": w.thread_id,
+                                "latestMessageId": w.latest_message_id,
+                                "channel": w.channel,
+                                "sender": wrap_untrusted("sender", &w.thread_id, &w.sender),
+                                "subject": wrap_untrusted("subject", &w.thread_id, &w.subject),
+                                "daysWaiting": w.days_waiting,
+                                "signalReason": w.signal_reason,
+                                "snippet": wrap_untrusted("snippet", &w.thread_id, &w.snippet),
+                            })
+                        })
+                        .collect();
+                    let receipts: Vec<Value> = digest
+                        .recent_receipts
+                        .iter()
+                        .map(|h| {
+                            json!({
+                                "id": h.id,
+                                "threadId": h.thread_id,
+                                "sender": wrap_untrusted("sender", &h.id, &h.sender),
+                                "subject": wrap_untrusted("subject", &h.id, &h.subject),
+                                "sentAt": h.sent_at,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "mode": "digest",
+                        "sinceDays": digest.since_days,
+                        "stats": digest.stats,
+                        "awaitingReply": awaiting,
+                        "receipts": receipts,
+                    })
+                }
+            };
+            let detail = format!("mode={mode} since_days={since_days} limit={limit}");
+            (text_result(&payload), detail)
+        }
+        "omafind_list_contacts" => {
+            if !allow_private {
+                return Err(
+                    "Blocked: omafind_list_contacts requires private_local access (`privacy.allow_private_in_mcp = true` in config.toml)."
+                        .into(),
+                );
+            }
+            let input: ListContactsArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let q = input.query.trim().to_string();
+            let limit = input.limit.clamp(1, 50);
+            let contacts = match send_ipc_request(&DaemonRequest::ListContacts {
+                query: q.clone(),
+                limit,
+            })
+            .await
+            {
+                Ok(DaemonResponse::ContactsList { contacts }) => contacts,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => {
+                    IndexDb::open(&db_path())?.resolve_contacts(&q, &cfg.contacts.aliases, limit)?
+                }
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let wrapped: Vec<Value> = contacts
+                .iter()
+                .map(|c| {
+                    json!({
+                        "displayName": wrap_untrusted("contact_name", "contacts", &c.display_name),
+                        "channels": c.channels,
+                        "emails": c.emails,
+                        "handles": c.handles,
+                        "aliases": c.aliases,
+                        "messageCount": c.message_count,
+                        "lastSeen": c.last_seen,
+                    })
+                })
+                .collect();
+            let detail = format!("query={:?} contacts={}", redact_secrets(&q), wrapped.len());
+            (
+                text_result(&json!({ "count": wrapped.len(), "contacts": wrapped })),
+                detail,
+            )
         }
         other => return Err(format!("Unknown tool: {other}")),
     };
@@ -743,7 +1155,10 @@ pub async fn run_mcp_server() -> Result<(), String> {
                 "tools/call" => {
                     let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
                     let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    match handle_mcp_tool_call(&cfg_c, tool_name, tool_args).await {
+                    // Reload config per call so privacy/root/connector changes apply live
+                    // without requiring an MCP server restart.
+                    let live_cfg = load_or_init_config().unwrap_or_else(|_| (*cfg_c).clone());
+                    match handle_mcp_tool_call(&live_cfg, tool_name, tool_args).await {
                         Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
                         Err(msg) => json!({
                             "jsonrpc": "2.0",

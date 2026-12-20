@@ -43,12 +43,24 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
     };
 
     let screen_extra = if opts.include_screen {
-        let ctx = crate::context::capture_screen_context(false, true);
+        let ctx = tokio::task::spawn_blocking(|| crate::context::capture_screen_context(false, true))
+            .await
+            .map_err(|e| e.to_string())?;
+        if ctx.blocked {
+            return Err(ctx
+                .reason
+                .unwrap_or_else(|| "Active screen window is sensitive and protected.".into()));
+        }
         let formatted = ctx.format_for_prompt();
         (!formatted.is_empty()).then_some(formatted)
     } else {
         None
     };
+
+    // Fail-closed privacy for piped stdin / screen captures: raw terminal or document buffers may
+    // contain private data outside indexed roots, so force local execution unless `--allow-cloud-once`.
+    let has_sensitive_extra = stdin_extra.is_some() || screen_extra.is_some();
+    let effective_local_only = opts.local_only || (has_sensitive_extra && !opts.allow_cloud_once);
 
     let extra_context = match (stdin_extra, screen_extra) {
         (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
@@ -67,7 +79,7 @@ pub async fn cmd_ask(opts: AskOptions) -> Result<(), String> {
             query: opts.query,
             extra_context,
             force_llm: opts.force_llm,
-            local_only: opts.local_only,
+            local_only: effective_local_only,
             force_web: opts.force_web,
             allow_cloud_once: opts.allow_cloud_once,
             force_plan: opts.force_plan,

@@ -152,6 +152,11 @@ pub enum WorkerEvent {
     AiFinished {
         gen: u64,
         elapsed_ms: u64,
+        final_answer: String,
+        route_label: String,
+        model_label: String,
+        local_sources: Vec<omafind_core::sources::SourceRef>,
+        web_sources: Vec<WebSource>,
         created_draft: Option<DraftRecord>,
         memory: ConversationMemory,
     },
@@ -193,6 +198,15 @@ pub enum WorkerEvent {
         protocols: Vec<ProtocolSpec>,
         runs: Vec<ProtocolRunRecord>,
         raw_tomls: std::collections::HashMap<String, String>,
+    },
+    MemoryFactsLoaded {
+        facts: Vec<omafind_core::db::MemoryFactRecord>,
+    },
+    MemoryConsolidated {
+        summary: String,
+    },
+    DesktopStateLoaded {
+        result: Result<omafind_core::desktop_aci::DesktopStateSnapshot, String>,
     },
     MailDigestLoaded {
         digest: MailDigest,
@@ -256,7 +270,12 @@ pub fn spawn_status_refresh(tx: mpsc::UnboundedSender<WorkerEvent>) {
                 // Pre-warm local Ollama chat model & TUI keyring cache quietly in background
                 // AFTER returning initial status so cold launch never stalls on D-Bus/HTTP.
                 if ollama.reachable && ollama.has_chat_model {
-                    if let Ok(client) = OllamaClient::new(&ollama.url) {
+                    let keep_alive = load_or_init_config()
+                        .map(|c| c.ollama.effective_keep_alive().to_string())
+                        .unwrap_or_else(|_| "5m".to_string());
+                    if let Ok(client) =
+                        OllamaClient::new(&ollama.url).map(|c| c.with_keep_alive(keep_alive))
+                    {
                         let model = ollama.chat_model.clone();
                         tokio::spawn(async move { client.warm_model(&model).await });
                     }
@@ -410,8 +429,13 @@ pub fn spawn_search(
                                     continue;
                                 }
                                 let is_wa = w.channel.eq_ignore_ascii_case("whatsapp");
+                                let real_msg_id = if !w.latest_message_id.is_empty() {
+                                    w.latest_message_id
+                                } else {
+                                    w.thread_id.clone()
+                                };
                                 items.push(ResultItem::Message(MessageHit {
-                                    id: w.thread_id.clone(),
+                                    id: real_msg_id,
                                     connector: if is_wa { "whatsapp" } else { "email" }.into(),
                                     chat_or_folder: if is_wa {
                                         w.subject.clone()
@@ -465,6 +489,7 @@ pub fn spawn_search(
                         archived: None,
                         allow_private: true,
                         limit: 25,
+                        prefer_recent: false,
                     })
                     .await
                 {
@@ -489,6 +514,7 @@ pub fn spawn_search(
                         archived: None,
                         allow_private: true,
                         limit: 12,
+                        prefer_recent: false,
                     };
                     let (ap_res, doc_res, msg_res) = tokio::join!(
                         send_ipc_request(&req_ap),
@@ -1195,6 +1221,11 @@ pub fn spawn_ai_turn(
                 let _ = tx.send(WorkerEvent::AiFinished {
                     gen,
                     elapsed_ms: outcome.elapsed_ms,
+                    final_answer: outcome.answer,
+                    route_label: outcome.route_label,
+                    model_label: outcome.model_label,
+                    local_sources: outcome.local_sources,
+                    web_sources: outcome.web_sources,
                     created_draft: outcome.created_draft,
                     memory: outcome.memory,
                 });
@@ -1394,6 +1425,7 @@ pub fn spawn_load_contact_messages(
                 archived: None,
                 allow_private: true,
                 limit: 8,
+                prefer_recent: false,
             })
             .await
             {
@@ -1802,6 +1834,88 @@ pub fn spawn_load_protocols_view(tx: mpsc::UnboundedSender<WorkerEvent>) {
     });
 }
 
+/// Fetches consolidated episodic memory facts for the `/memory` split-pane inspector.
+pub fn spawn_load_memory_facts(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        let facts = match send_ipc_request(&DaemonRequest::ListMemoryFacts { limit: Some(200) })
+            .await
+        {
+            Ok(DaemonResponse::MemoryFacts { facts }) => facts,
+            Err(e) if e.starts_with("Daemon offline") => {
+                tokio::task::spawn_blocking(|| {
+                    omafind_core::db::IndexDb::open(&omafind_core::paths::db_path())
+                        .and_then(|db| db.list_memory_facts(200))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let _ = tx.send(WorkerEvent::MemoryFactsLoaded { facts });
+    });
+}
+
+/// Triggers an on-demand episodic memory consolidation pass and refreshes `/memory`.
+pub fn spawn_consolidate_memory(tx: mpsc::UnboundedSender<WorkerEvent>, full_rescan: bool) {
+    tokio::spawn(async move {
+        let summary = match send_ipc_request(&DaemonRequest::ConsolidateMemory { full_rescan }).await
+        {
+            Ok(DaemonResponse::MemoryConsolidated(stats)) => format!(
+                "Consolidated {} facts ({} total) from {} msgs, {} docs, {} chats.",
+                stats.facts_upserted,
+                stats.total_facts,
+                stats.messages_scanned,
+                stats.docs_scanned,
+                stats.threads_scanned
+            ),
+            Ok(DaemonResponse::Error { message }) => {
+                format!("Memory consolidation failed: {message}")
+            }
+            Err(e) => format!("Memory consolidation failed: {e}"),
+            _ => "Memory consolidation finished.".into(),
+        };
+        let _ = tx.send(WorkerEvent::MemoryConsolidated { summary });
+        spawn_load_memory_facts(tx);
+    });
+}
+
+/// Captures a live Hyprland desktop state snapshot off the UI thread for `/desktop`.
+pub fn spawn_load_desktop_state(tx: mpsc::UnboundedSender<WorkerEvent>) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(omafind_core::desktop_aci::capture_desktop_state)
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        let _ = tx.send(WorkerEvent::DesktopStateLoaded { result });
+    });
+}
+
+/// Focuses a Hyprland window by address from `/desktop` and reports status cleanly.
+pub fn spawn_focus_desktop_window(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    address: String,
+    label: String,
+) {
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            omafind_core::desktop_aci::focus_window(&address)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match res {
+            Ok(_) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Focused {label}")));
+                spawn_load_desktop_state(tx);
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Focus failed: {e}")));
+            }
+        }
+    });
+}
+
 pub fn spawn_list_protocols(tx: mpsc::UnboundedSender<WorkerEvent>) {
     tokio::spawn(async move {
         let (protocols, runs) = match send_ipc_request(&DaemonRequest::ListProtocols {
@@ -1905,6 +2019,41 @@ pub fn spawn_run_protocol(
     });
 }
 
+/// Resumes a failed protocol run (latest failed when `run_id` is `None`) from its failed step.
+pub fn spawn_resume_protocol(tx: mpsc::UnboundedSender<WorkerEvent>, run_id: Option<String>) {
+    tokio::spawn(async move {
+        let target = run_id.clone().unwrap_or_else(|| "latest failed run".into());
+        let _ = tx.send(WorkerEvent::Banner(format!("Resuming protocol `{target}`…")));
+        match send_ipc_request(&DaemonRequest::ResumeProtocol { run_id }).await {
+            Ok(DaemonResponse::ProtocolRunOutcome { run }) => {
+                let mut body = String::new();
+                for step in &run.trace_steps {
+                    body.push_str(&format!("- {step}\n"));
+                }
+                if !run.summary.trim().is_empty() {
+                    body.push('\n');
+                    body.push_str(run.summary.trim());
+                }
+                if run.draft_id.is_some() {
+                    body.push_str("\n\nTip: open `/drafts` to inspect, edit in `$EDITOR`, or send.");
+                }
+                let _ = tx.send(WorkerEvent::SystemNote {
+                    title: format!("Protocol `{}` · {}", run.protocol_name, run.status),
+                    body: body.trim().to_string(),
+                });
+                spawn_status_refresh(tx);
+            }
+            Ok(DaemonResponse::Error { message }) | Err(message) => {
+                let _ = tx.send(WorkerEvent::SystemNote {
+                    title: format!("Protocol resume `{target}` · error"),
+                    body: message,
+                });
+            }
+            _ => {}
+        }
+    });
+}
+
 fn normalize_subject(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -1939,6 +2088,7 @@ pub fn spawn_resolve_sources(
                 archived: None,
                 allow_private: true,
                 limit: 8,
+                prefer_recent: false,
             };
             let mut hits = match send_ipc_request(&req).await {
                 Ok(DaemonResponse::MessageResults { hits }) => hits,
@@ -1954,6 +2104,7 @@ pub fn spawn_resolve_sources(
                     archived: None,
                     allow_private: true,
                     limit: 8,
+                    prefer_recent: false,
                 };
                 if let Ok(DaemonResponse::MessageResults { hits: h }) = send_ipc_request(&retry).await {
                     hits = h;

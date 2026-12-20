@@ -1223,6 +1223,9 @@ pub(super) fn human_tool_label(tool: &str) -> (&'static str, &'static str) {
         "resolve_context" => ("Resolved context", "Resolving context"),
         "create_email_draft" => ("Created email draft", "Creating email draft"),
         "create_whatsapp_draft" => ("Created WhatsApp draft", "Creating WhatsApp draft"),
+        "desktop_state" => ("Inspected desktop", "Inspecting desktop"),
+        "mail_triage" => ("Triaged mail", "Triaging mail"),
+        "extract_chunks" => ("Extracted sections", "Extracting sections"),
         _ => ("Ran tool", "Running tool"),
     }
 }

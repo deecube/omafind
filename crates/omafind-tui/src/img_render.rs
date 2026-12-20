@@ -152,7 +152,20 @@ pub fn load_local_image(path: &Path) -> Result<LoadedImage, String> {
             return Ok(hit.clone());
         }
     }
-    let decoded = image::open(path).map_err(|e| format!("Failed decoding image: {e}"))?;
+    let decoded = {
+        let mut reader = image::ImageReader::open(path)
+            .map_err(|e| format!("Failed opening image: {e}"))?
+            .with_guessed_format()
+            .map_err(|e| format!("Failed probing image format: {e}"))?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+            .decode()
+            .map_err(|e| format!("Failed decoding image: {e}"))?
+    };
     let (orig_width, orig_height) = decoded.dimensions();
     let bounded = if orig_width > MAX_LOCAL_DECODE_EDGE || orig_height > MAX_LOCAL_DECODE_EDGE {
         decoded.resize(
@@ -230,8 +243,19 @@ pub async fn load_remote_image(url: &str) -> Result<LoadedImage, String> {
     let size_bytes = buf.len() as u64;
     let url_owned = final_url;
     tokio::task::spawn_blocking(move || {
-        let decoded =
-            image::load_from_memory(&buf).map_err(|e| format!("Remote image decode failed: {e}"))?;
+        let decoded = {
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(&buf))
+                .with_guessed_format()
+                .map_err(|e| format!("Remote image format probe failed: {e}"))?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+            reader
+                .decode()
+                .map_err(|e| format!("Remote image decode failed: {e}"))?
+        };
         let (orig_width, orig_height) = decoded.dimensions();
         let bounded = if orig_width > MAX_REMOTE_DECODE_EDGE || orig_height > MAX_REMOTE_DECODE_EDGE
         {
