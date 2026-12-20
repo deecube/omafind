@@ -318,5 +318,14 @@ pub fn handle_mouse_event(
                 app.scroll_desktop_preview_down(3);
             }
         }
+        UiMode::Brief => {
+            if LayoutRegions::contains(app.last_layout.search_list, mouse.column, mouse.row) {
+                app.move_brief_selection(delta as isize);
+            } else if delta < 0 {
+                app.scroll_brief_preview_up(3);
+            } else {
+                app.scroll_brief_preview_down(3);
+            }
+        }
     }
 }

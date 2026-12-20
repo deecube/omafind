@@ -939,6 +939,86 @@ impl OllamaClient {
         Ok((full, saw_tool_call))
     }
 
+    /// Checks (cached via `/api/show`) whether an installed Ollama model supports `"vision"` inputs.
+    pub async fn supports_vision(&self, model: &str) -> bool {
+        static VISION_CACHE: OnceLock<RwLock<HashMap<(String, String), bool>>> = OnceLock::new();
+        let cache = VISION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let key = (self.base_url.clone(), model.to_string());
+        if let Ok(r) = cache.read() {
+            if let Some(&v) = r.get(&key) {
+                return v;
+            }
+        }
+        let supported = match self
+            .http
+            .post(format!("{}/api/show", self.base_url))
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({ "name": model }))
+            .send()
+            .await
+        {
+            Ok(res) if res.status().is_success() => res
+                .json::<ShowResponse>()
+                .await
+                .map(|s| s.capabilities.iter().any(|c| c.eq_ignore_ascii_case("vision")))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if let Ok(mut w) = cache.write() {
+            w.insert(key, supported);
+        }
+        supported
+    }
+
+    /// Generates a concise semantic visual description of a base64-encoded image using a
+    /// vision-capable local Ollama model (e.g. `moondream`, multimodal `gemma4`).
+    pub async fn caption_image(
+        &self,
+        model: &str,
+        image_base64: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let payload = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "keep_alive": "2m",
+            "options": {
+                "temperature": 0.1,
+                "num_predict": 160
+            },
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [image_base64]
+                }
+            ]
+        });
+        let res = self
+            .http
+            .post(format!("{}/api/chat", self.base_url))
+            .timeout(Duration::from_secs(35))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Ollama vision caption error: {}", describe_http_error(&e, Some(35))))?;
+        if !res.status().is_success() {
+            let code = res.status();
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("Ollama vision caption failed ({code}): {body}"));
+        }
+        let parsed: ChatResponse = res
+            .json()
+            .await
+            .map_err(|e| format!("Invalid Ollama vision JSON: {e}"))?;
+        parsed
+            .message
+            .and_then(|m| m.content)
+            .map(|s| strip_think_blocks(&s))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Ollama vision returned empty caption".to_string())
+    }
+
     /// Streams NDJSON tokens from `/api/chat`, invoking `on_chunk` for each delta
     /// and returning the full accumulated response.
     pub async fn chat_stream<F>(

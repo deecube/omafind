@@ -81,12 +81,48 @@ fn has_record_id_token(lower: &str) -> bool {
         })
 }
 
+fn mentions_local_file_or_path(lower: &str) -> bool {
+    const FILE_EXTS: &[&str] = &[
+        ".md", ".txt", ".json", ".csv", ".tsv", ".pdf", ".docx", ".doc", ".xlsx", ".xls",
+        ".pptx", ".toml", ".yaml", ".yml", ".ini", ".conf", ".log", ".rs", ".py", ".ts",
+        ".tsx", ".js", ".jsx", ".go", ".java", ".c", ".cpp", ".h", ".sh", ".sql", ".html",
+        ".xml", ".eml", ".png", ".jpg", ".jpeg", ".webp",
+    ];
+    lower.split_whitespace().any(|raw| {
+        let tok = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '?' | '!' | ',' | ';' | ':' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}'
+            )
+        });
+        let tok = tok.trim_end_matches('.');
+        if tok.is_empty() || tok.starts_with("http://") || tok.starts_with("https://") {
+            return false;
+        }
+        if tok.starts_with("~/")
+            || tok.starts_with("./")
+            || tok.starts_with("../")
+            || tok.starts_with("/home/")
+            || tok.starts_with("/users/")
+            || tok.starts_with("/etc/")
+            || tok.starts_with("/var/")
+            || tok.starts_with("/tmp/")
+        {
+            return true;
+        }
+        FILE_EXTS.iter().any(|ext| tok.len() > ext.len() && tok.ends_with(ext))
+    })
+}
+
 /// Detects pure general-knowledge / encyclopedic questions with no personal-data markers
 /// (e.g., `"who was the first president of united states?"`) so incidental 1-2 word newsletter
 /// matches don't hijack them as `private_local`.
 pub fn is_general_knowledge_query(query: &str) -> bool {
     let lower = query.trim().to_ascii_lowercase();
-    if mentions_personal_data(&lower) || has_record_id_token(&lower) {
+    if mentions_personal_data(&lower)
+        || has_record_id_token(&lower)
+        || mentions_local_file_or_path(&lower)
+    {
         return false;
     }
     let has_personal_pronoun = ["my", "me", "mine", "i", "our", "we"]

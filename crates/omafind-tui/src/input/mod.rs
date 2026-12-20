@@ -6,9 +6,9 @@ use crate::state::{
 };
 use crate::worker::{
     spawn_ai_turn, spawn_audit_watcher, spawn_create_quick_reply_draft, spawn_load_chat_history,
-    spawn_load_desktop_state, spawn_load_memory_facts, spawn_load_more_mail,
-    spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_archive, spawn_mail_digest,
-    spawn_mail_feedback, spawn_mail_implicit_signal, spawn_mail_move_category,
+    spawn_load_daily_brief, spawn_load_desktop_state, spawn_load_memory_facts,
+    spawn_load_more_mail, spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_archive,
+    spawn_mail_digest, spawn_mail_feedback, spawn_mail_implicit_signal, spawn_mail_move_category,
     spawn_mail_set_read, spawn_mail_snooze, spawn_mail_undo, spawn_mail_unsubscribe,
     spawn_preview, spawn_preview_debounced, spawn_prune_promo_emails, spawn_reindex,
     spawn_resolve_draft, spawn_search, WorkerEvent,
@@ -27,8 +27,8 @@ pub use subviews::maybe_load_selected_contact_messages;
 use mouse::copy_current_context;
 use slash::{execute_slash_command, make_handoff_action};
 use subviews::{
-    handle_audit_key, handle_contacts_key, handle_desktop_key, handle_history_key,
-    handle_memory_key, handle_protocols_key,
+    handle_audit_key, handle_brief_key, handle_contacts_key, handle_desktop_key,
+    handle_history_key, handle_memory_key, handle_protocols_key,
 };
 
 pub fn handle_key_event(
@@ -213,6 +213,7 @@ pub fn handle_key_event(
         UiMode::Protocols => handle_protocols_key(app, key, tx),
         UiMode::Memory => handle_memory_key(app, key, tx),
         UiMode::Desktop => handle_desktop_key(app, key, tx),
+        UiMode::Brief => handle_brief_key(app, key, tx),
     }
 }
 
@@ -237,6 +238,9 @@ pub(super) fn on_query_edited(app: &mut AppState, tx: &mpsc::UnboundedSender<Wor
     } else if app.mode == UiMode::Desktop {
         app.desktop_selected = 0;
         app.desktop_preview_scroll = 0;
+    } else if app.mode == UiMode::Brief {
+        app.brief_selected = 0;
+        app.brief_preview_scroll = 0;
     } else {
         schedule_search(app);
     }
@@ -1297,6 +1301,8 @@ pub(super) fn leave_subview(app: &mut AppState, tx: &mpsc::UnboundedSender<Worke
         spawn_load_memory_facts(tx.clone());
     } else if target == UiMode::Desktop {
         spawn_load_desktop_state(tx.clone());
+    } else if target == UiMode::Brief {
+        spawn_load_daily_brief(tx.clone(), 14);
     } else if target == UiMode::Audit {
         app.audit_watch_task = Some(spawn_audit_watcher(tx.clone()));
         spawn_load_remote_audit(tx.clone());
@@ -1373,7 +1379,8 @@ fn navigate_back(app: &mut AppState, tx: &mpsc::UnboundedSender<WorkerEvent>) {
         | UiMode::Contacts
         | UiMode::Protocols
         | UiMode::Memory
-        | UiMode::Desktop => {
+        | UiMode::Desktop
+        | UiMode::Brief => {
             leave_subview(app, tx);
         }
         UiMode::Chat => {

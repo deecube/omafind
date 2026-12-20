@@ -8,8 +8,10 @@ mod embedder;
 pub mod indexer;
 mod ipc;
 mod mail_mirror;
+mod memory_writer;
 pub mod search;
 pub mod state;
+mod vision_captioner;
 mod watcher;
 
 pub use approvals::{APPROVAL_WAIT_SECS, DRAFT_TTL_SECS};

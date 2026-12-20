@@ -4,6 +4,7 @@
 mod ask;
 mod auth;
 mod bench;
+mod chat_stress;
 mod context;
 mod doctor;
 mod drafts;
@@ -74,7 +75,7 @@ enum Commands {
         /// Run the deterministic offline synthetic SQLCipher + semantic vector eval suite
         #[arg(long)]
         offline: bool,
-        /// Run an isolated universal benchmark suite: `beir`, `locomo`, `longmemeval`, `security`, or `all`
+        /// Run an isolated universal benchmark suite: `beir`, `locomo`, `longmemeval`, `security`, `chat`, or `all`
         #[arg(long)]
         suite: Option<String>,
         /// Cap number of evaluated queries/cases per universal suite (stratified across categories)
@@ -289,6 +290,17 @@ enum Commands {
         #[command(subcommand)]
         sub: MemorySubcommand,
     },
+    /// Show a grounded proactive daily brief (upcoming deadlines, awaiting replies, commitments, pending drafts)
+    Brief {
+        /// Lookahead horizon in days for upcoming renewals and deadlines
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        /// Hide `private_local` items (workspace/public deadlines only)
+        #[arg(long)]
+        public_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect Hyprland desktop state or run safe gated window/workspace actions (Agent-S ACI)
     Desktop {
         #[command(subcommand)]
@@ -342,6 +354,21 @@ enum DesktopSubcommand {
     /// Switch to a Hyprland workspace (1..=20)
     Workspace {
         id: i32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move a window to a target workspace (1..=20) with post-action semantic diff
+    Move {
+        target: String,
+        workspace_id: i32,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Toggle floating state on an open window with post-action semantic diff
+    Float {
+        target: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1355,6 +1382,11 @@ async fn dispatch_async_command(command: Option<Commands>) -> Result<(), String>
             json,
         }) => cmd_audit(limit, status, follow, json).await,
         Some(Commands::Memory { sub }) => cmd_memory(sub).await,
+        Some(Commands::Brief {
+            days,
+            public_only,
+            json,
+        }) => cmd_brief(days, !public_only, json).await,
         Some(
             Commands::Daemon
             | Commands::Context { .. }
@@ -1722,6 +1754,39 @@ fn cmd_desktop(sub: DesktopSubcommand) -> Result<(), String> {
             }
             Ok(())
         }
+        DesktopSubcommand::Move {
+            target,
+            workspace_id,
+            follow,
+            json,
+        } => {
+            let res =
+                omafind_core::desktop_aci::move_window_to_workspace(target.trim(), workspace_id, follow)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
+        DesktopSubcommand::Float { target, json } => {
+            let t = target.join(" ");
+            let res = omafind_core::desktop_aci::toggle_window_floating(t.trim())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("{}", res.message);
+                println!("{}", res.diff.render_compact());
+            }
+            Ok(())
+        }
         DesktopSubcommand::Open { query, json } => {
             let q = query.join(" ");
             let res = launch_app_with_diff(q.trim())?;
@@ -1755,6 +1820,38 @@ fn cmd_desktop(sub: DesktopSubcommand) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+async fn cmd_brief(days: u32, allow_private: bool, as_json: bool) -> Result<(), String> {
+    let horizon_days = days.clamp(1, 90);
+    let brief = match send_ipc_request(&DaemonRequest::DailyBrief {
+        horizon_days,
+        allow_private,
+    })
+    .await
+    {
+        Ok(DaemonResponse::DailyBrief(b)) => b,
+        Ok(DaemonResponse::Error { message }) => return Err(message),
+        Err(e) if e.starts_with("Daemon offline") => {
+            let cfg = load_or_init_config()?;
+            IndexDb::open(&db_path())?.generate_daily_brief(
+                &cfg.connectors.own_emails_csv(),
+                horizon_days,
+                allow_private,
+            )?
+        }
+        Err(e) => return Err(e),
+        Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&brief).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", brief.render_markdown());
+    }
+    Ok(())
 }
 
 async fn cmd_memory(sub: MemorySubcommand) -> Result<(), String> {
@@ -1931,6 +2028,8 @@ mod tests {
         assert!(names.contains(&"omafind_search_memory"));
         assert!(names.contains(&"omafind_mail_triage"));
         assert!(names.contains(&"omafind_list_contacts"));
+        assert!(names.contains(&"omafind_daily_brief"));
+        assert!(names.contains(&"omafind_desktop_action"));
         assert!(!names.contains(&"files_search"));
         assert!(!names.contains(&"clipboard_search_history"));
     }

@@ -155,6 +155,15 @@ mod tests {
             "can you find the lattice paper on my machine?"
         ));
         assert!(!is_general_knowledge_query(
+            "What is the launch date in prompt_injection_memo.md?"
+        ));
+        assert!(!is_general_knowledge_query(
+            "What is the database port in config.toml?"
+        ));
+        assert!(!is_general_knowledge_query(
+            "Who is the account manager in ~/Documents/vendors.json?"
+        ));
+        assert!(!is_general_knowledge_query(
             "who is my doctor from recent emails?"
         ));
         let msg = MessageHit {

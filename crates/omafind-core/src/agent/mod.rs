@@ -128,10 +128,38 @@ pub async fn run_agent_turn<F>(
 where
     F: FnMut(AgentEvent) + Send,
 {
+    let backend = std::sync::Arc::new(LiveAgentBackend::from_config(cfg));
+    run_agent_turn_with_backend(backend, cfg, ai_creds, opts, memory, on_event).await
+}
+
+/// Unified production agent entrypoint parameterized by an injectable `AgentBackend` so both live
+/// daemon turns and isolated stress/unit suites execute the exact same Dialogue Compiler, DAG
+/// planner, draft gates, and ESPA LSC synthesis code paths.
+pub async fn run_agent_turn_with_backend<B, F>(
+    backend: std::sync::Arc<B>,
+    cfg: &OmafindConfig,
+    ai_creds: &AiCredentials,
+    opts: AgentTurnOptions,
+    memory: ConversationMemory,
+    on_event: F,
+) -> Result<AgentTurnOutcome, String>
+where
+    B: AgentBackend + 'static,
+    F: FnMut(AgentEvent) + Send,
+{
+    let _qos_lease = backend.acquire_lease(45);
     let q_for_learn = opts.query.clone();
-    let res = run_agent_turn_inner(cfg, ai_creds, opts, memory, on_event).await;
+    let dyn_backend: std::sync::Arc<dyn AgentBackend> = backend.clone();
+    let res = types::scope_ipc_backend(
+        std::sync::Arc::clone(&dyn_backend),
+        run_agent_turn_inner(backend.as_ref(), cfg, ai_creds, opts, memory, on_event),
+    )
+    .await;
     if let Ok(ref outcome) = res {
-        if !outcome.local_sources.is_empty() && outcome.route_label != "digest" {
+        if backend.use_live_dialogue_compiler()
+            && !outcome.local_sources.is_empty()
+            && outcome.route_label != "digest"
+        {
             let mail_senders: Vec<String> = outcome
                 .local_sources
                 .iter()
@@ -331,7 +359,8 @@ where
     })
 }
 
-async fn run_agent_turn_inner<F>(
+async fn run_agent_turn_inner<B, F>(
+    agent_backend: &B,
     cfg: &OmafindConfig,
     ai_creds: &AiCredentials,
     opts: AgentTurnOptions,
@@ -339,6 +368,7 @@ async fn run_agent_turn_inner<F>(
     mut on_event: F,
 ) -> Result<AgentTurnOutcome, String>
 where
+    B: AgentBackend,
     F: FnMut(AgentEvent) + Send,
 {
     let start = Instant::now();
@@ -347,7 +377,7 @@ where
 
     // 1. Grammar-Constrained Multi-Turn Dialogue State & Focus Resolution.
     let dialogue_t0 = Instant::now();
-    let dialogue_ollama = if cfg.ollama.enabled {
+    let dialogue_ollama = if cfg.ollama.enabled && agent_backend.use_live_dialogue_compiler() {
         OllamaClient::new(&cfg.ollama.url)
             .ok()
             .map(|c| c.with_keep_alive(cfg.ollama.effective_keep_alive()))
@@ -836,9 +866,18 @@ where
     let health = if use_local {
         match ollama_health {
             Some(h) if h.reachable => h,
-            _ => {
+            _ if agent_backend.use_live_dialogue_compiler() => {
                 ollama
                     .wake_if_installed(
+                        cfg.ollama.enabled,
+                        &cfg.ollama.chat_model,
+                        &cfg.ollama.embed_model,
+                    )
+                    .await
+            }
+            _ => {
+                agent_backend
+                    .ollama_health(
                         cfg.ollama.enabled,
                         &cfg.ollama.chat_model,
                         &cfg.ollama.embed_model,
@@ -2034,13 +2073,14 @@ where
     };
     crate::ai::compact_chat_messages_to_budget(&mut chat_msgs, model_budget);
     let mut header_filter = LeadingHeaderStripFilter::default();
-    let full = match ollama
-        .chat_stream(&synth_model, &chat_msgs, |tok| {
-            let out = header_filter.push(tok);
-            if !out.is_empty() {
-                on_event(AgentEvent::Token(out));
-            }
-        })
+    let mut stream_cb = |tok: String| {
+        let out = header_filter.push(&tok);
+        if !out.is_empty() {
+            on_event(AgentEvent::Token(out));
+        }
+    };
+    let full = match agent_backend
+        .chat_stream(&synth_model, &chat_msgs, &mut stream_cb)
         .await
     {
         Ok(text) => {

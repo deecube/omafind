@@ -53,17 +53,50 @@ pub trait AgentBackend: Send + Sync {
         messages: &'a [ChatMessage],
         on_token: &'a mut (dyn FnMut(String) + Send),
     ) -> BoxFuture<'a, Result<String, String>>;
+
+    /// Generic daemon IPC dispatch hook used by `run_agent_turn_with_backend` to route all
+    /// index, thread, contact, planner, and draft calls cleanly through the injected backend.
+    fn ipc_request<'a>(
+        &'a self,
+        req: &'a DaemonRequest,
+    ) -> BoxFuture<'a, Result<DaemonResponse, String>> {
+        let _ = req;
+        Box::pin(async { Err("Daemon IPC not implemented in this AgentBackend".to_string()) })
+    }
+
+    /// Acquires an optional Libra Preemptive QoS lease for the lifetime of an interactive turn.
+    fn acquire_lease(&self, _ttl_secs: u32) -> Option<crate::ipc::InteractiveLeaseGuard> {
+        None
+    }
+
+    /// Returns `true` when this backend runs against a live Ollama server suitable for the
+    /// grammar-constrained Dialogue State Compiler; lightweight offline mocks return `false`.
+    fn use_live_dialogue_compiler(&self) -> bool {
+        false
+    }
 }
 
 /// Production `AgentBackend` backed by the local `omafind-d` Unix-socket daemon and Ollama HTTP API.
 pub struct LiveAgentBackend {
     ollama_url: String,
+    thinking: bool,
+    keep_alive: String,
 }
 
 impl LiveAgentBackend {
     pub fn new(ollama_url: impl Into<String>) -> Self {
         Self {
             ollama_url: ollama_url.into(),
+            thinking: false,
+            keep_alive: "15m".to_string(),
+        }
+    }
+
+    pub fn from_config(cfg: &OmafindConfig) -> Self {
+        Self {
+            ollama_url: cfg.ollama.url.clone(),
+            thinking: cfg.ollama.thinking,
+            keep_alive: cfg.ollama.effective_keep_alive().to_string(),
         }
     }
 }
@@ -130,16 +163,36 @@ impl AgentBackend for LiveAgentBackend {
         on_token: &'a mut (dyn FnMut(String) + Send),
     ) -> BoxFuture<'a, Result<String, String>> {
         let url = self.ollama_url.clone();
+        let thinking = self.thinking;
+        let keep_alive = self.keep_alive.clone();
         let model = model.to_string();
         let msgs = messages.to_vec();
         Box::pin(async move {
-            let client = OllamaClient::new(&url)?;
+            let client = OllamaClient::new(&url)?
+                .with_thinking(thinking)
+                .with_keep_alive(keep_alive);
             client
                 .chat_stream(&model, &msgs, |tok| {
                     on_token(tok.to_string());
                 })
                 .await
         })
+    }
+
+    fn ipc_request<'a>(
+        &'a self,
+        req: &'a DaemonRequest,
+    ) -> BoxFuture<'a, Result<DaemonResponse, String>> {
+        let req_owned = req.clone();
+        Box::pin(async move { super::types::ipc_call_direct_socket(&req_owned).await })
+    }
+
+    fn acquire_lease(&self, ttl_secs: u32) -> Option<crate::ipc::InteractiveLeaseGuard> {
+        Some(crate::ipc::InteractiveLeaseGuard::acquire(ttl_secs))
+    }
+
+    fn use_live_dialogue_compiler(&self) -> bool {
+        true
     }
 }
 
@@ -503,6 +556,12 @@ mod tests {
             source_date: 1_760_000_000,
             updated_at: 1_760_000_000,
             score: 1.0,
+            kind: "fact".into(),
+            valid_at: None,
+            invalid_at: None,
+            superseded_by: None,
+            confidence: 1.0,
+            extractor: "rule".into(),
         }];
         let backend = MockAgentBackend::new(
             payload,

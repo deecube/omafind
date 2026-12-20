@@ -1482,6 +1482,17 @@ fn apply_worker_event(
                 app.desktop_selected = app.desktop_selected.min(filtered.len() - 1);
             }
         }
+        WorkerEvent::DailyBriefLoaded { brief } => {
+            app.daily_brief = Some(brief);
+            app.brief_loaded = true;
+            let n = app.filtered_brief_items().len();
+            if n == 0 {
+                app.brief_selected = 0;
+            } else {
+                app.brief_selected = app.brief_selected.min(n - 1);
+            }
+            app.brief_preview_scroll = 0;
+        }
         WorkerEvent::MailDigestLoaded { digest } => {
             let hits = digest.to_message_hits();
             let mut local_sources = Vec::new();

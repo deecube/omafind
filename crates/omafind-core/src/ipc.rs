@@ -1,10 +1,10 @@
 //! Unix-socket NDJSON IPC protocol DTOs, same-UID peer authentication, and client transport.
 
 use crate::db::{
-    ArtifactHit, ContactDossier, ContactSummary, DbCompactionStats, DocumentHit, DraftRecord,
-    IndexStats, MailAffinityRecord, MailAwaitReplyItem, MailCursor, MailDigest, MailPageResult,
-    MailPruneResult, MailSenderStat, MailTriageStats, MailUndoResult, MemoryConsolidationStats,
-    MemoryFactRecord, MessageHit, MessageRecord, RemoteAuditRecord,
+    ArtifactHit, ContactDossier, ContactSummary, DailyBrief, DbCompactionStats, DocumentHit,
+    DraftRecord, IndexStats, MailAffinityRecord, MailAwaitReplyItem, MailCursor, MailDigest,
+    MailPageResult, MailPruneResult, MailSenderStat, MailTriageStats, MailUndoResult,
+    MemoryConsolidationStats, MemoryFactRecord, MessageHit, MessageRecord, RemoteAuditRecord,
 };
 use crate::ollama::OllamaHealth;
 use crate::planner::ExecutionPlan;
@@ -29,10 +29,26 @@ fn default_dossier_limit() -> usize {
     10
 }
 
+fn default_brief_horizon_days() -> u32 {
+    14
+}
+
+fn default_true_ipc() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
+    /// Libra Preemptive QoS lease: held by interactive TUI/CLI/WhatsApp chat turns so background
+    /// Ollama workers (embedder, SLM memory writer, vision captioner) immediately abort in-flight
+    /// requests via TCP close (`HTTP 499`) and yield Ollama's `OLLAMA_NUM_PARALLEL=1` slot.
+    InteractiveLease {
+        acquire: bool,
+        #[serde(default)]
+        ttl_secs: u32,
+    },
     Status,
     OllamaStatus,
     Reindex {
@@ -187,6 +203,13 @@ pub enum DaemonRequest {
     ConsolidateMemory {
         #[serde(default)]
         full_rescan: bool,
+    },
+    /// Grounded proactive Daily Brief (deadlines, awaiting replies, commitments, pending drafts).
+    DailyBrief {
+        #[serde(default = "default_brief_horizon_days")]
+        horizon_days: u32,
+        #[serde(default = "default_true_ipc")]
+        allow_private: bool,
     },
     ListDrafts {
         include_closed: bool,
@@ -494,6 +517,7 @@ pub enum DaemonResponse {
         facts: Vec<MemoryFactRecord>,
     },
     MemoryConsolidated(MemoryConsolidationStats),
+    DailyBrief(DailyBrief),
     RemoteAuditList {
         entries: Vec<RemoteAuditRecord>,
     },
@@ -561,6 +585,7 @@ impl DaemonRequest {
         matches!(
             self,
             Self::Ping
+                | Self::InteractiveLease { .. }
                 | Self::Status
                 | Self::WaitForUpdate { .. }
                 | Self::UnifiedQuery { .. }
@@ -578,6 +603,7 @@ impl DaemonRequest {
                 | Self::ListChatThreads { .. }
                 | Self::SearchMemoryFacts { .. }
                 | Self::ListMemoryFacts { .. }
+                | Self::DailyBrief { .. }
                 | Self::ListRemoteAudit { .. }
                 | Self::ListProtocols { .. }
                 | Self::MailStats
@@ -661,4 +687,67 @@ pub async fn send_ipc_request_with_timeout(
         return Err("IPC response exceeded maximum frame size (16 MiB)".into());
     }
     serde_json::from_str(&resp_line).map_err(|e| format!("Invalid IPC response: {e}"))
+}
+
+/// RAII guard that holds a Libra Preemptive QoS interactive lease on `omafind-d` for the
+/// lifetime of an active chat/synthesis turn. Refreshes automatically while streaming and
+/// releases on drop; degrades silently when the daemon is offline (e.g. unit/offline tests).
+pub struct InteractiveLeaseGuard {
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl InteractiveLeaseGuard {
+    pub fn acquire(ttl_secs: u32) -> Self {
+        let ttl = ttl_secs.clamp(10, 180);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return Self { heartbeat: None };
+        };
+        let refresh_secs = (ttl / 2).max(10) as u64;
+        let task = handle.spawn(async move {
+            let _ = send_ipc_request_with_timeout(
+                &DaemonRequest::InteractiveLease {
+                    acquire: true,
+                    ttl_secs: ttl,
+                },
+                Duration::from_millis(800),
+            )
+            .await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(refresh_secs));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = send_ipc_request_with_timeout(
+                    &DaemonRequest::InteractiveLease {
+                        acquire: true,
+                        ttl_secs: ttl,
+                    },
+                    Duration::from_millis(800),
+                )
+                .await;
+            }
+        });
+        Self {
+            heartbeat: Some(task),
+        }
+    }
+}
+
+impl Drop for InteractiveLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.heartbeat.take() {
+            task.abort();
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = send_ipc_request_with_timeout(
+                    &DaemonRequest::InteractiveLease {
+                        acquire: false,
+                        ttl_secs: 0,
+                    },
+                    Duration::from_millis(500),
+                )
+                .await;
+            });
+        }
+    }
 }

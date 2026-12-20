@@ -3,6 +3,7 @@
 mod artifacts;
 mod attention;
 mod audit;
+mod brief;
 mod contacts;
 mod documents;
 mod drafts;
@@ -25,6 +26,7 @@ mod vector_cache;
 pub use audit::{
     RemoteAgySessionRecord, RemoteAuditRecord, RemoteAuditUpdate, REMOTE_AGY_RESET_KV_KEY,
 };
+pub use brief::{BriefItem, DailyBrief};
 pub use state::REMOTE_ASK_RESET_KV_KEY;
 pub use contacts::{is_automated_email_address, unwrap_privacy_relay_email, ContactSummary};
 pub use documents::DocumentUpsert;
@@ -43,7 +45,9 @@ pub use preference_model::{
     classify_email_calibrated, extract_email_features, ClassificationOutcome,
     CorrespondentReciprocity, FtrlModelCache, MailPrototypeCentroids, MailUndoResult,
 };
-pub use memory_facts::{MemoryConsolidationStats, MemoryFactInput, MemoryFactRecord};
+pub use memory_facts::{
+    MemoryConsolidationStats, MemoryFactInput, MemoryFactRecord, EPISODIC_SLM_MSG_CURSOR,
+};
 pub use messages::{order_newest_relevant, MessageFilter, MessageOrder, NEWEST_RELEVANT_GATE};
 pub use query::{extract_priority_terms, extract_search_terms, is_common_english_stopword};
 pub use schema::CURRENT_EMBED_VERSION;

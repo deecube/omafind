@@ -359,6 +359,213 @@ pub fn extract_facts_from_chat_thread(thread: &PersistedChatThread) -> Vec<Memor
     out
 }
 
+/// Extracts the first ISO (`YYYY-MM-DD`) or relative date (`tomorrow`, `in N days/weeks`,
+/// `April 14`) from `text`, anchored to `anchor_ts` (message `sent_at` / doc `mtime`).
+pub fn extract_first_date_unix(text: &str, anchor_ts: i64) -> Option<i64> {
+    // 1. Scan for ISO YYYY-MM-DD token.
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(9) {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == b'-'
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+        {
+            if let Some(ts) = parse_iso_date_to_unix(&text[i..i + 10]) {
+                return Some(ts);
+            }
+        }
+    }
+    if anchor_ts <= 0 {
+        return None;
+    }
+    // 2. Simple relative cues anchored to `anchor_ts`.
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("tomorrow") {
+        return Some(anchor_ts + 86_400);
+    }
+    if lower.contains("next week") {
+        return Some(anchor_ts + 7 * 86_400);
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    for win in words.windows(3) {
+        if win[0] == "in" {
+            if let Ok(n) = win[1].parse::<i64>() {
+                if (1..=180).contains(&n) {
+                    if win[2].starts_with("day") {
+                        return Some(anchor_ts + n * 86_400);
+                    }
+                    if win[2].starts_with("week") {
+                        return Some(anchor_ts + n * 7 * 86_400);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verified atomic fact distilled from free-form prose by the preemptible idle SLM Memory Writer.
+#[derive(Debug, Clone)]
+pub struct VerifiedSlmFact {
+    pub input: MemoryFactInput,
+    pub kind: String,
+    pub valid_at: Option<i64>,
+    pub confidence: f32,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawSlmFactsEnvelope {
+    #[serde(default)]
+    facts: Vec<RawSlmFact>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RawSlmFact {
+    #[serde(default)]
+    entity: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    fact_key: String,
+    #[serde(default)]
+    fact_value: String,
+    #[serde(default)]
+    event_date_iso: String,
+    #[serde(default)]
+    confidence: f32,
+}
+
+/// Strict JSON Schema passed to Ollama's native `format` grammar for the idle SLM Memory Writer.
+pub fn slm_memory_extraction_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "facts": {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "entity": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["fact", "preference", "decision", "commitment", "deadline"] },
+                        "fact_key": { "type": "string" },
+                        "fact_value": { "type": "string" },
+                        "event_date_iso": { "type": "string" },
+                        "confidence": { "type": "number" }
+                    },
+                    "required": ["entity", "kind", "fact_key", "fact_value", "confidence"]
+                }
+            }
+        },
+        "required": ["facts"]
+    })
+}
+
+/// System + user prompt for the idle-time LightMem / SimpleMem prose fact distiller.
+pub fn build_slm_memory_prompt(
+    source_kind: &str,
+    header: &str,
+    body: &str,
+    anchor_date_iso: &str,
+) -> (String, String) {
+    let sys = "You are a strict personal episodic memory writer. Extract ONLY durable personal facts, \
+decisions, preferences, commitments, or upcoming deadlines explicitly stated in the text. \
+NEVER extract OTPs, passwords, secrets, tokens, promotional offers, or speculation. \
+Normalize relative dates (like 'tomorrow' or 'next Friday') to YYYY-MM-DD in event_date_iso using the Anchor Date; \
+leave event_date_iso empty if no date applies. Return {\"facts\":[]} if nothing durable is present."
+        .to_string();
+    let snippet: String = body.chars().take(1200).collect();
+    let user = format!(
+        "Source: {source_kind}\nAnchor Date: {anchor_date_iso}\nHeader: {header}\n\nText:\n{snippet}"
+    );
+    (sys, user)
+}
+
+/// AutoHarness deterministic verification gate over SLM-distilled prose facts:
+/// 1. Rejects OTPs, passwords, secrets, or anything altered by `redact_secrets`.
+/// 2. Enforces lexical/numeric grounding against `source_text` to block hallucinations.
+/// 3. Enforces confidence >= 0.65 and caps output to 4 facts per source item.
+pub fn verify_slm_extracted_facts(
+    raw_json: &str,
+    source_text: &str,
+    source_ref: &str,
+    source_date: i64,
+    sensitivity: &str,
+) -> Vec<VerifiedSlmFact> {
+    let Ok(env) = serde_json::from_str::<RawSlmFactsEnvelope>(raw_json) else {
+        return Vec::new();
+    };
+    let src_lower = source_text.to_ascii_lowercase();
+    let mut out = Vec::new();
+
+    for f in env.facts.into_iter().take(4) {
+        if f.confidence < 0.65 {
+            continue;
+        }
+        let entity = clean_val(&f.entity);
+        let fact_key = f
+            .fact_key
+            .trim()
+            .to_ascii_lowercase()
+            .replace([' ', '-'], "_");
+        let fact_value = clean_val(&f.fact_value);
+        if entity.len() < 2 || fact_key.len() < 2 || fact_value.len() < 2 {
+            continue;
+        }
+        // 1. Secret / OTP firewall.
+        let kl = fact_key.to_ascii_lowercase();
+        let vl = fact_value.to_ascii_lowercase();
+        if is_sensitive_key_or_val(&kl, &vl)
+            || redact_secrets(&f.fact_value) != f.fact_value
+            || redact_secrets(&f.entity) != f.entity
+        {
+            continue;
+        }
+        // 2. Grounding check: require salient non-stopword token or digit sequence from entity or
+        //    value to occur verbatim in `source_text`.
+        let grounded = entity
+            .split(|c: char| !c.is_alphanumeric())
+            .chain(fact_value.split(|c: char| !c.is_alphanumeric()))
+            .filter(|tok| tok.len() >= 3)
+            .any(|tok| {
+                let tl = tok.to_ascii_lowercase();
+                !matches!(
+                    tl.as_str(),
+                    "the" | "and" | "for" | "with" | "from" | "that" | "this" | "will" | "have"
+                ) && src_lower.contains(&tl)
+            });
+        if !grounded {
+            continue;
+        }
+        let valid_at = parse_iso_date_to_unix(&f.event_date_iso)
+            .or_else(|| extract_first_date_unix(&fact_value, source_date));
+        let kind = match f.kind.trim().to_ascii_lowercase().as_str() {
+            "preference" => "preference",
+            "decision" => "decision",
+            "commitment" => "commitment",
+            "deadline" => "deadline",
+            _ => "fact",
+        }
+        .to_string();
+
+        out.push(VerifiedSlmFact {
+            input: MemoryFactInput {
+                entity,
+                fact_key,
+                fact_value,
+                source_ref: source_ref.to_string(),
+                source_date,
+                sensitivity: sensitivity.to_string(),
+            },
+            kind,
+            valid_at,
+            confidence: f.confidence.clamp(0.65, 1.0),
+        });
+    }
+    out
+}
+
 fn parse_iso_date_to_unix(raw: &str) -> Option<i64> {
     let s = raw.trim().trim_matches('"').trim_matches('\'');
     let parts: Vec<&str> = s.split('-').collect();
@@ -409,6 +616,31 @@ OTP2 : 70329846";
         assert!(cyc.fact_value.starts_with("16 of 35 cycles"));
         assert!(cyc.fact_value.contains("Biologic"));
         assert_eq!(cyc.source_date, 1_796_295_530);
+    }
+
+    #[test]
+    fn slm_verification_gate_accepts_grounded_prose_and_blocks_hallucinations_and_secrets() {
+        let source = "Hi Priya, we agreed to move the Q2 budget review to 2026-04-14. \
+                      I switched our home internet to Jio Fiber yesterday. Also OTP is 998877.";
+        let raw_json = r#"{
+            "facts": [
+                {"entity":"Q2 budget review","kind":"deadline","fact_key":"meeting_date","fact_value":"2026-04-14","event_date_iso":"2026-04-14","confidence":0.95},
+                {"entity":"Home Internet","kind":"fact","fact_key":"isp","fact_value":"Jio Fiber","event_date_iso":"","confidence":0.91},
+                {"entity":"Hallucinated Mars Colony","kind":"fact","fact_key":"launch","fact_value":"SpaceX Starship","event_date_iso":"","confidence":0.99},
+                {"entity":"Login","kind":"fact","fact_key":"otp_code","fact_value":"998877","event_date_iso":"","confidence":0.99}
+            ]
+        }"#;
+        let verified = verify_slm_extracted_facts(
+            raw_json,
+            source,
+            "email:primary:m99",
+            1_774_500_000,
+            "private_local",
+        );
+        assert_eq!(verified.len(), 2, "must keep only 2 safe grounded facts: {verified:?}");
+        assert_eq!(verified[0].kind, "deadline");
+        assert!(verified[0].valid_at.is_some());
+        assert_eq!(verified[1].input.fact_value, "Jio Fiber");
     }
 
     #[test]

@@ -459,23 +459,54 @@ pub async fn handle_unified_query(
         let skip_docs_for_pure_contact =
             pure_sender_anchor && linked_proj.is_none() && !intent.explicit_doc_intent;
         let docs = if intent.include_docs && !skip_docs_for_pure_contact {
-            if let Some(ref proj) = linked_proj {
+            let wide_lim = (lim * 2).clamp(lim, 24);
+            let (raw_docs, active_prefix) = if let Some(ref proj) = linked_proj {
                 let scoped = db.search_documents_hybrid(
                     &query,
                     q_vec.as_deref(),
                     proj.path_prefix.as_deref(),
                     None,
                     true,
-                    lim,
+                    wide_lim,
                 )?;
                 if !scoped.is_empty() {
-                    scoped
+                    (scoped, proj.path_prefix.as_deref())
                 } else {
-                    db.search_documents_hybrid(&query, q_vec.as_deref(), None, None, true, lim)?
+                    (
+                        db.search_documents_hybrid(
+                            &query,
+                            q_vec.as_deref(),
+                            None,
+                            None,
+                            true,
+                            wide_lim,
+                        )?,
+                        None,
+                    )
                 }
             } else {
-                db.search_documents_hybrid(&query, q_vec.as_deref(), None, None, true, lim)?
-            }
+                (
+                    db.search_documents_hybrid(
+                        &query,
+                        q_vec.as_deref(),
+                        None,
+                        None,
+                        true,
+                        wide_lim,
+                    )?,
+                    None,
+                )
+            };
+            omafind_core::multihop::expand_and_rerank_documents(
+                &db,
+                &query,
+                q_vec.as_deref(),
+                active_prefix,
+                None,
+                true,
+                lim,
+                raw_docs,
+            )?
         } else {
             Vec::new()
         };
@@ -581,20 +612,28 @@ pub async fn handle_unified_query(
                     anchored_on_entity = true;
                     primary
                 } else {
-                    let hybrid_hits = db.search_messages_hybrid_by_filter(
+                    let msg_filter = MessageFilter {
+                        connector: intent.connector,
+                        allow_private: true,
+                        limit: fetch_lim,
+                        order: if intent.prefer_recent {
+                            omafind_core::db::MessageOrder::NewestRelevant
+                        } else {
+                            omafind_core::db::MessageOrder::Relevance
+                        },
+                        ..Default::default()
+                    };
+                    let pass1 = db.search_messages_hybrid_by_filter(
                         &query,
                         q_vec.as_deref(),
-                        &MessageFilter {
-                            connector: intent.connector,
-                            allow_private: true,
-                            limit: fetch_lim,
-                            order: if intent.prefer_recent {
-                                omafind_core::db::MessageOrder::NewestRelevant
-                            } else {
-                                omafind_core::db::MessageOrder::Relevance
-                            },
-                            ..Default::default()
-                        },
+                        &msg_filter,
+                    )?;
+                    let hybrid_hits = omafind_core::multihop::expand_and_rerank_messages(
+                        &db,
+                        &query,
+                        q_vec.as_deref(),
+                        &msg_filter,
+                        pass1,
                     )?;
                     if !hybrid_hits.is_empty() || linked_msg_senders.is_empty() {
                         hybrid_hits

@@ -201,6 +201,13 @@ pub(crate) async fn embed_query_if_ready_with_timeout(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbedBatchOutcome {
+    Saved,
+    Empty,
+    Preempted,
+}
+
 async fn embed_pending_batch<Id, FList, FSave>(
     state: &DaemonState,
     kind: &str,
@@ -208,12 +215,16 @@ async fn embed_pending_batch<Id, FList, FSave>(
     poisoned: &mut std::collections::HashSet<String>,
     list_fn: FList,
     save_fn: FSave,
-) -> bool
+) -> EmbedBatchOutcome
 where
     Id: Send + std::fmt::Display + 'static,
     FList: FnOnce(&IndexDb, usize) -> Result<Vec<(Id, String)>, String> + Send + 'static,
     FSave: FnOnce(&mut IndexDb, &[(Id, Vec<u8>)]) -> Result<usize, String> + Send + 'static,
 {
+    let start_gen = state.preempt_generation();
+    if state.has_active_interactive_lease() {
+        return EmbedBatchOutcome::Preempted;
+    }
     let fetch_limit = (batch_limit + poisoned.len()).min(200);
     let reader_arc = Arc::clone(&state.db_reader);
     let raw_pending = tokio::task::spawn_blocking(move || {
@@ -230,18 +241,30 @@ where
         .take(batch_limit)
         .collect();
     if pending.is_empty() {
-        return false;
+        return EmbedBatchOutcome::Empty;
     }
 
     let texts: Vec<String> = pending
         .iter()
         .map(|(_, t)| t.chars().take(BG_TEXT_MAX_CHARS).collect())
         .collect();
-    let items: Vec<(Id, Vec<u8>)> = match state
+    let bg_ollama = state
         .ollama
-        .embed_documents_batch(&state.config.ollama.embed_model, &texts)
-        .await
-    {
+        .clone()
+        .with_embed_threads(Some(state.config.ollama.effective_bg_embed_threads()));
+
+    // Libra Preemptive QoS: race the in-flight Ollama HTTP request against interactive preemption.
+    // Dropping the reqwest future closes the TCP socket immediately (`HTTP 499` in Ollama),
+    // aborting background CPU tensor evaluation within ~10-25ms so interactive chat never queues.
+    let batch_res = tokio::select! {
+        biased;
+        _ = state.wait_for_preemption(start_gen) => {
+            return EmbedBatchOutcome::Preempted;
+        }
+        res = bg_ollama.embed_documents_batch(&state.config.ollama.embed_model, &texts) => res,
+    };
+
+    let items: Vec<(Id, Vec<u8>)> = match batch_res {
         Ok(vecs) if vecs.len() == pending.len() => pending
             .into_iter()
             .zip(vecs)
@@ -258,11 +281,15 @@ where
             let mut salvaged = Vec::new();
             let mut consecutive_transport_errs = 0usize;
             for ((id, _), text) in pending.into_iter().zip(texts) {
-                match state
-                    .ollama
-                    .embed_documents_batch(&state.config.ollama.embed_model, &[text])
-                    .await
-                {
+                let single_slice = [text];
+                let single_res = tokio::select! {
+                    biased;
+                    _ = state.wait_for_preemption(start_gen) => {
+                        return EmbedBatchOutcome::Preempted;
+                    }
+                    res = bg_ollama.embed_documents_batch(&state.config.ollama.embed_model, &single_slice) => res,
+                };
+                match single_res {
                     Ok(mut vecs) if !vecs.is_empty() => {
                         consecutive_transport_errs = 0;
                         salvaged.push((id, encode_f32_blob(&vecs.remove(0))));
@@ -291,7 +318,7 @@ where
         }
     };
     if items.is_empty() {
-        return false;
+        return EmbedBatchOutcome::Empty;
     }
 
     let writer_arc = Arc::clone(&state.db);
@@ -304,7 +331,11 @@ where
     })
     .await
     .unwrap_or(0);
-    saved > 0
+    if saved > 0 {
+        EmbedBatchOutcome::Saved
+    } else {
+        EmbedBatchOutcome::Empty
+    }
 }
 
 async fn run_background_embeddings(
@@ -375,7 +406,7 @@ async fn run_background_embeddings(
     // Priority-interleaved embedding: NEVER starve high-signal personal/receipt mail & WhatsApp
     // behind a large document-chunk backlog. Run one small message batch AND one recent doc-chunk
     // batch per idle cycle (re-checking interactive quietness AND load in between), then artifacts.
-    let did_msgs = embed_pending_batch(
+    let msg_out = embed_pending_batch(
         state,
         "msg",
         batch_limit,
@@ -384,8 +415,11 @@ async fn run_background_embeddings(
         |db, items| db.set_message_embeddings_batch(items),
     )
     .await;
+    if msg_out == EmbedBatchOutcome::Preempted {
+        return (EmbedTick::Deferred, interval_secs);
+    }
 
-    let did_docs = if state.is_interactive_quiet(idle_secs) && !is_system_busy(max_load_ratio) {
+    let doc_out = if state.is_interactive_quiet(idle_secs) && !is_system_busy(max_load_ratio) {
         embed_pending_batch(
             state,
             "chunk",
@@ -396,10 +430,13 @@ async fn run_background_embeddings(
         )
         .await
     } else {
-        false
+        EmbedBatchOutcome::Preempted
     };
+    if doc_out == EmbedBatchOutcome::Preempted {
+        return (EmbedTick::Deferred, interval_secs);
+    }
 
-    if did_msgs || did_docs {
+    if msg_out == EmbedBatchOutcome::Saved || doc_out == EmbedBatchOutcome::Saved {
         return (EmbedTick::Progressed, interval_secs);
     }
 
@@ -407,7 +444,7 @@ async fn run_background_embeddings(
         return (EmbedTick::Deferred, interval_secs);
     }
 
-    let did_artifacts = embed_pending_batch(
+    let art_out = embed_pending_batch(
         state,
         "art",
         batch_limit,
@@ -416,8 +453,44 @@ async fn run_background_embeddings(
         |db, items| db.set_artifact_embeddings_batch(items),
     )
     .await;
-    if did_artifacts {
+    if art_out == EmbedBatchOutcome::Preempted {
+        return (EmbedTick::Deferred, interval_secs);
+    }
+    if art_out == EmbedBatchOutcome::Saved {
         return (EmbedTick::Progressed, interval_secs);
+    }
+
+    // Embed active bi-temporal `memory_facts` so dense hybrid episodic recall works seamlessly.
+    let mem_out = embed_pending_batch(
+        state,
+        "mem",
+        batch_limit,
+        poisoned,
+        |db, lim| db.list_memory_facts_missing_embeddings(lim),
+        |db, items| db.set_memory_fact_embeddings_batch(items),
+    )
+    .await;
+    if mem_out == EmbedBatchOutcome::Preempted {
+        return (EmbedTick::Deferred, interval_secs);
+    }
+    if mem_out == EmbedBatchOutcome::Saved {
+        return (EmbedTick::Progressed, interval_secs);
+    }
+
+    // Preemptible idle-time SLM Memory Writer (LightMem / SimpleMem): runs ONLY during deep idle
+    // when urgent embeddings are caught up and battery is AC or >= 40%.
+    let power_ok_for_slm = !bat.discharging || bat.capacity_pct.is_some_and(|c| c >= 40);
+    if power_ok_for_slm
+        && health.has_chat_model
+        && state.is_interactive_quiet(idle_secs)
+        && !is_system_busy(max_load_ratio)
+    {
+        if crate::memory_writer::run_preemptible_slm_memory_tick(state, 1).await {
+            return (EmbedTick::Progressed, interval_secs);
+        }
+        if crate::vision_captioner::run_preemptible_vision_caption_tick(state, &health).await {
+            return (EmbedTick::Progressed, interval_secs);
+        }
     }
 
     // Background prefix-version upgrade (`embed_version < CURRENT_EMBED_VERSION`): once all
@@ -432,7 +505,7 @@ async fn run_background_embeddings(
     if model_needs_prefix && state.is_interactive_quiet(idle_secs) && !is_system_busy(max_load_ratio)
     {
         let upgrade_limit = (batch_limit / 2).max(1);
-        let upgraded_msgs = embed_pending_batch(
+        let up_msg = embed_pending_batch(
             state,
             "msg_v2",
             upgrade_limit,
@@ -446,7 +519,10 @@ async fn run_background_embeddings(
             |db, items| db.set_message_embeddings_batch(items),
         )
         .await;
-        let upgraded_docs = if !upgraded_msgs
+        if up_msg == EmbedBatchOutcome::Preempted {
+            return (EmbedTick::Deferred, interval_secs);
+        }
+        let up_doc = if up_msg != EmbedBatchOutcome::Saved
             && state.is_interactive_quiet(idle_secs)
             && !is_system_busy(max_load_ratio)
         {
@@ -465,9 +541,12 @@ async fn run_background_embeddings(
             )
             .await
         } else {
-            false
+            EmbedBatchOutcome::Empty
         };
-        if upgraded_msgs || upgraded_docs {
+        if up_doc == EmbedBatchOutcome::Preempted {
+            return (EmbedTick::Deferred, interval_secs);
+        }
+        if up_msg == EmbedBatchOutcome::Saved || up_doc == EmbedBatchOutcome::Saved {
             return (EmbedTick::Progressed, interval_secs);
         }
     }

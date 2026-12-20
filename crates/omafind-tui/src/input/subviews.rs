@@ -6,8 +6,9 @@ use super::{leave_subview, on_query_edited, trigger_ai};
 use crate::state::{AppAction, AppState, ScopeTab, UiMode};
 use crate::worker::{
     spawn_consolidate_memory, spawn_delete_chat_thread, spawn_focus_desktop_window,
-    spawn_load_contact_messages, spawn_load_contacts, spawn_load_desktop_state,
-    spawn_load_memory_facts, spawn_load_protocols_view, spawn_load_remote_audit, WorkerEvent,
+    spawn_load_contact_messages, spawn_load_contacts, spawn_load_daily_brief,
+    spawn_load_desktop_state, spawn_load_memory_facts, spawn_load_protocols_view,
+    spawn_load_remote_audit, spawn_move_desktop_window, spawn_toggle_desktop_float, WorkerEvent,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
@@ -481,6 +482,93 @@ pub(super) fn handle_desktop_key(
                 };
                 spawn_focus_desktop_window(tx.clone(), w.address, label);
             }
+            AppAction::None
+        }
+        (KeyCode::Char('f'), KeyModifiers::ALT) => {
+            if let Some(w) = app.selected_desktop_window().cloned() {
+                let label = if w.class.is_empty() {
+                    w.address.clone()
+                } else {
+                    w.class.clone()
+                };
+                spawn_toggle_desktop_float(tx.clone(), w.address, label);
+            }
+            AppAction::None
+        }
+        (KeyCode::Char('m'), KeyModifiers::ALT) => {
+            if let (Some(snap), Some(w)) = (
+                app.desktop_snapshot.as_ref(),
+                app.selected_desktop_window().cloned(),
+            ) {
+                let ws_id = snap.active_workspace_id;
+                let label = if w.class.is_empty() {
+                    w.address.clone()
+                } else {
+                    w.class.clone()
+                };
+                spawn_move_desktop_window(tx.clone(), w.address, ws_id, label);
+            }
+            AppAction::None
+        }
+        (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+            app.insert_char(ch);
+            on_query_edited(app, tx);
+            AppAction::None
+        }
+        _ => AppAction::None,
+    }
+}
+
+pub(super) fn handle_brief_key(
+    app: &mut AppState,
+    key: KeyEvent,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+) -> AppAction {
+    match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) => {
+            if !app.query.is_empty() {
+                app.clear_query();
+                app.brief_selected = 0;
+                app.brief_preview_scroll = 0;
+            } else {
+                leave_subview(app, tx);
+            }
+            AppAction::None
+        }
+        (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+            app.move_brief_selection(1);
+            AppAction::None
+        }
+        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => {
+            app.move_brief_selection(-1);
+            AppAction::None
+        }
+        (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+            app.scroll_brief_preview_down(10);
+            AppAction::None
+        }
+        (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+            app.scroll_brief_preview_up(10);
+            AppAction::None
+        }
+        (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+            app.brief_loaded = false;
+            spawn_load_daily_brief(tx.clone(), 14);
+            app.status_banner = Some("Refreshing daily brief…".into());
+            AppAction::None
+        }
+        (KeyCode::Char('s'), KeyModifiers::ALT) => {
+            let prompt = if let Some(ref b) = app.daily_brief {
+                format!(
+                    "Summarize my proactive brief into 3 crisp priority actions:\n\n{}",
+                    b.render_markdown()
+                )
+            } else {
+                "Summarize my unanswered emails, upcoming deadlines, and pending drafts.".into()
+            };
+            app.mode = UiMode::Chat;
+            app.clear_query();
+            trigger_ai(app, prompt, true, tx);
             AppAction::None
         }
         (KeyCode::Char(ch), KeyModifiers::NONE | KeyModifiers::SHIFT) => {

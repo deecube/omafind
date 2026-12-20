@@ -5,9 +5,9 @@ use super::{reset_to_landing_clean, trigger_ai, trigger_ai_opts, trigger_search}
 use crate::state::{AppAction, AppState, ChatTurn, MailFilterTab, ScopeTab, UiMode};
 use crate::worker::{
     spawn_audit_watcher, spawn_consolidate_memory, spawn_load_chat_history, spawn_load_contacts,
-    spawn_load_desktop_state, spawn_load_memory_facts, spawn_load_protocols_view,
-    spawn_load_remote_audit, spawn_mail_digest, spawn_reindex, spawn_roots_command,
-    spawn_screen_capture, WorkerEvent,
+    spawn_load_daily_brief, spawn_load_desktop_state, spawn_load_memory_facts,
+    spawn_load_protocols_view, spawn_load_remote_audit, spawn_mail_digest, spawn_reindex,
+    spawn_roots_command, spawn_screen_capture, WorkerEvent,
 };
 use tokio::sync::mpsc;
 
@@ -61,6 +61,23 @@ pub(super) fn execute_slash_command(
                 app.memory_loaded = false;
                 spawn_load_memory_facts(tx.clone());
             }
+            AppAction::None
+        }
+        "/brief" | "/today" => {
+            app.cancel_audit_watch();
+            app.cancel_contacts_recent();
+            app.nav_back = Some(app.mode);
+            app.mode = UiMode::Brief;
+            let days = rest.trim().parse::<u32>().unwrap_or(14).clamp(1, 90);
+            if rest.trim().parse::<u32>().is_err() {
+                app.set_query_text(rest);
+            } else {
+                app.clear_query();
+            }
+            app.brief_selected = 0;
+            app.brief_preview_scroll = 0;
+            app.brief_loaded = false;
+            spawn_load_daily_brief(tx.clone(), days);
             AppAction::None
         }
         "/desktop" => {

@@ -552,6 +552,26 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         }
     }
 
+    // Bi-temporal episodic memory v2 columns on `memory_facts` (non-destructive migration).
+    for (col, ddl) in [
+        ("kind", "TEXT NOT NULL DEFAULT 'fact'"),
+        ("valid_at", "INTEGER"),
+        ("invalid_at", "INTEGER"),
+        ("superseded_by", "TEXT"),
+        ("confidence", "REAL NOT NULL DEFAULT 1.0"),
+        ("extractor", "TEXT NOT NULL DEFAULT 'rule'"),
+        ("embedding", "BLOB"),
+        ("embed_version", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !table_has_column(conn, "memory_facts", col)? {
+            conn.execute(
+                &format!("ALTER TABLE memory_facts ADD COLUMN {col} {ddl}"),
+                [],
+            )
+            .map_err(|e| format!("Failed migrating memory_facts.{col} column: {e}"))?;
+        }
+    }
+
     ensure_messages_fts_v2(conn)?;
 
     conn.execute_batch(
@@ -570,6 +590,10 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
          CREATE INDEX IF NOT EXISTS idx_messages_embedded_time ON messages(sent_at DESC) WHERE embedding IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_unembedded ON messages(sent_at DESC) WHERE embedding IS NULL;
          CREATE INDEX IF NOT EXISTS idx_messages_stale_embed ON messages(sent_at DESC) WHERE embedding IS NOT NULL AND embed_version < 2;
+         CREATE INDEX IF NOT EXISTS idx_memory_facts_active_valid
+             ON memory_facts(valid_at) WHERE invalid_at IS NULL AND valid_at IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_memory_facts_unembedded
+             ON memory_facts(updated_at DESC) WHERE embedding IS NULL AND invalid_at IS NULL;
          -- Covering index for the digest's per-thread WhatsApp scans (archive-as-signal,
          -- bilateral detection): index-only GROUP BY thread_id without reading message bodies.
          CREATE INDEX IF NOT EXISTS idx_messages_thread_cover

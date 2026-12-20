@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 const MAX_EXTRACTED_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_IMAGE_OCR_TEXT_BYTES: u64 = 256 * 1024;
 const MAX_IMAGE_OCR_FILE_BYTES: u64 = 12 * 1024 * 1024;
-const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(15);
 const TESSERACT_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone)]
@@ -257,58 +256,7 @@ pub fn extract_document_text_with_opts(
     let text = if source_type == "image" {
         extract_image_text(path, meta.len(), &ext, run_image_ocr)
     } else if source_type == "pdf" {
-        let mut child = Command::new("pdftotext")
-            .arg("-layout")
-            .arg("-nopgbrk")
-            .arg(path)
-            .arg("-")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("pdftotext failed: {e}"))?;
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "pdftotext stdout pipe missing".to_string())?;
-        let reader_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            (&mut stdout)
-                .take(MAX_EXTRACTED_TEXT_BYTES)
-                .read_to_end(&mut buf)?;
-            // Drain any excess output so `pdftotext` never blocks on a full pipe.
-            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-            Ok(buf)
-        });
-
-        let deadline = Instant::now() + PDFTOTEXT_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Ok(None);
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("pdftotext wait failed: {e}"));
-                }
-            }
-        };
-
-        let out_bytes = reader_handle
-            .join()
-            .map_err(|_| "pdftotext reader panicked".to_string())?
-            .map_err(|e| format!("pdftotext read failed: {e}"))?;
-        if !status.success() {
-            return Ok(None);
-        }
-        String::from_utf8_lossy(&out_bytes).into_owned()
+        crate::pdf_layout::extract_pdf_text_spatial(path, run_image_ocr)?
     } else {
         // Sniff the first 8 KiB for NUL bytes before reading large files into RAM.
         let mut file = File::open(path).map_err(|e| format!("open failed: {e}"))?;

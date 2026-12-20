@@ -82,9 +82,9 @@ impl Default for OllamaConfig {
             fail_closed_on_private: true,
             thinking: false,
             draft_timeout_secs: 240,
-            keep_alive: "5m".to_string(),
-            embed_keep_alive: "5m".to_string(),
-            embed_threads: None,
+            keep_alive: "15m".to_string(),
+            embed_keep_alive: "15m".to_string(),
+            embed_threads: Some(2),
             bg_embed_batch_size: 2,
             bg_embed_interval_secs: 45,
             bg_embed_idle_secs: 45,
@@ -102,16 +102,20 @@ impl OllamaConfig {
 
     pub fn effective_keep_alive(&self) -> &str {
         let s = self.keep_alive.trim();
-        if s.is_empty() { "5m" } else { s }
+        if s.is_empty() { "15m" } else { s }
     }
 
     pub fn effective_embed_keep_alive(&self) -> &str {
         let s = self.embed_keep_alive.trim();
-        if s.is_empty() { "5m" } else { s }
+        if s.is_empty() { "15m" } else { s }
     }
 
     pub fn effective_embed_threads(&self) -> Option<u32> {
         self.embed_threads.filter(|&n| n > 0).map(|n| n.clamp(1, 64))
+    }
+
+    pub fn effective_bg_embed_threads(&self) -> u32 {
+        self.effective_embed_threads().unwrap_or(2)
     }
 
     pub fn bg_batch_size(&self) -> usize {

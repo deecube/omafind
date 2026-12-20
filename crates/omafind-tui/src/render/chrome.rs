@@ -211,6 +211,25 @@ pub(super) fn draw_top_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 Style::default().fg(t.fg_dim),
             ));
         }
+        UiMode::Brief => {
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            left_spans.push(Span::styled(
+                "Daily Brief",
+                Style::default()
+                    .fg(t.fg_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled("  ·  ", Style::default().fg(t.border_muted)));
+            let n = app
+                .daily_brief
+                .as_ref()
+                .map(|b| b.total_items())
+                .unwrap_or(0);
+            left_spans.push(Span::styled(
+                format!("{n} item{}", if n == 1 { "" } else { "s" }),
+                Style::default().fg(t.fg_dim),
+            ));
+        }
     }
 
     if app.screen_context_text.is_some() {
@@ -581,6 +600,10 @@ pub(super) fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect)
             let n = app.filtered_desktop_windows().len();
             (None, format!("{n} win{}  ", if n == 1 { "" } else { "s" }))
         }
+        UiMode::Brief => {
+            let n = app.filtered_brief_items().len();
+            (None, format!("{n} item{}  ", if n == 1 { "" } else { "s" }))
+        }
     };
 
     let hint_total_chars = right_hint.chars().count() + usize::from(hint_dot.is_some()) * 2;
@@ -642,6 +665,7 @@ pub(super) fn draw_prompt_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect)
         }
         UiMode::Memory => "Filter consolidated facts by entity, attribute, value, or source…",
         UiMode::Desktop => "Filter open Hyprland windows by class, title, or workspace…",
+        UiMode::Brief => "Filter deadlines, awaiting replies, commitments, or pending drafts…",
     };
 
     let lead_glyph = if scroll_byte > 0 { "‹" } else { "❯" };
@@ -910,7 +934,15 @@ pub(super) fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ],
             UiMode::Desktop => vec![
                 ("Enter", "focus"),
+                ("Alt+M", "pull here"),
+                ("Alt+F", "float"),
+                ("Ctrl+D/U", "scroll"),
+                ("Ctrl+R", "refresh"),
+                ("Esc", "back"),
+            ],
+            UiMode::Brief => vec![
                 ("↑↓", "select"),
+                ("Alt+S", "ask AI"),
                 ("Ctrl+D/U", "scroll"),
                 ("Ctrl+Y", "copy"),
                 ("Ctrl+R", "refresh"),

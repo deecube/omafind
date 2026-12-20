@@ -142,6 +142,7 @@ async fn dispatch_request(
     if !matches!(
         req,
         DaemonRequest::Ping
+            | DaemonRequest::InteractiveLease { .. }
             | DaemonRequest::Status
             | DaemonRequest::OllamaStatus
             | DaemonRequest::WaitForUpdate { .. }
@@ -151,6 +152,14 @@ async fn dispatch_request(
     }
     match req {
         DaemonRequest::Ping => Ok(DaemonResponse::Ok),
+        DaemonRequest::InteractiveLease { acquire, ttl_secs } => {
+            if acquire {
+                state.acquire_interactive_lease(ttl_secs);
+            } else {
+                state.release_interactive_lease();
+            }
+            Ok(DaemonResponse::Ok)
+        }
         DaemonRequest::OllamaStatus => Ok(DaemonResponse::OllamaStatus(ollama_health(&state).await)),
         DaemonRequest::Status => {
             let stats_fut = async {
@@ -1004,10 +1013,12 @@ async fn dispatch_request(
             allow_private,
             limit,
         } => {
+            let health = ollama_health_fast(&state).await;
+            let q_vec = crate::embedder::embed_query_if_ready(&state, &query, &health).await;
             let st = Arc::clone(&state);
             let facts = tokio::task::spawn_blocking(move || {
                 let db = st.db_reader.lock().map_err(|e| e.to_string())?;
-                db.search_memory_facts(&query, allow_private, limit)
+                db.search_memory_facts_hybrid(&query, q_vec.as_deref(), allow_private, limit)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -1038,6 +1049,20 @@ async fn dispatch_request(
             .await
             .map_err(|e| e.to_string())??;
             Ok(DaemonResponse::MemoryConsolidated(stats))
+        }
+        DaemonRequest::DailyBrief {
+            horizon_days,
+            allow_private,
+        } => {
+            let st = Arc::clone(&state);
+            let own = state.config.connectors.own_emails_csv();
+            let brief = tokio::task::spawn_blocking(move || {
+                let db = st.db_reader.lock().map_err(|e| e.to_string())?;
+                db.generate_daily_brief(&own, horizon_days, allow_private)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(DaemonResponse::DailyBrief(brief))
         }
         DaemonRequest::ListRemoteAudit { limit, status } => {
             let st = Arc::clone(&state);

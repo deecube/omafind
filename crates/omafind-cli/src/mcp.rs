@@ -134,6 +134,27 @@ struct ListContactsArgs {
     limit: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DailyBriefArgs {
+    #[serde(default = "default_brief_days_14")]
+    horizon_days: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopActionArgs {
+    action: String,
+    target: Option<String>,
+    workspace_id: Option<i32>,
+    #[serde(default)]
+    follow: bool,
+}
+
+fn default_brief_days_14() -> u32 {
+    14
+}
+
 fn default_triage_mode() -> String {
     "digest".to_string()
 }
@@ -367,6 +388,36 @@ pub fn build_mcp_tools_list() -> Value {
                     "additionalProperties": false
                 },
                 "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_daily_brief",
+                "title": "Generate Grounded Daily Brief & Commitment Tracker",
+                "description": "Returns a provenance-grounded brief of upcoming deadlines/renewals, unanswered messages awaiting reply, open commitments, and pending drafts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "horizon_days": { "type": "integer", "minimum": 1, "maximum": 90, "description": "Lookahead days for deadlines and renewals (default 14)." }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "openWorldHint": false }
+            },
+            {
+                "name": "omafind_desktop_action",
+                "title": "Run Safe Reversible Hyprland Desktop Action",
+                "description": "Runs a reversible Hyprland window/workspace action (focus_window, switch_workspace, move_window, toggle_floating, launch_app) and returns a compact post-action semantic diff. Destructive close actions are blocked over MCP.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["focus_window", "switch_workspace", "move_window", "toggle_floating", "launch_app"] },
+                        "target": { "type": "string", "description": "Window ref_id (w1), address (0x...), class/title, or app name." },
+                        "workspace_id": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Target workspace ID for switch_workspace or move_window." },
+                        "follow": { "type": "boolean", "description": "Follow window when moving workspaces (default false)." }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
             }
         ]
     })
@@ -998,6 +1049,79 @@ async fn handle_mcp_tool_call(
             let detail = format!("query={:?} contacts={}", redact_secrets(&q), wrapped.len());
             (
                 text_result(&json!({ "count": wrapped.len(), "contacts": wrapped })),
+                detail,
+            )
+        }
+        "omafind_daily_brief" => {
+            let input: DailyBriefArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let horizon_days = input.horizon_days.clamp(1, 90);
+            let brief = match send_ipc_request(&DaemonRequest::DailyBrief {
+                horizon_days,
+                allow_private,
+            })
+            .await
+            {
+                Ok(DaemonResponse::DailyBrief(b)) => b,
+                Ok(DaemonResponse::Error { message }) => return Err(message),
+                Err(e) if e.starts_with("Daemon offline") => IndexDb::open(&db_path())?
+                    .generate_daily_brief(
+                        &cfg.connectors.own_emails_csv(),
+                        horizon_days,
+                        allow_private,
+                    )?,
+                Err(e) => return Err(e),
+                Ok(other) => return Err(format!("Unexpected daemon response: {other:?}")),
+            };
+            let rendered = wrap_untrusted("daily_brief", "omafind", &brief.render_markdown());
+            let detail = format!("horizon_days={horizon_days} items={}", brief.total_items());
+            (
+                text_result(&json!({
+                    "horizonDays": brief.horizon_days,
+                    "totalItems": brief.total_items(),
+                    "pendingCount": brief.pending_actions.len(),
+                    "deadlinesCount": brief.upcoming_deadlines.len(),
+                    "awaitingReplyCount": brief.awaiting_reply.len(),
+                    "commitmentsCount": brief.open_commitments.len(),
+                    "markdown": rendered,
+                })),
+                detail,
+            )
+        }
+        "omafind_desktop_action" => {
+            let input: DesktopActionArgs = serde_json::from_value(args)
+                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let action = input.action.trim().to_ascii_lowercase();
+            let target = input.target.unwrap_or_default();
+            let ws_id = input.workspace_id;
+            let follow = input.follow;
+            let res = tokio::task::spawn_blocking(move || match action.as_str() {
+                "focus_window" => omafind_core::desktop_aci::focus_window(target.trim()),
+                "switch_workspace" => {
+                    let id = ws_id.ok_or_else(|| "workspace_id is required for switch_workspace".to_string())?;
+                    omafind_core::desktop_aci::switch_workspace(id)
+                }
+                "move_window" => {
+                    let id = ws_id.ok_or_else(|| "workspace_id is required for move_window".to_string())?;
+                    omafind_core::desktop_aci::move_window_to_workspace(target.trim(), id, follow)
+                }
+                "toggle_floating" => {
+                    omafind_core::desktop_aci::toggle_window_floating(target.trim())
+                }
+                "launch_app" => omafind_core::desktop_aci::launch_app_with_diff(target.trim()),
+                other => Err(format!("Unsupported or blocked desktop action over MCP: {other}")),
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            let detail = format!("action={} target={}", res.action, res.target);
+            (
+                text_result(&json!({
+                    "action": res.action,
+                    "target": res.target,
+                    "ok": res.ok,
+                    "message": res.message,
+                    "diff": res.diff.render_compact(),
+                })),
                 detail,
             )
         }

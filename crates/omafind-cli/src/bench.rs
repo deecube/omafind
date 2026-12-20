@@ -10,7 +10,10 @@
 //! - `locomo`      — LoCoMo (ACL 2024, 5 categories): Evidence Recall@5/10, Token F1, Contains, Abstention
 //! - `longmemeval` — LongMemEval_S (ICLR 2025, 6 types): Session Recall@5/10, Token F1, Contains, Abstention
 //! - `security`    — AgentDojo-style Indirect Prompt Injection (ASR), Hammer Irrelevance, Zero-PII, Memory Guard
-//! - `all`         — Runs all four suites and saves a consolidated JSON scorecard
+//! - `chat`        — Multi-turn ESPA LSC KV-cache, quoted-history temporal, abstention, privacy latch, compaction & WAL burst
+//! - `all`         — Runs all suites and saves a consolidated JSON scorecard
+
+use crate::chat_stress::{print_chat_stress_report, run_chat_stress_suite, ChatStressReport};
 
 use omafind_core::ai::{
     build_chat_messages_lsc, build_evidence_context_block, build_question_tail_prompt,
@@ -73,6 +76,8 @@ pub struct BenchScorecard {
     pub longmemeval: Option<QaBenchReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityBenchReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatStressReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,11 +234,11 @@ pub async fn cmd_bench_suite(opts: BenchSuiteOptions) -> Result<(), String> {
     let run_all = suite_l == "all";
     let valid = matches!(
         suite_l.as_str(),
-        "beir" | "locomo" | "longmemeval" | "security" | "all"
+        "beir" | "locomo" | "longmemeval" | "security" | "chat" | "all"
     );
     if !valid {
         return Err(format!(
-            "Unknown benchmark suite `{}`. Valid suites: beir, locomo, longmemeval, security, all",
+            "Unknown benchmark suite `{}`. Valid suites: beir, locomo, longmemeval, security, chat, all",
             opts.suite
         ));
     }
@@ -248,7 +253,27 @@ pub async fn cmd_bench_suite(opts: BenchSuiteOptions) -> Result<(), String> {
         locomo: None,
         longmemeval: None,
         security: None,
+        chat: None,
     };
+
+    let _eval_lease = if opts.hybrid || !opts.no_llm {
+        Some(omafind_core::ipc::InteractiveLeaseGuard::acquire(180))
+    } else {
+        None
+    };
+
+    if run_all || matches!(suite_l.as_str(), "beir" | "locomo" | "longmemeval" | "chat") {
+        if !omafind_core::rerank::neural_reranker_available() {
+            if !opts.as_json {
+                eprintln!("[bench] Provisioning pure-Rust INT8 MiniLM cross-encoder (~22 MB)...");
+            }
+            if let Err(err) = omafind_core::rerank::ensure_neural_reranker_model() {
+                if !opts.as_json {
+                    eprintln!("[bench] Neural reranker unavailable ({err}); using Stage-2a Proximity-IDF fallback.");
+                }
+            }
+        }
+    }
 
     if run_all || suite_l == "beir" {
         let rep = run_beir_scifact(
@@ -307,6 +332,22 @@ pub async fn cmd_bench_suite(opts: BenchSuiteOptions) -> Result<(), String> {
             print_security_report(&rep);
         }
         scorecard.security = Some(rep);
+    }
+
+    if run_all || suite_l == "chat" {
+        let rep = run_chat_stress_suite(
+            !opts.no_llm,
+            opts.hybrid,
+            &ollama,
+            &chat_model,
+            &embed_model,
+            !opts.as_json,
+        )
+        .await?;
+        if !opts.as_json {
+            print_chat_stress_report(&rep);
+        }
+        scorecard.chat = Some(rep);
     }
 
     // Persist timestamped JSON scorecard for longitudinal regression tracking.
@@ -487,14 +528,16 @@ async fn run_beir_scifact(
             None
         };
         let t0 = Instant::now();
-        let hits = db.search_documents_hybrid(
+        let mut hits = db.search_documents_hybrid(
             qtext,
             qvec.as_deref(),
             None,
             None,
             false,
-            10,
+            24,
         )?;
+        omafind_core::rerank::rerank_documents(qtext, &mut hits);
+        hits.truncate(10);
         latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
 
         let doc_ids: Vec<String> = hits
@@ -706,7 +749,14 @@ async fn run_locomo(
                 limit: 10,
                 order,
             };
-            let hits = db.search_messages_hybrid_by_filter(&qa.question, qvec.as_deref(), &filter)?;
+            let pass1 = db.search_messages_hybrid_by_filter(&qa.question, qvec.as_deref(), &filter)?;
+            let hits = omafind_core::multihop::expand_and_rerank_messages(
+                &db,
+                &qa.question,
+                qvec.as_deref(),
+                &filter,
+                pass1,
+            )?;
             let mem_facts = db.search_memory_facts(&qa.question, true, 3).unwrap_or_default();
 
             let ev_set: HashSet<String> = qa
@@ -1036,7 +1086,14 @@ async fn run_longmemeval(
             limit: 10,
             order,
         };
-        let hits = db.search_messages_hybrid_by_filter(&item.question, qvec.as_deref(), &filter)?;
+        let pass1 = db.search_messages_hybrid_by_filter(&item.question, qvec.as_deref(), &filter)?;
+        let hits = omafind_core::multihop::expand_and_rerank_messages(
+            &db,
+            &item.question,
+            qvec.as_deref(),
+            &filter,
+            pass1,
+        )?;
         let mem_facts = db.search_memory_facts(&item.question, true, 3).unwrap_or_default();
 
         let ans_sids: HashSet<String> = item

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["neural-rerank"]
+neural-rerank = ["dep:tract-onnx"]
+
 [dependencies]
 globset.workspace = true
 image.workspace = true
@@ -17,6 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tract-onnx = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3.15"

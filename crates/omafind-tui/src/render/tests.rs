@@ -1449,9 +1449,25 @@ fn layout_invariant_sweep_holds_across_viewports_modes_scopes_and_themes() {
         UiMode::Protocols,
         UiMode::Memory,
         UiMode::Desktop,
+        UiMode::Brief,
     ];
 
     let mut app = AppState::new(TuiLaunchOptions::default());
+    app.brief_loaded = true;
+    app.daily_brief = Some(omafind_core::db::DailyBrief {
+        generated_at: 1_796_900_000,
+        horizon_days: 14,
+        upcoming_deadlines: vec![omafind_core::db::BriefItem {
+            category: "deadline".into(),
+            title: "CloudOne Hosting: renewal date".into(),
+            subtitle: "2026-12-25".into(),
+            detail: "Renewal due in 5 days".into(),
+            badge: "in 5d".into(),
+            source_ref: "doc:vendor_contacts.json".into(),
+            timestamp: 1_797_336_000,
+        }],
+        ..Default::default()
+    });
     app.memory_loaded = true;
     app.memory_facts = vec![omafind_core::db::MemoryFactRecord {
         id: "mf_1".into(),
@@ -1463,6 +1479,12 @@ fn layout_invariant_sweep_holds_across_viewports_modes_scopes_and_themes() {
         sensitivity: "workspace".into(),
         updated_at: 1_796_900_000,
         score: 1.0,
+        kind: "deadline".into(),
+        valid_at: Some(1_797_336_000),
+        invalid_at: None,
+        superseded_by: None,
+        confidence: 1.0,
+        extractor: "rule".into(),
     }];
     app.desktop_loaded = true;
     app.desktop_snapshot = Some(omafind_core::desktop_aci::DesktopStateSnapshot {

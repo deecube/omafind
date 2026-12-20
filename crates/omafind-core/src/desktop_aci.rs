@@ -431,6 +431,62 @@ pub fn switch_workspace(workspace_id: i32) -> Result<DesktopActionResult, String
     })
 }
 
+/// Moves a window to a target Hyprland workspace (`1..=20`), returning a post-action semantic diff.
+pub fn move_window_to_workspace(
+    target: &str,
+    workspace_id: i32,
+    follow: bool,
+) -> Result<DesktopActionResult, String> {
+    if !(1..=20).contains(&workspace_id) {
+        return Err(format!(
+            "Workspace ID {workspace_id} out of safe range (1..=20)."
+        ));
+    }
+    let before = capture_desktop_state()?;
+    let win = before
+        .resolve_window(target)
+        .ok_or_else(|| format!("No open window matched '{target}'."))?
+        .clone();
+    let dispatcher = if follow {
+        "movetoworkspace"
+    } else {
+        "movetoworkspacesilent"
+    };
+    let arg = format!("{workspace_id},address:{}", win.address);
+    hypr_dispatch(&[dispatcher, &arg])?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let after = capture_desktop_state()?;
+    let diff = diff_desktop_state(&before, &after);
+    Ok(DesktopActionResult {
+        action: "move_window".into(),
+        target: format!("{} -> ws:{workspace_id}", win.class),
+        ok: true,
+        message: format!("Moved {} \"{}\" to workspace {workspace_id}", win.class, win.title),
+        diff,
+    })
+}
+
+/// Toggles floating state on a Hyprland window, returning a post-action semantic diff.
+pub fn toggle_window_floating(target: &str) -> Result<DesktopActionResult, String> {
+    let before = capture_desktop_state()?;
+    let win = before
+        .resolve_window(target)
+        .ok_or_else(|| format!("No open window matched '{target}'."))?
+        .clone();
+    let arg = format!("address:{}", win.address);
+    hypr_dispatch(&["togglefloating", &arg])?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let after = capture_desktop_state()?;
+    let diff = diff_desktop_state(&before, &after);
+    Ok(DesktopActionResult {
+        action: "toggle_floating".into(),
+        target: format!("{} ({})", win.class, win.address),
+        ok: true,
+        message: format!("Toggled floating on {} \"{}\"", win.class, win.title),
+        diff,
+    })
+}
+
 /// Closes a Hyprland window by `ref_id`, `address`, or unambiguous class/title match.
 /// High-stakes guardrail (MiniMax Code §4.1 / ESPA): fails closed unless `confirmed == true`,
 /// refuses ambiguous substring matches, and refuses to close sensitive/password-manager windows.

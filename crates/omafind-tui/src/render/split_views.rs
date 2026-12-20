@@ -1979,3 +1979,172 @@ pub(super) fn draw_desktop_split(frame: &mut Frame<'_>, app: &mut AppState, area
         &t,
     );
 }
+
+pub(super) fn draw_brief_split(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    let t = app.theme;
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(46),
+            Constraint::Length(3),
+            Constraint::Percentage(54),
+        ])
+        .split(area);
+    app.last_layout.search_list = cols[0];
+    app.last_layout.search_preview = cols[2];
+
+    let filtered: Vec<omafind_core::db::BriefItem> =
+        app.filtered_brief_items().into_iter().cloned().collect();
+    let selected_idx = if filtered.is_empty() {
+        0
+    } else {
+        app.brief_selected.min(filtered.len() - 1)
+    };
+    let horizon = app
+        .daily_brief
+        .as_ref()
+        .map(|b| b.horizon_days)
+        .unwrap_or(14);
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[0]);
+    let list_detail = format!("{} items · {}d", filtered.len(), horizon);
+    let list_pos = if filtered.is_empty() {
+        String::new()
+    } else {
+        format!("{} / {}", selected_idx + 1, filtered.len())
+    };
+    draw_pane_micro_header(
+        frame,
+        left_rows[0],
+        "DAILY BRIEF",
+        &list_detail,
+        &list_pos,
+        3,
+        2,
+        &t,
+        t.bg,
+    );
+
+    if !app.brief_loaded {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "Generating grounded daily brief…",
+            "",
+            &t,
+            t.bg,
+        );
+    } else if filtered.is_empty() {
+        render_empty_left_pane(
+            frame,
+            left_rows[1],
+            "All clear — no upcoming deadlines or pending drafts",
+            "Press Ctrl+R to refresh or Esc to go back.",
+            &t,
+            t.bg,
+        );
+    } else {
+        let cards: Vec<NavCard> = filtered
+            .iter()
+            .map(|item| {
+                let (glyph, tag, col) = match item.category.as_str() {
+                    "pending" => ("◆", "DRAFT", t.red),
+                    "deadline" => ("▲", "DUE", t.yellow),
+                    "awaiting_reply" => ("●", "REPLY", t.cyan),
+                    _ => ("◇", "PROMISE", t.green),
+                };
+                NavCard {
+                    status_glyph: Some((glyph, col)),
+                    tag,
+                    title: item.title.clone(),
+                    right_meta: item.badge.clone(),
+                    right_color: Some(col),
+                    subtitle: vec![(item.subtitle.clone(), t.fg_dim)],
+                }
+            })
+            .collect();
+        draw_nav_card_list(frame, left_rows[1], &cards, selected_idx, &t, t.bg);
+    }
+
+    draw_floating_vdivider(frame, cols[1], t.border_muted, t.bg);
+
+    let right_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(2)])
+        .split(cols[2]);
+    let pad_x: u16 = 3;
+    let inner_w = right_rows[1].width.saturating_sub(pad_x * 2).max(16) as usize;
+    let mut detail_lines: Vec<Line<'static>> = Vec::new();
+    let header_detail = filtered
+        .get(selected_idx)
+        .map(|it| it.category.replace('_', " "))
+        .unwrap_or_default();
+
+    if let Some(it) = filtered.get(selected_idx) {
+        push_meta_kv(
+            &mut detail_lines,
+            "Title",
+            &it.title,
+            Style::default().fg(t.fg_bright).add_modifier(Modifier::BOLD),
+            t.accent,
+            &t,
+            inner_w,
+        );
+        if !it.badge.is_empty() {
+            push_meta_kv(
+                &mut detail_lines,
+                "Status",
+                &it.badge,
+                Style::default().fg(t.yellow).add_modifier(Modifier::BOLD),
+                t.yellow,
+                &t,
+                inner_w,
+            );
+        }
+        push_meta_kv(
+            &mut detail_lines,
+            "Summary",
+            &it.subtitle,
+            Style::default().fg(t.fg),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        push_meta_kv(
+            &mut detail_lines,
+            "Source",
+            &it.source_ref,
+            Style::default().fg(t.fg_dim),
+            t.border_muted,
+            &t,
+            inner_w,
+        );
+        if !it.detail.trim().is_empty() {
+            detail_lines.push(Line::raw(""));
+            for ln in it.detail.lines().take(24) {
+                detail_lines.push(Line::styled(ln.to_string(), Style::default().fg(t.fg)));
+            }
+        }
+    } else {
+        detail_lines.push(Line::raw(""));
+        detail_lines.push(Line::styled(
+            "Press Alt+S to ask local AI for an executive summary, or Ctrl+R to refresh.",
+            Style::default().fg(t.fg_dim),
+        ));
+    }
+
+    render_right_scroll_pane(
+        frame,
+        right_rows[0],
+        right_rows[1],
+        "BRIEF DETAIL",
+        &header_detail,
+        detail_lines,
+        &mut app.brief_preview_scroll,
+        &mut app.brief_preview_max_scroll,
+        &t,
+    );
+}

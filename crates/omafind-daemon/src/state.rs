@@ -15,13 +15,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Notify};
 
 const OLLAMA_HEALTH_CACHE_TTL: Duration = Duration::from_secs(20);
 const STATS_CACHE_TTL: Duration = Duration::from_secs(20);
 const MAIL_DIGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const AI_CRED_FLAGS_TTL: Duration = Duration::from_secs(60);
-const QUERY_EMBED_CACHE_CAP: usize = 64;
+const QUERY_EMBED_CACHE_CAP: usize = 256;
 
 type MailDigestCacheKey = (u32, usize);
 type MailDigestCacheEntry = (u64, Instant, MailDigest);
@@ -100,6 +100,12 @@ pub struct DaemonState {
     /// Unix timestamp (seconds) of the latest interactive search / AI / planner request so
     /// background embedder and historical IMAP backfill automatically defer during active turns.
     pub(crate) interactive_activity_secs: Arc<AtomicU64>,
+    /// Active interactive chat leases + self-healing TTL expiry + preemption generation counter
+    /// so in-flight background Ollama jobs can be aborted immediately (`HTTP 499`) on turn start.
+    pub(crate) interactive_lease_count: AtomicUsize,
+    pub(crate) interactive_lease_until: AtomicU64,
+    pub(crate) preempt_seq: AtomicU64,
+    pub(crate) preempt_notify: Arc<Notify>,
     query_embed_cache: Mutex<VecDeque<(String, Vec<f32>)>>,
     health_cache: Mutex<Option<(Instant, OllamaHealth)>>,
     health_refresh_in_flight: Arc<AtomicBool>,
@@ -187,6 +193,10 @@ impl DaemonState {
             embedding_busy: AtomicBool::new(false),
             embed_warming: Arc::new(AtomicBool::new(false)),
             interactive_activity_secs: Arc::new(AtomicU64::new(0)),
+            interactive_lease_count: AtomicUsize::new(0),
+            interactive_lease_until: AtomicU64::new(0),
+            preempt_seq: AtomicU64::new(0),
+            preempt_notify: Arc::new(Notify::new()),
             query_embed_cache: Mutex::new(VecDeque::with_capacity(QUERY_EMBED_CACHE_CAP)),
             health_cache: Mutex::new(None),
             health_refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -205,14 +215,89 @@ impl DaemonState {
         })
     }
 
-    /// Records interactive user activity so background embedding & historical IMAP backfill yield.
+    /// Records interactive user activity and immediately signals preemptible background workers.
     pub fn mark_interactive_activity(&self) {
         let now = omafind_core::util::unix_secs().max(0) as u64;
         self.interactive_activity_secs.store(now, Ordering::Relaxed);
+        self.preempt_seq.fetch_add(1, Ordering::Release);
+        self.preempt_notify.notify_waiters();
     }
 
-    /// Returns `true` when no interactive query/AI turn has fired within the last `quiet_secs`.
+    /// Acquires (or refreshes) a self-healing interactive QoS lease and preempts any in-flight
+    /// background Ollama request (`embedder`, SLM memory writer, vision captioner).
+    pub fn acquire_interactive_lease(&self, ttl_secs: u32) {
+        let now = omafind_core::util::unix_secs().max(0) as u64;
+        let ttl = (ttl_secs as u64).clamp(5, 180);
+        let until = now.saturating_add(ttl);
+        let prev = self.interactive_lease_count.load(Ordering::Acquire);
+        if prev < 64 {
+            self.interactive_lease_count.fetch_add(1, Ordering::AcqRel);
+        }
+        self.interactive_lease_until.fetch_max(until, Ordering::AcqRel);
+        self.mark_interactive_activity();
+    }
+
+    /// Releases one interactive QoS lease; keeps `interactive_activity_secs` warm so idle
+    /// cooldown still applies smoothly after the turn ends.
+    pub fn release_interactive_lease(&self) {
+        loop {
+            let cur = self.interactive_lease_count.load(Ordering::Acquire);
+            if cur == 0 {
+                break;
+            }
+            if self
+                .interactive_lease_count
+                .compare_exchange(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        if self.interactive_lease_count.load(Ordering::Acquire) == 0 {
+            self.interactive_lease_until.store(0, Ordering::Release);
+        }
+    }
+
+    /// True while any interactive chat turn holds an unexpired Libra QoS lease.
+    pub fn has_active_interactive_lease(&self) -> bool {
+        let until = self.interactive_lease_until.load(Ordering::Acquire);
+        if until == 0 {
+            return false;
+        }
+        let now = omafind_core::util::unix_secs().max(0) as u64;
+        if now >= until {
+            // Self-heal expired lease (e.g. crashed CLI process).
+            self.interactive_lease_count.store(0, Ordering::Release);
+            self.interactive_lease_until.store(0, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    /// Returns the current preemption generation counter for racing background Ollama futures.
+    pub fn preempt_generation(&self) -> u64 {
+        self.preempt_seq.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as an interactive turn preempts background workers after `since_gen`.
+    pub async fn wait_for_preemption(&self, since_gen: u64) {
+        loop {
+            let notified = self.preempt_notify.notified();
+            if self.preempt_seq.load(Ordering::Acquire) != since_gen {
+                return;
+            }
+            notified.await;
+            if self.preempt_seq.load(Ordering::Acquire) != since_gen {
+                return;
+            }
+        }
+    }
+
+    /// Returns `true` when no interactive lease is held and no query/AI turn fired within `quiet_secs`.
     pub fn is_interactive_quiet(&self, quiet_secs: u64) -> bool {
+        if self.has_active_interactive_lease() {
+            return false;
+        }
         let last = self.interactive_activity_secs.load(Ordering::Relaxed);
         if last == 0 {
             return true;
@@ -587,5 +672,45 @@ mod tests {
         for h in handles {
             assert_eq!(h.join().unwrap(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn libra_preemptive_lease_wakes_waiters_immediately_and_blocks_quiet_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = OmafindConfig::default();
+        let db_path = dir.path().join("qos.sqlite");
+        let db = IndexDb::open_with_key(&db_path, None).unwrap();
+        let state = Arc::new(
+            DaemonState::new(
+                cfg,
+                db,
+                db_path,
+                omafind_core::vault::SecretVault::in_memory(),
+            )
+            .unwrap(),
+        );
+        assert!(state.is_interactive_quiet(30));
+
+        let start_gen = state.preempt_generation();
+        let st_wait = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            st_wait.wait_for_preemption(start_gen).await;
+            true
+        });
+
+        // Yield once so waiter registers its Notify listener, then acquire lease.
+        tokio::task::yield_now().await;
+        state.acquire_interactive_lease(30);
+        assert!(state.has_active_interactive_lease());
+        assert!(!state.is_interactive_quiet(1));
+
+        let woken = tokio::time::timeout(Duration::from_millis(250), waiter)
+            .await
+            .expect("preemption notify must wake within 250ms")
+            .unwrap();
+        assert!(woken);
+
+        state.release_interactive_lease();
+        assert!(!state.has_active_interactive_lease());
     }
 }

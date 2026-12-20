@@ -279,6 +279,65 @@ impl IndexDb {
         Ok(updated)
     }
 
+    /// Returns the most recent `source_type = 'image'` chunk that does not yet have a
+    /// `[Visual Summary]` section, for opportunistic idle-time VLM captioning.
+    pub fn next_uncaptioned_image_chunk(&self) -> Result<Option<(i64, String, String)>, String> {
+        self.conn
+            .query_row(
+                "SELECT c.id, d.path, c.text
+                 FROM chunks c
+                 JOIN documents d ON d.id = c.doc_id
+                 WHERE d.source_type = 'image'
+                   AND c.chunk_index = 0
+                   AND c.text NOT LIKE '%[Visual Summary]%'
+                 ORDER BY d.mtime_ns DESC
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Appends a VLM `[Visual Summary]` to an image chunk, refreshes its FTS5 entry, and clears
+    /// its dense embedding so the background embedder indexes the visual semantics automatically.
+    pub fn append_image_visual_summary(
+        &self,
+        chunk_id: i64,
+        updated_text: &str,
+    ) -> Result<bool, String> {
+        let old_text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT text FROM chunks WHERE id = ?1",
+                params![chunk_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(old) = old_text else {
+            return Ok(false);
+        };
+        let _ = self.conn.execute(
+            "INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', ?1, ?2)",
+            params![chunk_id, old],
+        );
+        let n = self
+            .conn
+            .execute(
+                "UPDATE chunks SET text = ?1, embedding = NULL, embed_version = 0 WHERE id = ?2",
+                params![updated_text, chunk_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if n > 0 {
+            let _ = self.conn.execute(
+                "INSERT INTO chunks_fts(rowid, text) VALUES (?1, ?2)",
+                params![chunk_id, updated_text],
+            );
+        }
+        Ok(n > 0)
+    }
+
     pub fn has_exact_document(&self, path: &str) -> Result<bool, String> {
         let p = path.trim();
         if p.is_empty() {

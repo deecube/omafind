@@ -8,8 +8,8 @@ use omafind_core::agent::{ConversationMemory, PlanSnapshot};
 pub use omafind_core::agent::{PersistedChatThread, PersistedChatTurn, ToolStep};
 use omafind_core::ai::WebSource;
 use omafind_core::db::{
-    ArtifactHit, ContactSummary, DocumentHit, DraftRecord, IndexStats, MemoryFactRecord,
-    MessageHit, MessageRecord, RemoteAuditRecord,
+    ArtifactHit, BriefItem, ContactSummary, DailyBrief, DocumentHit, DraftRecord, IndexStats,
+    MemoryFactRecord, MessageHit, MessageRecord, RemoteAuditRecord,
 };
 use omafind_core::desktop_aci::{DesktopStateSnapshot, DesktopWindow};
 use omafind_core::ipc::PendingApprovalEntry;
@@ -95,6 +95,7 @@ pub enum UiMode {
     Protocols,
     Memory,
     Desktop,
+    Brief,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,6 +748,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/audit", "Monitor WhatsApp Command Centre triggers, traces & responses"),
     ("/protocols", "Browse, edit ($EDITOR), or create TOML protocol recipes"),
     ("/p", "Run or edit a protocol (/p <name>, /p edit <name>, /p new <name>)"),
+    ("/brief", "Proactive daily brief: deadlines, awaiting replies, commitments & drafts"),
     ("/memory", "Browse, search & consolidate encrypted episodic memory facts"),
     ("/desktop", "Inspect Hyprland workspaces & windows and jump directly"),
     ("/history", "Browse, search, resume, or delete previous chats (/history [q])"),
@@ -867,6 +869,13 @@ pub struct AppState {
     pub desktop_selected: usize,
     pub desktop_preview_scroll: u16,
     pub desktop_preview_max_scroll: u16,
+
+    // Grounded proactive daily brief (`UiMode::Brief`)
+    pub daily_brief: Option<DailyBrief>,
+    pub brief_loaded: bool,
+    pub brief_selected: usize,
+    pub brief_preview_scroll: u16,
+    pub brief_preview_max_scroll: u16,
 
     // Live Recall Peek Strip + expandable split drawer (Tab to expand, Esc to fold)
     pub recall_expanded: bool,
@@ -1047,6 +1056,11 @@ impl AppState {
             desktop_selected: 0,
             desktop_preview_scroll: 0,
             desktop_preview_max_scroll: 0,
+            daily_brief: None,
+            brief_loaded: false,
+            brief_selected: 0,
+            brief_preview_scroll: 0,
+            brief_preview_max_scroll: 0,
             recall_expanded: false,
             scope: opts.initial_scope,
             mail_filter: MailFilterTab::All,
@@ -1795,6 +1809,71 @@ impl AppState {
         ))
     }
 
+    pub fn filtered_brief_items(&self) -> Vec<&BriefItem> {
+        let Some(ref brief) = self.daily_brief else {
+            return Vec::new();
+        };
+        let q = self.query.trim().to_ascii_lowercase();
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        brief
+            .all_items()
+            .into_iter()
+            .filter(|it| {
+                if tokens.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    it.category, it.title, it.subtitle, it.detail, it.badge
+                )
+                .to_ascii_lowercase();
+                tokens.iter().all(|tok| hay.contains(tok))
+            })
+            .collect()
+    }
+
+    pub fn selected_brief_item(&self) -> Option<&BriefItem> {
+        let items = self.filtered_brief_items();
+        if items.is_empty() {
+            None
+        } else {
+            items.get(self.brief_selected.min(items.len() - 1)).copied()
+        }
+    }
+
+    pub fn move_brief_selection(&mut self, delta: isize) {
+        let len = self.filtered_brief_items().len();
+        if len == 0 {
+            self.brief_selected = 0;
+            return;
+        }
+        let next = (self.brief_selected as isize + delta).rem_euclid(len as isize) as usize;
+        if next != self.brief_selected {
+            self.brief_selected = next;
+            self.brief_preview_scroll = 0;
+        }
+    }
+
+    pub fn scroll_brief_preview_up(&mut self, lines: u16) {
+        let cur = self.brief_preview_scroll.min(self.brief_preview_max_scroll);
+        self.brief_preview_scroll = cur.saturating_sub(lines);
+    }
+
+    pub fn scroll_brief_preview_down(&mut self, lines: u16) {
+        self.brief_preview_scroll = self
+            .brief_preview_scroll
+            .saturating_add(lines)
+            .min(self.brief_preview_max_scroll);
+    }
+
+    pub fn format_selected_brief_text(&self) -> Option<String> {
+        let it = self.selected_brief_item()?;
+        Some(format!(
+            "[{}] {} ({})\n{}\n\n{}\nSource: {}",
+            it.category, it.title, it.badge, it.subtitle, it.detail, it.source_ref
+        ))
+    }
+
     pub fn filtered_desktop_windows(&self) -> Vec<&DesktopWindow> {
         let Some(ref snap) = self.desktop_snapshot else {
             return Vec::new();
@@ -2267,6 +2346,9 @@ impl AppState {
             if self.mode == UiMode::Desktop {
                 return self.format_selected_desktop_text().map(|s| (s, "window info"));
             }
+            if self.mode == UiMode::Brief {
+                return self.format_selected_brief_text().map(|s| (s, "brief item"));
+            }
             let transcript = self.format_active_transcript_text();
             if !transcript.is_empty() {
                 return Some((transcript, "conversation"));
@@ -2319,6 +2401,9 @@ impl AppState {
             UiMode::Desktop => self
                 .format_selected_desktop_text()
                 .map(|s| (s, "window info")),
+            UiMode::Brief => self
+                .format_selected_brief_text()
+                .map(|s| (s, "brief item")),
             UiMode::Chat => {
                 if self.is_live_recall_open() {
                     if let Some(text) = self.format_preview_or_selected_item_text() {

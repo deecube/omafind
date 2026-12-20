@@ -275,9 +275,20 @@ impl PersistedChatThread {
     }
 }
 
-/// Resilient IPC call with one 250ms retry on transient socket-connect errors for idempotent reads.
-/// Never retries non-idempotent mutations (`CreateDraft`/`ResolveDraft`) or read timeouts.
-pub async fn ipc_call_resilient(req: &DaemonRequest) -> Result<DaemonResponse, String> {
+tokio::task_local! {
+    static IPC_BACKEND_OVERRIDE: std::sync::Arc<dyn super::backend::AgentBackend>;
+}
+
+/// Runs `fut` with all `ipc_call_resilient` calls inside this task transparently routed through
+/// `backend.ipc_request(...)`, unifying production `run_agent_turn` and mock/sandbox testing.
+pub(super) async fn scope_ipc_backend<F: std::future::Future>(
+    backend: std::sync::Arc<dyn super::backend::AgentBackend>,
+    fut: F,
+) -> F::Output {
+    IPC_BACKEND_OVERRIDE.scope(backend, fut).await
+}
+
+pub(super) async fn ipc_call_direct_socket(req: &DaemonRequest) -> Result<DaemonResponse, String> {
     match send_ipc_request(req).await {
         Ok(resp) => Ok(resp),
         Err(first_err) => {
@@ -290,6 +301,17 @@ pub async fn ipc_call_resilient(req: &DaemonRequest) -> Result<DaemonResponse, S
                 .map_err(|second_err| format!("Daemon IPC error: {second_err} (retry after: {first_err})"))
         }
     }
+}
+
+/// Resilient IPC call with one 250ms retry on transient socket-connect errors for idempotent reads.
+/// Never retries non-idempotent mutations (`CreateDraft`/`ResolveDraft`) or read timeouts.
+/// When executed inside `run_agent_turn_with_backend`, automatically delegates to the active
+/// `AgentBackend::ipc_request`.
+pub async fn ipc_call_resilient(req: &DaemonRequest) -> Result<DaemonResponse, String> {
+    if let Ok(backend) = IPC_BACKEND_OVERRIDE.try_with(std::sync::Arc::clone) {
+        return backend.ipc_request(req).await;
+    }
+    ipc_call_direct_socket(req).await
 }
 
 pub(crate) fn format_local_sources(docs: &[DocumentHit], messages: &[MessageHit]) -> Vec<SourceRef> {

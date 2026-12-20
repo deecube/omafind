@@ -19,8 +19,8 @@ use self::helpers::draw_inset_hairline;
 use self::modals::draw_observability_modal;
 use self::split_search::{draw_live_recall_drawer, draw_live_recall_peek, draw_main_split};
 use self::split_views::{
-    draw_audit_split, draw_contacts_split, draw_desktop_split, draw_history_split,
-    draw_memory_split, draw_protocols_split,
+    draw_audit_split, draw_brief_split, draw_contacts_split, draw_desktop_split,
+    draw_history_split, draw_memory_split, draw_protocols_split,
 };
 use crate::clipboard::{is_cell_selected, ScreenSnapshot};
 use crate::state::{AppState, LayoutRegions, ResultItem, UiMode};
@@ -51,6 +51,7 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &mut AppState) {
         UiMode::Protocols => draw_protocols_layout(frame, app, area),
         UiMode::Memory => draw_memory_layout(frame, app, area),
         UiMode::Desktop => draw_desktop_layout(frame, app, area),
+        UiMode::Brief => draw_brief_layout(frame, app, area),
     }
 
     if app.show_observability {
@@ -203,4 +204,8 @@ fn draw_memory_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
 
 fn draw_desktop_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
     draw_split_mode_layout(frame, app, area, draw_desktop_split);
+}
+
+fn draw_brief_layout(frame: &mut Frame<'_>, app: &mut AppState, area: Rect) {
+    draw_split_mode_layout(frame, app, area, draw_brief_split);
 }

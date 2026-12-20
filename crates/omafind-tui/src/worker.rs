@@ -208,6 +208,9 @@ pub enum WorkerEvent {
     DesktopStateLoaded {
         result: Result<omafind_core::desktop_aci::DesktopStateSnapshot, String>,
     },
+    DailyBriefLoaded {
+        brief: omafind_core::db::DailyBrief,
+    },
     MailDigestLoaded {
         digest: MailDigest,
     },
@@ -1913,6 +1916,82 @@ pub fn spawn_focus_desktop_window(
                 let _ = tx.send(WorkerEvent::Banner(format!("Focus failed: {e}")));
             }
         }
+    });
+}
+
+/// Toggles floating state on a Hyprland window from `/desktop` and refreshes snapshot.
+pub fn spawn_toggle_desktop_float(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    address: String,
+    label: String,
+) {
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            omafind_core::desktop_aci::toggle_window_floating(&address)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match res {
+            Ok(_) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Toggled floating on {label}")));
+                spawn_load_desktop_state(tx);
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Float toggle failed: {e}")));
+            }
+        }
+    });
+}
+
+/// Moves a Hyprland window to the target workspace from `/desktop` and refreshes snapshot.
+pub fn spawn_move_desktop_window(
+    tx: mpsc::UnboundedSender<WorkerEvent>,
+    address: String,
+    workspace_id: i32,
+    label: String,
+) {
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || {
+            omafind_core::desktop_aci::move_window_to_workspace(&address, workspace_id, false)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match res {
+            Ok(_) => {
+                let _ = tx.send(WorkerEvent::Banner(format!(
+                    "Pulled {label} to workspace {workspace_id}"
+                )));
+                spawn_load_desktop_state(tx);
+            }
+            Err(e) => {
+                let _ = tx.send(WorkerEvent::Banner(format!("Move failed: {e}")));
+            }
+        }
+    });
+}
+
+/// Loads the grounded proactive Daily Brief off the UI thread for `/brief`.
+pub fn spawn_load_daily_brief(tx: mpsc::UnboundedSender<WorkerEvent>, horizon_days: u32) {
+    tokio::spawn(async move {
+        let brief = match send_ipc_request(&DaemonRequest::DailyBrief {
+            horizon_days,
+            allow_private: true,
+        })
+        .await
+        {
+            Ok(DaemonResponse::DailyBrief(b)) => b,
+            _ => {
+                let own = omafind_core::config::load_or_init_config()
+                    .map(|c| c.connectors.own_emails_csv())
+                    .unwrap_or_default();
+                omafind_core::db::IndexDb::open(&omafind_core::paths::db_path())
+                    .and_then(|db| db.generate_daily_brief(&own, horizon_days, true))
+                    .unwrap_or_default()
+            }
+        };
+        let _ = tx.send(WorkerEvent::DailyBriefLoaded { brief });
     });
 }
 
